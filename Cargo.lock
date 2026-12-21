@@ -9542,6 +9542,7 @@ dependencies = [
  "hex 0.4.3",
  "hotpath",
  "http",
+ "i-slint-renderer-skia",
  "image",
  "keepawake",
  "media-integrations",

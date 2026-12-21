@@ -129,7 +129,7 @@ fn create_zip(destination: &Path, logs_dir: &Path) -> Result<(), DiagnosticError
         .compression_method(zip::CompressionMethod::Deflated)
         .unix_permissions(0o600);
     let summary = serde_json::to_vec_pretty(&DiagnosticSummary {
-        application: "Stremio Native",
+        application: "RustyStreams",
         version: env!("CARGO_PKG_VERSION"),
         operating_system: std::env::consts::OS,
         architecture: std::env::consts::ARCH,

@@ -2,8 +2,11 @@
 // SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0 OR LicenseRef-Slint-Software-3.0
 
 // cSpell: ignore fboid
+use std::cell::{Cell, RefCell};
+use std::rc::{Rc, Weak};
+use std::time::Duration;
 use std::num::NonZeroU32;
-use std::{cell::RefCell, sync::Arc};
+use std::{sync::Arc};
 
 use glutin::{
     config::GetGlConfig,
@@ -49,13 +52,68 @@ impl Drop for GlutinContext {
     }
 }
 
+/// Cap for Skia's GPU resource cache (textures, buffers, atlases). Without a
+/// limit Skia keeps every rendered poster/backdrop tile alive for the lifetime
+/// of the window, which on Windows also keeps the NVIDIA driver's allocations
+/// resident. 24 MiB is ample for a 1280x720 window while staying bounded.
+const GPU_RESOURCE_CACHE_LIMIT_BYTES: usize = 24 * 1024 * 1024;
+
+/// Resources unused for this long are returned to the driver on the next
+/// rendered frame (e.g. posters scrolled out of view).
+const GPU_CACHE_IDLE_CLEANUP: Duration = Duration::from_secs(2);
+
+/// Registered per-surface handle used by [`purge_gpu_caches`] to release
+/// Skia's GPU resources on minimize, hide and player close without waiting
+/// for another frame to be rendered.
+struct GpuCacheHandle {
+    gr_context: Rc<RefCell<skia_safe::gpu::DirectContext>>,
+    glutin_context: Rc<GlutinContext>,
+    glutin_surface: Rc<glutin::surface::Surface<glutin::surface::WindowSurface>>,
+}
+
+thread_local! {
+    static GPU_CACHE_HANDLES: RefCell<Vec<Weak<GpuCacheHandle>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Releases Skia's cached GPU resources (textures, buffers, atlases) on the
+/// calling (UI) thread. Safe to call from window event hooks and Slint
+/// callbacks; it is a no-op if a context is currently being rendered.
+pub fn purge_gpu_caches() {
+    GPU_CACHE_HANDLES.with(|handles| {
+        let mut handles = handles.borrow_mut();
+        handles.retain(|weak| {
+            let Some(handle) = weak.upgrade() else {
+                return false;
+            };
+            if !handle.glutin_context.is_current()
+                && handle
+                    .glutin_context
+                    .make_current(&handle.glutin_surface)
+                    .is_err()
+            {
+                return true;
+            }
+            if let Ok(mut gr_context) = handle.gr_context.try_borrow_mut() {
+                gr_context.free_gpu_resources();
+                gr_context.perform_deferred_cleanup(
+                    Duration::from_secs(0),
+                    skia_safe::gpu::PurgeResourceOptions::AllResources,
+                );
+            }
+            true
+        });
+    });
+}
+
 /// This surface type renders into the given window with OpenGL, using glutin and glow libraries.
 pub struct OpenGLSurface {
     fb_info: skia_safe::gpu::gl::FramebufferInfo,
     surface: RefCell<skia_safe::Surface>,
-    gr_context: RefCell<skia_safe::gpu::DirectContext>,
-    glutin_context: GlutinContext,
-    glutin_surface: glutin::surface::Surface<glutin::surface::WindowSurface>,
+    gr_context: Rc<RefCell<skia_safe::gpu::DirectContext>>,
+    glutin_context: Rc<GlutinContext>,
+    glutin_surface: Rc<glutin::surface::Surface<glutin::surface::WindowSurface>>,
+    _cache_handle: Rc<GpuCacheHandle>,
+    minimized_cleared: Cell<bool>,
 }
 
 impl super::Surface for OpenGLSurface {
@@ -100,7 +158,7 @@ impl super::Surface for OpenGLSurface {
 
     fn render(
         &self,
-        _window: &Window,
+        window: &Window,
         size: PhysicalWindowSize,
         callback: &dyn Fn(
             &skia_safe::Canvas,
@@ -112,6 +170,21 @@ impl super::Surface for OpenGLSurface {
         self.ensure_context_current()?;
 
         let current_context = &self.glutin_context;
+
+        if window.is_minimized() {
+            // A minimized window is not visible; release Skia's GPU resources
+            // once and skip all rendering until it is restored.
+            if !self.minimized_cleared.replace(true) {
+                let mut gr_context = self.gr_context.borrow_mut();
+                gr_context.free_gpu_resources();
+                gr_context.perform_deferred_cleanup(
+                    Duration::from_secs(0),
+                    skia_safe::gpu::PurgeResourceOptions::AllResources,
+                );
+            }
+            return Ok(DrawOutcome::Success);
+        }
+        self.minimized_cleared.set(false);
 
         let gr_context = &mut self.gr_context.borrow_mut();
 
@@ -146,12 +219,17 @@ impl super::Surface for OpenGLSurface {
             pre_present_callback();
         }
 
-        self.glutin_surface
+        let swap_result: Result<DrawOutcome, PlatformError> = self
+            .glutin_surface
             .swap_buffers(current_context)
             .map(|_| DrawOutcome::Success)
             .map_err(|glutin_error| {
                 format!("Skia OpenGL Renderer: Error swapping buffers: {glutin_error}").into()
-            })
+            });
+        if swap_result.is_ok() {
+            gr_context.perform_deferred_cleanup(GPU_CACHE_IDLE_CLEANUP, None);
+        }
+        swap_result
     }
 
     fn resize_event(&self, size: PhysicalWindowSize) -> Result<(), PlatformError> {
@@ -299,6 +377,7 @@ impl OpenGLSurface {
             skia_safe::gpu::direct_contexts::make_gl(gl_interface, None).ok_or_else(|| {
                 "Skia Renderer: Internal Error: Could not create Skia Direct Context from GL interface".to_string()
             })?;
+        gr_context.set_resource_cache_limit(GPU_RESOURCE_CACHE_LIMIT_BYTES);
 
         let width: i32 = size.width.try_into().map_err(|e| {
                 format!("Attempting to create window surface with width that doesn't fit into non-zero i32: {e}")
@@ -318,12 +397,27 @@ impl OpenGLSurface {
         )?
         .into();
 
+        let gr_context = Rc::new(RefCell::new(gr_context));
+        let glutin_context = Rc::new(GlutinContext::new(current_glutin_context));
+        let glutin_surface = Rc::new(glutin_surface);
+        let cache_handle = Rc::new(GpuCacheHandle {
+            gr_context: Rc::clone(&gr_context),
+            glutin_context: Rc::clone(&glutin_context),
+            glutin_surface: Rc::clone(&glutin_surface),
+        });
+        GPU_CACHE_HANDLES.with(|handles| {
+            let mut handles = handles.borrow_mut();
+            handles.retain(|weak| weak.strong_count() > 0);
+            handles.push(Rc::downgrade(&cache_handle));
+        });
         Ok(Self {
             fb_info,
             surface,
-            gr_context: RefCell::new(gr_context),
-            glutin_context: GlutinContext::new(current_glutin_context),
+            gr_context,
+            glutin_context,
             glutin_surface,
+            _cache_handle: cache_handle,
+            minimized_cleared: Cell::new(false),
         })
     }
 

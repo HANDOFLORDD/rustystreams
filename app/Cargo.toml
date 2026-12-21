@@ -11,6 +11,9 @@ stremio-core.workspace = true
 stream-server.workspace = true
 core-env = { path = "../core-env" }
 playback-mpv = { path = "../playback-mpv" }
+# Direct access to the vendored Skia renderer's GPU cache purge hook (called
+# when minimizing the window or leaving the player).
+i-slint-renderer-skia = "1.17.1"
 server-connector = { path = "../server-connector" }
 slint = { workspace = true, features = [
     "accessibility",
@@ -71,7 +74,7 @@ mlua = { workspace = true, optional = true }
 hotpath = { version = "0.23.2", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_UI_Shell", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Threading"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_UI_Shell", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_ProcessStatus", "Win32_System_Threading"] }
 # Ergonomic COM for the taskbar thumbnail toolbar (ITaskbarList3) and the
 # notification-area tray host, plus D3D11 for the background GPU-driver pre-warm.
 windows = { version = "0.62", features = [
@@ -107,9 +110,9 @@ plugins = ["dep:mlua"]
 profiling = ["hotpath/hotpath", "hotpath/hotpath-alloc", "hotpath/tokio", "hotpath/reqwest-0-12"]
 
 [package.metadata.deb]
-maintainer = "perpetus <perpetus.github@gmail.com>"
-copyright = "2026 perpetus <perpetus.github@gmail.com>"
-extended-description = "High-performance native Stremio client built with Rust and Slint"
+maintainer = "RustyStreams contributors"
+copyright = "2026 RustyStreams contributors; portions copyright perpetus <perpetus.github@gmail.com>"
+extended-description = "Windows-first, low-memory desktop media client derived from stremio-native (Rust + Slint)"
 depends = "$auto, libmpv2 | libmpv1, libssl3 | libssl1.1, libfontconfig1, libfreetype6, libxkbcommon0, libxkbcommon-x11-0, libx11-6, libx11-xcb1, libxcursor1, libgtk-3-0, libayatana-appindicator3-1"
 section = "video"
 priority = "optional"

@@ -51,16 +51,147 @@ type SharedPlaybackState = Arc<RwLock<Arc<PlaybackState>>>;
 type SharedShaderCoordinator = Arc<Mutex<crate::shaders::ShaderCoordinator>>;
 type EngineEventSink = Arc<dyn Fn(PlaybackEvent) + Send + Sync>;
 
-/// Upper bound on cosmetic commands retained while the playback engine is
-/// still stopped (subtitle style, shader preset, spatial audio, ...).
+/// Upper bound on non-persistent commands retained while the playback engine
+/// is still stopped (track selection, subtitles, A/B loop, `Load`, ...).
 const PENDING_COMMAND_LIMIT: usize = 64;
+
+/// Player-wide preferences that must survive both [`PlaybackController::park`]
+/// (the engine is torn down when the player closes) and an engine restart for
+/// the next video. They are recorded whenever the command passes through
+/// [`PlaybackController::send`] and replayed on every engine start.
+#[derive(Default)]
+struct PersistentPlaybackSettings {
+    subtitle_scale: Option<f64>,
+    subtitle_position: Option<f64>,
+    secondary_subtitle_scale: Option<f64>,
+    secondary_subtitle_position: Option<f64>,
+    subtitle_delay_ms: Option<i64>,
+    audio_delay_ms: Option<i64>,
+    speed: Option<f64>,
+    volume: Option<f64>,
+    muted: Option<bool>,
+    video_scale: Option<u8>,
+    hdr_mode: Option<HdrMode>,
+    spatial_audio_mode: Option<SpatialAudioMode>,
+    omniphony_settings: Option<OmniphonyAudioSettings>,
+    video_shaders: Option<(u64, Vec<String>)>,
+}
+
+impl PersistentPlaybackSettings {
+    /// Records a preference command. Returns `true` when the command is
+    /// persistent, so it must not be kept in the transient pending queue (the
+    /// replayed snapshot already carries its latest value).
+    fn record(&mut self, command: &PlaybackCommand) -> bool {
+        match command {
+            PlaybackCommand::SetSubtitleScale(scale) => self.subtitle_scale = Some(*scale),
+            PlaybackCommand::SetSubtitlePosition(position) => {
+                self.subtitle_position = Some(*position);
+            }
+            PlaybackCommand::SetSecondarySubtitleScale(scale) => {
+                self.secondary_subtitle_scale = Some(*scale);
+            }
+            PlaybackCommand::SetSecondarySubtitlePosition(position) => {
+                self.secondary_subtitle_position = Some(*position);
+            }
+            PlaybackCommand::SetSubtitleDelay(milliseconds) => {
+                self.subtitle_delay_ms = Some(*milliseconds);
+            }
+            PlaybackCommand::SetAudioDelay(milliseconds) => {
+                self.audio_delay_ms = Some(*milliseconds);
+            }
+            PlaybackCommand::SetSpeed(speed) => self.speed = Some(*speed),
+            PlaybackCommand::SetVolume(volume) => self.volume = Some(*volume),
+            PlaybackCommand::SetMuted(muted) => self.muted = Some(*muted),
+            PlaybackCommand::SetVideoScale(mode) => self.video_scale = Some(*mode),
+            PlaybackCommand::SetHdrMode(mode) => self.hdr_mode = Some(*mode),
+            PlaybackCommand::SetSpatialAudioMode(mode) => self.spatial_audio_mode = Some(*mode),
+            PlaybackCommand::ConfigureOmniphonyAudio(settings) => {
+                self.omniphony_settings = Some(settings.clone());
+            }
+            PlaybackCommand::ConfigureVideoShaders { request_id, paths } => {
+                self.video_shaders = Some((*request_id, paths.clone()));
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Rebuilds the command sequence applied whenever a fresh engine starts.
+    fn replay_commands(&self) -> Vec<PlaybackCommand> {
+        let mut commands = Vec::new();
+        if let Some(scale) = self.subtitle_scale {
+            commands.push(PlaybackCommand::SetSubtitleScale(scale));
+        }
+        if let Some(position) = self.subtitle_position {
+            commands.push(PlaybackCommand::SetSubtitlePosition(position));
+        }
+        if let Some(scale) = self.secondary_subtitle_scale {
+            commands.push(PlaybackCommand::SetSecondarySubtitleScale(scale));
+        }
+        if let Some(position) = self.secondary_subtitle_position {
+            commands.push(PlaybackCommand::SetSecondarySubtitlePosition(position));
+        }
+        if let Some(milliseconds) = self.subtitle_delay_ms {
+            commands.push(PlaybackCommand::SetSubtitleDelay(milliseconds));
+        }
+        if let Some(milliseconds) = self.audio_delay_ms {
+            commands.push(PlaybackCommand::SetAudioDelay(milliseconds));
+        }
+        if let Some(speed) = self.speed {
+            commands.push(PlaybackCommand::SetSpeed(speed));
+        }
+        if let Some(volume) = self.volume {
+            commands.push(PlaybackCommand::SetVolume(volume));
+        }
+        if let Some(muted) = self.muted {
+            commands.push(PlaybackCommand::SetMuted(muted));
+        }
+        if let Some(mode) = self.video_scale {
+            commands.push(PlaybackCommand::SetVideoScale(mode));
+        }
+        if let Some((request_id, paths)) = &self.video_shaders {
+            commands.push(PlaybackCommand::ConfigureVideoShaders {
+                request_id: *request_id,
+                paths: paths.clone(),
+            });
+        }
+        if let Some(settings) = &self.omniphony_settings {
+            commands.push(PlaybackCommand::ConfigureOmniphonyAudio(settings.clone()));
+        }
+        if let Some(mode) = self.hdr_mode {
+            commands.push(PlaybackCommand::SetHdrMode(mode));
+        }
+        if let Some(mode) = self.spatial_audio_mode {
+            commands.push(PlaybackCommand::SetSpatialAudioMode(mode));
+        }
+        commands
+    }
+}
 
 struct LazyPlaybackState {
     runtime: Option<PlaybackRuntime>,
     controller: Option<playback_mpv::PlaybackController>,
     render_source: Option<RenderSource>,
     pending: Vec<PlaybackCommand>,
+    settings: PersistentPlaybackSettings,
+    /// True once the GUI render thread has created its MPV render context.
+    /// `Load` and other commands stay queued until then, because `vo=libmpv`
+    /// aborts a freshly started file with "no audio or video data played" if
+    /// no render context exists yet when the demuxer starts.
+    renderer_ready: bool,
+    /// Epoch of the starter thread currently creating libmpv, if any.
+    start_in_flight_epoch: Option<u64>,
+    /// Bumped by `park`/`Stop`/shutdown to cancel an in-flight start.
+    epoch: u64,
     omniphony_decoder_available: bool,
+}
+
+impl LazyPlaybackState {
+    fn has_starting_command(&self) -> bool {
+        self.pending
+            .iter()
+            .any(command_starts_playback_engine)
+    }
 }
 
 struct LazyPlayback {
@@ -73,10 +204,10 @@ struct LazyPlayback {
 ///
 /// Exposes the same `send(PlaybackCommand)` surface as
 /// [`playback_mpv::PlaybackController`], but the libmpv instance itself is
-/// created lazily on the first command that actually needs a player (`Load`,
-/// seeking, frame capture, ...). Cosmetic commands issued during startup are
-/// queued and replayed once the engine starts, so simply opening the app
-/// allocates no libmpv instance at all.
+/// created lazily in the background on the first command that actually needs
+/// a player (`Load`, seeking, frame capture, ...). Nothing blocks the UI
+/// thread: cosmetic preferences are recorded and replayed once the engine
+/// starts, and shutdown of a parked engine happens off the UI thread too.
 #[derive(Clone)]
 pub struct PlaybackController {
     engine: Arc<LazyPlayback>,
@@ -101,29 +232,108 @@ impl LazyPlayback {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn start_engine(&self, state: &mut LazyPlaybackState) -> Result<(), playback_mpv::MpvError> {
-        if state.runtime.is_some() {
-            return Ok(());
+    /// Starts a background thread that creates the libmpv engine when a
+    /// pending command needs it. Must be called with `state` locked.
+    fn spawn_start(self: &Arc<Self>, state: &mut LazyPlaybackState) {
+        if state.runtime.is_some()
+            || state.start_in_flight_epoch.is_some()
+            || !state.has_starting_command()
+        {
+            return;
         }
+        let epoch = state.epoch;
+        state.start_in_flight_epoch = Some(epoch);
         tracing::info!(
             hardware_decoding = self.config.hardware_decoding,
             "starting libmpv playback engine on demand"
         );
+        let engine = Arc::clone(self);
+        let spawn_result = std::thread::Builder::new()
+            .name("mpv-start".to_owned())
+            .spawn(move || engine.finish_start(epoch));
+        if let Err(error) = spawn_result {
+            state.start_in_flight_epoch = None;
+            state.pending.clear();
+            let sink = self.event_sink.clone();
+            tracing::error!(%error, "could not spawn the libmpv starter thread");
+            (sink)(PlaybackEvent::Error(format!(
+                "Could not start the libmpv playback engine: {error}"
+            )));
+        }
+    }
+
+    /// Runs on the dedicated `mpv-start` thread: creates libmpv without
+    /// holding the state lock, then atomically installs it and replays the
+    /// persistent preferences plus queued startup commands in order.
+    fn finish_start(self: Arc<Self>, epoch: u64) {
         let sink = self.event_sink.clone();
-        match PlaybackRuntime::start(self.config.clone(), move |event| sink(event)) {
+        let started_at = Instant::now();
+        let result = PlaybackRuntime::start(self.config.clone(), move |event| sink(event));
+        match result {
             Ok(runtime) => {
-                state.controller = Some(runtime.controller());
+                let mut state = self.lock_state();
+                if state.start_in_flight_epoch == Some(epoch) {
+                    state.start_in_flight_epoch = None;
+                }
+                if state.epoch != epoch || state.runtime.is_some() {
+                    drop(state);
+                    // The player was closed (or the request cancelled) while
+                    // the cold engine was still initializing.
+                    if let Err(error) = runtime.shutdown() {
+                        tracing::debug!(%error, "cancelled MPV engine did not stop cleanly");
+                    }
+                    self.restart_if_needed_after_cancel();
+                    return;
+                }
+                let controller = runtime.controller();
+                state.controller = Some(controller.clone());
                 state.render_source = Some(runtime.render_source());
                 state.omniphony_decoder_available = runtime.omniphony_decoder_available();
                 state.runtime = Some(runtime);
-                tracing::info!("libmpv playback engine started");
-                Ok(())
+                let replay = state.settings.replay_commands();
+                // Hold queued commands (notably `Load`) until the GUI thread
+                // has created the MPV render context so libmpv never starts a
+                // video file without an output surface.
+                let pending = if state.renderer_ready {
+                    std::mem::take(&mut state.pending)
+                } else {
+                    Vec::new()
+                };
+                // Keep the state lock while enqueueing so a concurrent `send`
+                // can never overtake the replayed preferences.
+                for command in replay.into_iter().chain(pending) {
+                    if let Err(error) = controller.send(command) {
+                        tracing::warn!(%error, "could not replay a queued MPV command");
+                    }
+                }
+                drop(state);
+                tracing::info!(
+                    elapsed_ms = started_at.elapsed().as_millis(),
+                    "libmpv playback engine started"
+                );
             }
             Err(error) => {
-                tracing::error!(%error, "could not start the libmpv playback engine");
-                Err(error)
+                let mut state = self.lock_state();
+                if state.start_in_flight_epoch == Some(epoch) {
+                    state.start_in_flight_epoch = None;
+                }
+                if state.epoch == epoch && state.runtime.is_none() {
+                    state.pending.clear();
+                    drop(state);
+                    tracing::error!(%error, "could not start the libmpv playback engine");
+                    (self.event_sink)(PlaybackEvent::Error(format!(
+                        "Could not start the libmpv playback engine: {error}"
+                    )));
+                } else {
+                    self.spawn_start(&mut state);
+                }
             }
         }
+    }
+
+    fn restart_if_needed_after_cancel(self: &Arc<Self>) {
+        let mut state = self.lock_state();
+        Self::spawn_start(self, &mut state);
     }
 }
 
@@ -138,6 +348,10 @@ impl PlaybackController {
                     controller: None,
                     render_source: None,
                     pending: Vec::new(),
+                    settings: PersistentPlaybackSettings::default(),
+                    renderer_ready: false,
+                    start_in_flight_epoch: None,
+                    epoch: 0,
                     omniphony_decoder_available: false,
                 }),
             }),
@@ -146,59 +360,101 @@ impl PlaybackController {
 
     pub fn send(&self, command: PlaybackCommand) -> Result<(), playback_mpv::MpvError> {
         let mut state = self.engine.lock_state();
-        if let Some(controller) = state.controller.as_ref() {
-            return controller.send(command);
+        let persistent = state.settings.record(&command);
+        if let Some(controller) = state.controller.clone() {
+            if state.renderer_ready {
+                return controller.send(command);
+            }
+            // The engine exists but the GUI render context has not been
+            // created yet: hold ordering (especially `Load`) until ready.
+            match command {
+                PlaybackCommand::Shutdown | PlaybackCommand::Stop => {
+                    state.pending.clear();
+                    return controller.send(command);
+                }
+                command if !persistent => {
+                    if state.pending.len() >= PENDING_COMMAND_LIMIT {
+                        state.pending.remove(0);
+                    }
+                    state.pending.push(command);
+                }
+                _ => {}
+            }
+            return Ok(());
         }
         match command {
-            PlaybackCommand::Shutdown => Ok(()),
-            PlaybackCommand::Stop => {
+            PlaybackCommand::Shutdown | PlaybackCommand::Stop => {
+                // Cancel any queued work and an in-flight cold start.
+                state.epoch = state.epoch.wrapping_add(1);
                 state.pending.clear();
                 Ok(())
             }
-            command if command_starts_playback_engine(&command) => {
-                self.engine.start_engine(&mut state)?;
-                let Some(controller) = state.controller.clone() else {
-                    return Err(playback_mpv::MpvError::ActorPanicked);
-                };
-                let pending = std::mem::take(&mut state.pending);
-                for queued in pending {
-                    let _ = controller.send(queued);
-                }
-                controller.send(command)
-            }
+            // Persistent preferences are carried by `state.settings` and
+            // replayed automatically whenever a fresh engine starts.
+            _ if persistent => Ok(()),
             command => {
+                let starts_engine = command_starts_playback_engine(&command);
                 if state.pending.len() >= PENDING_COMMAND_LIMIT {
                     state.pending.remove(0);
                 }
                 state.pending.push(command);
+                if starts_engine {
+                    LazyPlayback::spawn_start(&self.engine, &mut state);
+                }
                 Ok(())
             }
         }
     }
 
-    /// Ensures the engine is running and hands out a render source for the
-    /// GUI thread's MPV render context.
-    pub fn ensure_render_source(&self) -> Result<RenderSource, playback_mpv::MpvError> {
+    /// Called by the GUI render thread once its MPV render context exists
+    /// (or has been torn down). Flushes commands that were held while waiting.
+    pub fn set_renderer_ready(&self, ready: bool) {
         let mut state = self.engine.lock_state();
-        if state.render_source.is_none() {
-            self.engine.start_engine(&mut state)?;
+        if state.renderer_ready == ready {
+            return;
         }
-        state
-            .render_source
-            .clone()
-            .ok_or(playback_mpv::MpvError::ActorPanicked)
+        state.renderer_ready = ready;
+        if !ready {
+            return;
+        }
+        if let Some(controller) = state.controller.clone() {
+            let pending = std::mem::take(&mut state.pending);
+            for command in pending {
+                if let Err(error) = controller.send(command) {
+                    tracing::warn!(%error, "could not dispatch a held MPV command");
+                }
+            }
+        } else {
+            LazyPlayback::spawn_start(&self.engine, &mut state);
+        }
+    }
+
+    /// Hands out the render source if the engine is already running; never
+    /// blocks the caller (used by the GUI render thread).
+    pub fn render_source_if_ready(&self) -> Option<RenderSource> {
+        self.engine.lock_state().render_source.clone()
+    }
+
+    /// Requests an asynchronous engine start when the player becomes visible
+    /// before any command has asked for the engine. Replays the persistent
+    /// preferences once the engine is ready.
+    pub fn request_start(&self) {
+        let mut state = self.engine.lock_state();
+        LazyPlayback::spawn_start(&self.engine, &mut state);
     }
 
     pub fn omniphony_decoder_available(&self) -> bool {
         self.engine.lock_state().omniphony_decoder_available
     }
 
-    /// Tears down the libmpv instance (and joins its actor thread) while
-    /// keeping this handle reusable for a later on-demand restart. Must only be
-    /// called after the GUI render context has been dropped.
+    /// Tears down the libmpv instance while keeping this handle reusable for a
+    /// later on-demand restart. The join happens on a background thread so
+    /// closing the player can never stall the UI; preferences survive.
     pub fn park(&self) {
         let runtime = {
             let mut state = self.engine.lock_state();
+            state.epoch = state.epoch.wrapping_add(1);
+            state.renderer_ready = false;
             state.controller = None;
             state.render_source = None;
             state.pending.clear();
@@ -206,8 +462,39 @@ impl PlaybackController {
         };
         if let Some(runtime) = runtime {
             tracing::info!("releasing idle libmpv playback engine");
-            if let Err(error) = runtime.shutdown() {
-                tracing::warn!(%error, "libmpv playback engine did not shut down cleanly");
+            // Keep the runtime in an Arc slot so a failed thread spawn can
+            // still shut it down synchronously instead of leaking it.
+            let slot = Arc::new(Mutex::new(Some(runtime)));
+            let thread_slot = slot.clone();
+            let spawned = std::thread::Builder::new()
+                .name("mpv-park".to_owned())
+                .spawn(move || {
+                    let runtime = thread_slot
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .take();
+                    if let Some(runtime) = runtime
+                        && let Err(error) = runtime.shutdown()
+                    {
+                        tracing::warn!(%error, "libmpv playback engine did not shut down cleanly");
+                    }
+                    tracing::info!("libmpv playback engine parked");
+                    // libmpv and the D3D11 decode driver leave large shared
+                    // pages in the working set after closing the player;
+                    // return them to the OS now that the engine is gone.
+                    crate::process::trim_working_set();
+                });
+            if let Err(error) = spawned {
+                tracing::warn!(%error, "could not spawn the mpv-park thread; stopping inline");
+                let runtime = slot
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take();
+                if let Some(runtime) = runtime
+                    && let Err(error) = runtime.shutdown()
+                {
+                    tracing::warn!(%error, "libmpv playback engine did not shut down cleanly");
+                }
             }
         }
     }
@@ -215,6 +502,8 @@ impl PlaybackController {
     fn shutdown_engine(&self) -> Result<(), playback_mpv::MpvError> {
         let runtime = {
             let mut state = self.engine.lock_state();
+            state.epoch = state.epoch.wrapping_add(1);
+            state.renderer_ready = false;
             state.controller = None;
             state.render_source = None;
             state.pending.clear();
@@ -224,6 +513,122 @@ impl PlaybackController {
             runtime.shutdown()?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod lazy_playback_tests {
+    use super::*;
+
+    fn test_controller() -> PlaybackController {
+        PlaybackController::lazy(
+            PlayerConfig {
+                config_dir: None,
+                hardware_decoding: false,
+                spatial_audio_sofa_path: None,
+                omniphony_config_path: None,
+                ytdl_path: None,
+            },
+            |_| {},
+        )
+    }
+
+    #[test]
+    fn persistent_preferences_replay_every_player_wide_setting() {
+        let controller = test_controller();
+        for command in [
+            PlaybackCommand::SetSubtitleScale(1.4),
+            PlaybackCommand::SetSubtitlePosition(82.0),
+            PlaybackCommand::SetSecondarySubtitleScale(0.8),
+            PlaybackCommand::SetSecondarySubtitlePosition(64.0),
+            PlaybackCommand::SetSubtitleDelay(350),
+            PlaybackCommand::SetAudioDelay(-120),
+            PlaybackCommand::SetSpeed(1.25),
+            PlaybackCommand::SetVolume(0.6),
+            PlaybackCommand::SetMuted(true),
+            PlaybackCommand::SetVideoScale(1),
+            PlaybackCommand::SetHdrMode(HdrMode::ToneMap),
+            PlaybackCommand::ConfigureVideoShaders {
+                request_id: 7,
+                paths: vec!["~~/shaders/FSR.glsl".to_owned()],
+            },
+            PlaybackCommand::ConfigureOmniphonyAudio(OmniphonyAudioSettings::default()),
+            PlaybackCommand::SetSpatialAudioMode(SpatialAudioMode::BinauralHrtf),
+        ] {
+            controller.send(command).expect("preference is recorded");
+        }
+        // Preferences alone never start (or queue for) libmpv.
+        {
+            let state = controller.engine.lock_state();
+            assert!(state.runtime.is_none());
+            assert!(state.start_in_flight_epoch.is_none());
+            assert!(state.pending.is_empty());
+        }
+        let replay = controller.engine.lock_state().settings.replay_commands();
+        let labels: Vec<String> = replay
+            .iter()
+            .map(|command| format!("{command:?}").split([' ', '{', '(']).next().unwrap_or("").to_owned())
+            .collect();
+        assert!(labels.contains(&"SetSubtitleScale".to_owned()));
+        assert!(labels.contains(&"SetSubtitlePosition".to_owned()));
+        assert!(labels.contains(&"SetSecondarySubtitleScale".to_owned()));
+        assert!(labels.contains(&"SetSecondarySubtitlePosition".to_owned()));
+        assert!(labels.contains(&"SetSubtitleDelay".to_owned()));
+        assert!(labels.contains(&"SetAudioDelay".to_owned()));
+        assert!(labels.contains(&"SetSpeed".to_owned()));
+        assert!(labels.contains(&"SetVolume".to_owned()));
+        assert!(labels.contains(&"SetMuted".to_owned()));
+        assert!(labels.contains(&"SetVideoScale".to_owned()));
+        assert!(labels.contains(&"SetHdrMode".to_owned()));
+        assert!(labels.contains(&"SetSpatialAudioMode".to_owned()));
+        assert!(labels.contains(&"ConfigureVideoShaders".to_owned()));
+        assert!(labels.contains(&"ConfigureOmniphonyAudio".to_owned()));
+        // Omniphony audio settings must precede selecting the mode that uses them.
+        let audio_idx = replay
+            .iter()
+            .position(|command| matches!(command, PlaybackCommand::ConfigureOmniphonyAudio(_)))
+            .unwrap();
+        let mode_idx = replay
+            .iter()
+            .position(|command| matches!(command, PlaybackCommand::SetSpatialAudioMode(_)))
+            .unwrap();
+        assert!(audio_idx < mode_idx);
+    }
+
+    #[test]
+    fn stop_cancels_pending_startup_commands_without_starting_an_engine() {
+        let controller = test_controller();
+        controller
+            .send(PlaybackCommand::SetSubtitleScale(1.5))
+            .unwrap();
+        // A transient command queues without starting the engine.
+        controller
+            .send(PlaybackCommand::SetAbLoop {
+                a: None,
+                b: None,
+            })
+            .unwrap();
+        assert_eq!(controller.engine.lock_state().pending.len(), 1);
+        controller.send(PlaybackCommand::Stop).unwrap();
+        let state = controller.engine.lock_state();
+        assert!(state.pending.is_empty());
+        assert!(state.runtime.is_none());
+        // Stop must not discard player-wide preferences.
+        assert_eq!(state.settings.subtitle_scale, Some(1.5));
+    }
+
+    #[test]
+    fn park_retains_preferences_and_clears_runtime_slots() {
+        let controller = test_controller();
+        controller.send(PlaybackCommand::SetVolume(0.35)).unwrap();
+        controller.send(PlaybackCommand::SetMuted(false)).unwrap();
+        controller.park();
+        let state = controller.engine.lock_state();
+        assert!(state.runtime.is_none());
+        assert!(state.pending.is_empty());
+        let replay = state.settings.replay_commands();
+        assert!(replay.iter().any(|command| matches!(command, PlaybackCommand::SetVolume(v) if (*v - 0.35).abs() < f64::EPSILON)));
+        assert!(replay.iter().any(|command| matches!(command, PlaybackCommand::SetMuted(false))));
     }
 }
 
@@ -265,11 +670,13 @@ fn lock_shader_coordinator(
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+// The inbox lives for the whole application: the playback engine can be
+// parked (emitting `PlaybackEvent::Shutdown`) and started again for the next
+// video, so a shutdown event must never terminate the consumer loop.
 #[derive(Default)]
 struct PlaybackEventInbox {
     queue: Mutex<VecDeque<PlaybackEvent>>,
     notify: tokio::sync::Notify,
-    closed: AtomicBool,
 }
 
 #[cfg(test)]
@@ -310,17 +717,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shutdown_drains_then_closes_the_inbox() {
+    async fn shutdown_event_keeps_the_inbox_open_for_a_restarted_engine() {
         let inbox = PlaybackEventInbox::default();
         inbox.push(PlaybackEvent::Warning("before shutdown".to_owned()));
         inbox.push(PlaybackEvent::Shutdown);
+        inbox.push(state_at(4.0));
 
         assert!(matches!(
             inbox.recv().await,
             Some(PlaybackEvent::Warning(_))
         ));
         assert!(matches!(inbox.recv().await, Some(PlaybackEvent::Shutdown)));
-        assert!(inbox.recv().await.is_none());
+        // A parked engine is restarted for the next video; its events must
+        // still reach the same application event pump.
+        match inbox.recv().await {
+            Some(PlaybackEvent::State(state)) => assert_eq!(state.time, 4.0),
+            event => panic!("expected state after restart, got {event:?}"),
+        }
     }
 
     fn external_subtitle(url: &str) -> ExternalSubtitle {
@@ -415,7 +828,6 @@ mod tests {
 
 impl PlaybackEventInbox {
     fn push(&self, event: PlaybackEvent) {
-        let closes_inbox = matches!(&event, PlaybackEvent::Shutdown);
         let mut queue = self
             .queue
             .lock()
@@ -430,13 +842,7 @@ impl PlaybackEventInbox {
             queue.push_back(event);
         }
         drop(queue);
-
-        if closes_inbox {
-            self.closed.store(true, Ordering::Release);
-            self.notify.notify_waiters();
-        } else {
-            self.notify.notify_one();
-        }
+        self.notify.notify_one();
     }
 
     async fn recv(&self) -> Option<PlaybackEvent> {
@@ -449,9 +855,6 @@ impl PlaybackEventInbox {
                 .pop_front()
             {
                 return Some(event);
-            }
-            if self.closed.load(Ordering::Acquire) {
-                return None;
             }
             notified.await;
         }
@@ -1190,6 +1593,9 @@ impl NativePlayback {
         prepared_files: PreparedPlaybackFiles,
         local_server: crate::stream_server_host::LocalServerHost,
     ) -> anyhow::Result<Self> {
+        // Spawn the idle GPU pre-warm worker now, while no libmpv DLL is
+        // loading; the UI thread then only ever queues warming requests.
+        crate::gpu_prewarm::init_worker();
         let state = Arc::new(RwLock::new(Arc::new(PlaybackState::default())));
         let session = Arc::new(Mutex::new(SessionState::default()));
         let statistics_poll = Arc::new(Mutex::new(None));
@@ -1350,6 +1756,7 @@ impl NativePlayback {
         let event_runtime_handle = runtime_handle.clone();
         let event_shader_coordinator = shader_coordinator.clone();
         let event_thumbnails = thumbnails.clone();
+        let event_local_server = local_server.clone();
         let event_task = runtime_handle.spawn(async move {
             while let Some(event) = event_inbox.recv().await {
                 handle_event(
@@ -1366,6 +1773,7 @@ impl NativePlayback {
                     &event_runtime_handle,
                     &event_shader_coordinator,
                     &event_thumbnails,
+                    &event_local_server,
                 );
             }
             tracing::debug!("MPV application event pump stopped");
@@ -1789,9 +2197,15 @@ impl NativePlaybackBridge {
         // Direct HTTP(S) streams go straight to libmpv. Only URLs served by
         // the embedded stream-server (torrents, archives, proxied sources)
         // need it, and it is started lazily at this exact point.
-        if self.local_server.is_local_url(&url) && !self.local_server.is_running() {
-            self.request_local_server_start(ui, navigation);
-            return;
+        let local_stream = self.local_server.is_local_url(&url);
+        if local_stream {
+            // Playback is using the embedded torrent engine: keep it awake
+            // and cancel any pending idle auto-park timer.
+            self.local_server.note_playback_active();
+            if !self.local_server.is_running() {
+                self.request_local_server_start(ui, navigation);
+                return;
+            }
         }
 
         let resume_at = resume_time(player);
@@ -2605,6 +3019,7 @@ impl NativePlaybackBridge {
             let navigation = navigation.clone();
             let discord_rpc = self.discord_rpc.clone();
             let thumbnails = self.thumbnails.clone();
+            let local_server = self.local_server.clone();
             let pip_controller = pip_controller.clone();
             move || {
                 if play_next(&core) {
@@ -2665,6 +3080,7 @@ impl NativePlaybackBridge {
                     &session,
                     &discord_rpc,
                     &thumbnails,
+                    &local_server,
                 );
                 if let Some(ui) = weak.upgrade() {
                     if !navigation.is_player_visible() {
@@ -2706,6 +3122,7 @@ impl NativePlaybackBridge {
             let navigation = navigation.clone();
             let discord_rpc = self.discord_rpc.clone();
             let thumbnails = self.thumbnails.clone();
+            let local_server = self.local_server.clone();
             let pip_controller = pip_controller.clone();
             move |video_id| {
                 let video_id = video_id.to_string();
@@ -2775,6 +3192,7 @@ impl NativePlaybackBridge {
                     &session,
                     &discord_rpc,
                     &thumbnails,
+                    &local_server,
                 );
                 if let Some(ui) = weak.upgrade() {
                     if !navigation.is_player_visible() {
@@ -2816,6 +3234,7 @@ impl NativePlaybackBridge {
             let navigation = navigation.clone();
             let discord_rpc = self.discord_rpc.clone();
             let thumbnails = self.thumbnails.clone();
+            let local_server = self.local_server.clone();
             let pip_controller = pip_controller.clone();
             move |index, video_id| {
                 let video_id = video_id.to_string();
@@ -2857,6 +3276,7 @@ impl NativePlaybackBridge {
                     &session,
                     &discord_rpc,
                     &thumbnails,
+                    &local_server,
                 );
                 if let Some(ui) = weak.upgrade() {
                     if !navigation.is_player_visible() {
@@ -2904,6 +3324,7 @@ impl NativePlaybackBridge {
             let media_session = self.media_session.clone();
             let autohide_task = self.autohide_task.clone();
             let thumbnails = self.thumbnails.clone();
+            let local_server = self.local_server.clone();
             let pip_controller = pip_controller.clone();
             move || {
                 // Release the OS media controls and wake lock up front, so an exit
@@ -2942,7 +3363,11 @@ impl NativePlaybackBridge {
                     &session,
                     &discord_rpc,
                     &thumbnails,
+                    &local_server,
                 );
+                // Leaving the player: release Skia's cached poster/backdrop
+                // GPU textures now instead of waiting for the next frame.
+                i_slint_renderer_skia::purge_gpu_caches();
             }
         });
 
@@ -3221,9 +3646,22 @@ fn handle_event(
     runtime_handle: &tokio::runtime::Handle,
     shader_coordinator: &SharedShaderCoordinator,
     thumbnails: &crate::thumbnail_preview::ThumbnailPreview,
+    local_server: &crate::stream_server_host::LocalServerHost,
 ) {
     match event {
         PlaybackEvent::State(state) => {
+            if state.loading || state.loaded {
+                // Playback of a local (torrent/archive/proxy) stream is active:
+                // keep the embedded torrent engine resident and cancel any
+                // pending idle auto-park. Direct HTTP(S) streams don't touch it.
+                let local_stream = lock_session(session)
+                    .url
+                    .as_deref()
+                    .is_some_and(|url| local_server.is_local_url(url));
+                if local_stream {
+                    local_server.note_playback_active();
+                }
+            }
             let previous = read_state(state_slot).clone();
             if previous.loading != state.loading
                 || previous.loaded != state.loaded
@@ -3269,6 +3707,13 @@ fn handle_event(
             );
         }
         PlaybackEvent::FileLoaded => {
+            let local_stream = lock_session(session)
+                .url
+                .as_deref()
+                .is_some_and(|url| local_server.is_local_url(url));
+            if local_stream {
+                local_server.note_playback_active();
+            }
             let (load_elapsed_ms, thumbnail_source, pause_restore, pending_subtitles) = {
                 let mut session = lock_session(session);
                 (
@@ -3325,6 +3770,7 @@ fn handle_event(
                             }
                         }
                     });
+                    local_server.mark_playback_idle();
                     return;
                 }
                 let binge = core
@@ -3352,7 +3798,10 @@ fn handle_event(
                         }
                     });
                 }
-            } else {
+            } else if !matches!(reason, EndReason::Stopped | EndReason::Quit) {
+                // Only real playback failures trigger recovery/error UI.
+                // Stopped/Quit are the normal result of closing the player,
+                // switching streams or tearing down the engine.
                 match schedule_automatic_recovery(
                     &read_state(state_slot),
                     session,
@@ -3371,6 +3820,9 @@ fn handle_event(
                     }
                 }
             }
+            // Playback stopped: if nothing starts playing again before the
+            // idle delay elapses, the embedded stream-server parks itself.
+            local_server.mark_playback_idle();
         }
         PlaybackEvent::FrameCaptured { request_id, path } => {
             tracing::info!(request_id, path = %path.display(), "frame captured");
@@ -4505,7 +4957,6 @@ fn install_renderer(
     let mut last_reported_load = None;
     let mut last_player_visible: Option<bool> = None;
     let mut missing_context_logged = false;
-    let mut engine_error_logged = false;
     let mut allocated_size: Option<(i32, i32)> = None;
     let mut pending_size: Option<(i32, i32)> = None;
     let mut pending_size_since = Instant::now();
@@ -4547,35 +4998,50 @@ fn install_renderer(
                         return;
                     };
                     let player_visible = ui.get_show_player();
-                    if last_player_visible != Some(player_visible) {
+                    let visibility_changed = last_player_visible != Some(player_visible);
+                    if visibility_changed {
                         last_player_visible = Some(player_visible);
                         tracing::info!(player_visible, "player render visibility changed");
                     }
 
                     if !player_visible {
-                        if context.take().is_some() {
+                        if visibility_changed || context.is_some() {
+                            let had_context = context.take().is_some();
                             // The player was closed: dropping the render
                             // context frees the double-buffered video textures,
                             // then the idle libmpv engine is parked so its
-                            // decoders and buffers return to the OS.
-                            render_target_ready = false;
-                            allocated_size = None;
-                            pending_size = None;
-                            initial_surface_logged = false;
-                            last_reported_load = None;
-                            missing_context_logged = false;
-                            engine_error_logged = false;
+                            // decoders and buffers return to the OS. This also
+                            // covers closing before the render context was
+                            // ever created (an in-flight engine start is
+                            // cancelled by `park`).
+                            if had_context {
+                                render_target_ready = false;
+                                allocated_size = None;
+                                pending_size = None;
+                                initial_surface_logged = false;
+                                last_reported_load = None;
+                                missing_context_logged = false;
+                            }
+                            engine.set_renderer_ready(false);
                             engine.park();
-                            tracing::info!(
-                                "released MPV render targets and parked the playback engine"
-                            );
-                            let redraw_weak = window_weak.clone();
-                            let _ = slint::invoke_from_event_loop(move || {
-                                if let Some(ui) = redraw_weak.upgrade() {
-                                    ui.set_player_video_frame(slint::Image::default());
-                                    ui.set_player_has_video_frame(false);
-                                }
-                            });
+                            // Release the throwaway D3D11 pre-warm device too:
+                            // keeping it alive after the player closes pinned
+                            // ~27 driver threads and >100 MB private bytes.
+                            crate::gpu_prewarm::release();
+                            prewarm_spawned = false;
+                            if had_context {
+                                tracing::info!(
+                                    "released MPV render targets and parked the playback engine"
+                                );
+                                let redraw_weak = window_weak.clone();
+                                let _ = slint::invoke_from_event_loop(move || {
+                                    if let Some(ui) = redraw_weak.upgrade() {
+                                        ui.set_player_video_frame(slint::Image::default());
+                                        ui.set_player_has_video_frame(false);
+                                    }
+                                    i_slint_renderer_skia::purge_gpu_caches();
+                                });
+                            }
                         }
                         return;
                     }
@@ -4596,8 +5062,11 @@ fn install_renderer(
                     }
 
                     if context.is_none() && crate::gpu_prewarm::is_ready() {
-                        match engine.ensure_render_source() {
-                            Ok(source) => {
+                        // Never start libmpv synchronously on the render
+                        // thread: the lazy controller starts it on a worker
+                        // and we poll for the render source between frames.
+                        match engine.render_source_if_ready() {
+                            Some(source) => {
                                 match create_render_context(&source, &window_weak, graphics_api) {
                                     Ok(mut render_context) => {
                                         let diagnostics =
@@ -4654,6 +5123,9 @@ fn install_renderer(
                                         pending_size_since = Instant::now();
                                         context = Some(render_context);
                                         missing_context_logged = false;
+                                        // The MPV render context now exists: release
+                                        // held commands such as `Load`.
+                                        engine.set_renderer_ready(true);
                                         tracing::info!(
                                             "MPV OpenGL render context created for the opened player"
                                         );
@@ -4664,21 +5136,29 @@ fn install_renderer(
                                             %error,
                                             "could not create MPV render context"
                                         );
+                                        // Do not leave playback waiting forever on
+                                        // a context that cannot be created; let the
+                                        // attempt proceed so the failure surfaces.
+                                        engine.set_renderer_ready(true);
                                     }
                                 }
                             }
-                            Err(error) => {
-                                if !engine_error_logged {
-                                    engine_error_logged = true;
-                                    tracing::error!(
-                                        %error,
-                                        "could not start the libmpv playback engine for rendering"
-                                    );
-                                    show_player_error(
-                                        &window_weak,
-                                        format!("Could not start video playback: {error}"),
-                                    );
-                                }
+                            None => {
+                                // Ask the lazy controller to start the engine
+                                // (replaying persistent preferences) and keep
+                                // redrawing while the loading shell is shown.
+                                engine.request_start();
+                                let redraw_weak = window_weak.clone();
+                                tokio::spawn(async move {
+                                    tokio::time::sleep(Duration::from_millis(25)).await;
+                                    let _ = slint::invoke_from_event_loop(move || {
+                                        if let Some(ui) = redraw_weak.upgrade()
+                                            && ui.get_show_player()
+                                        {
+                                            ui.window().request_redraw();
+                                        }
+                                    });
+                                });
                             }
                         }
                     }
@@ -4686,8 +5166,8 @@ fn install_renderer(
                     let Some(context) = context.as_mut() else {
                         if !missing_context_logged && crate::gpu_prewarm::is_ready() {
                             missing_context_logged = true;
-                            tracing::warn!(
-                                "player is visible but the MPV render context is unavailable"
+                            tracing::debug!(
+                                "player is visible while the MPV render context is still starting"
                             );
                         }
                         return;
@@ -4797,10 +5277,13 @@ fn install_renderer(
                             ui.set_player_video_frame(slint::Image::default());
                             ui.set_player_has_video_frame(false);
                         }
+                        i_slint_renderer_skia::purge_gpu_caches();
                     }) {
                         tracing::debug!(%error, "could not queue MPV surface teardown update");
                     }
                     context = None;
+                    engine.set_renderer_ready(false);
+                    crate::gpu_prewarm::release();
                     let shader_update = {
                         let mut coordinator = lock_shader_coordinator(&shader_coordinator);
                         coordinator.context_torn_down()
@@ -4811,7 +5294,6 @@ fn install_renderer(
                     last_reported_load = None;
                     last_player_visible = None;
                     missing_context_logged = false;
-                    engine_error_logged = false;
                     allocated_size = None;
                     pending_size = None;
                 }
@@ -5161,6 +5643,7 @@ fn unload_player(
     session: &Mutex<SessionState>,
     discord_rpc: &Arc<crate::discord::DiscordRpc>,
     thumbnails: &crate::thumbnail_preview::ThumbnailPreview,
+    local_server: &crate::stream_server_host::LocalServerHost,
 ) {
     cancel_statistics_poll(statistics_poll);
     let mut current = lock_session(session);
@@ -5180,6 +5663,9 @@ fn unload_player(
     thumbnails.unload(next_generation);
     let _ = discord_rpc.clear_activity();
     log_command(controller.send(PlaybackCommand::Stop));
+    // The player is gone: let the embedded stream-server park itself after
+    // the idle delay unless another local stream starts before then.
+    local_server.mark_playback_idle();
     core.dispatch(RuntimeAction {
         field: Some(AppModelField::Player),
         action: Action::Unload,

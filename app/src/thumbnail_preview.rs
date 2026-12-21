@@ -73,6 +73,16 @@ impl ThumbnailPreview {
             .runtime
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Re-check under the runtime mutex: a concurrent first hover may have
+        // started the worker between the fast-path check and taking the lock.
+        if let Some(controller) = lock_controller(&self.shared.controller).clone() {
+            return Ok(controller);
+        }
+        if let Some(runtime) = runtime_slot.as_ref() {
+            let controller = runtime.controller();
+            *lock_controller(&self.shared.controller) = Some(controller.clone());
+            return Ok(controller);
+        }
         let weak: Weak<ThumbnailShared> = Arc::downgrade(&self.shared);
         let sink: ThumbnailEventSink = Arc::new(move |event| {
             if let Some(shared) = weak.upgrade() {

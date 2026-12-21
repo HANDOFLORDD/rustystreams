@@ -17,6 +17,12 @@ use tokio::task::JoinHandle;
 
 use crate::{MainWindow, tray};
 
+/// Automatic GitHub release polling is disabled in this build: the project
+/// has no published release repository yet, so checking every startup only
+/// produced a "failed to fetch GitHub releases" warning. Set to `true` and
+/// point `REPOSITORY_OWNER`/`REPOSITORY_NAME` at the real repository to enable
+/// manual and automatic update checks.
+const UPDATES_ENABLED: bool = false;
 const REPOSITORY_OWNER: &str = "rustystreams";
 const REPOSITORY_NAME: &str = "rustystreams";
 #[cfg(target_os = "windows")]
@@ -83,7 +89,7 @@ impl Drop for BusyGuard {
 }
 
 pub struct UpdaterHandle {
-    scheduled_check: JoinHandle<()>,
+    scheduled_check: Option<JoinHandle<()>>,
 }
 
 #[derive(Clone)]
@@ -120,7 +126,9 @@ impl InstallerLauncher {
 
 impl UpdaterHandle {
     pub fn shutdown(&self) {
-        self.scheduled_check.abort();
+        if let Some(task) = &self.scheduled_check {
+            task.abort();
+        }
     }
 }
 
@@ -143,7 +151,7 @@ pub(crate) fn setup(
     ui.set_settings_update_state(SettingsUpdateState::Current as i32);
     ui.set_settings_update_version(env!("CARGO_PKG_VERSION").into());
     ui.set_settings_update_action_kind(SettingsUpdateAction::CheckNow as i32);
-    ui.set_settings_update_action_enabled(true);
+    ui.set_settings_update_action_enabled(UPDATES_ENABLED);
     let tray_view = tray.map(tray::Tray::view);
     if let Some(tray) = tray_view.as_ref() {
         tray.set_update_state(SettingsUpdateState::Current as i32);
@@ -195,12 +203,14 @@ pub(crate) fn setup(
 
     let scheduled_updater = updater;
     let scheduled_views = views;
-    let scheduled_check = tokio::spawn(async move {
-        // Avoid adding network work to first paint and stream-server startup.
-        tokio::time::sleep(Duration::from_secs(20)).await;
-        scheduled_updater
-            .check(scheduled_views, CheckKind::Automatic)
-            .await;
+    let scheduled_check = UPDATES_ENABLED.then(|| {
+        tokio::spawn(async move {
+            // Avoid adding network work to first paint and stream-server startup.
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            scheduled_updater
+                .check(scheduled_views, CheckKind::Automatic)
+                .await;
+        })
     });
 
     UpdaterHandle { scheduled_check }
@@ -229,6 +239,10 @@ impl Updater {
     }
 
     async fn check(&self, views: UpdateViews, kind: CheckKind) {
+        if !UPDATES_ENABLED {
+            tracing::debug!("application update checks are disabled in this build");
+            return;
+        }
         let Some(_busy) = self.try_begin() else {
             return;
         };

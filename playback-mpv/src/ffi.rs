@@ -19,6 +19,9 @@ pub const FORMAT_NODE_ARRAY: c_int = 7;
 pub const FORMAT_NODE_MAP: c_int = 8;
 pub const FORMAT_BYTE_ARRAY: c_int = 9;
 
+/// `MPV_ERROR_PROPERTY_FORMAT`: the property rejects the requested format.
+pub const MPV_ERROR_PROPERTY_FORMAT: c_int = -9;
+
 pub const EVENT_NONE: c_int = 0;
 pub const EVENT_SHUTDOWN: c_int = 1;
 pub const EVENT_COMMAND_REPLY: c_int = 5;
@@ -265,12 +268,16 @@ type RenderFn = unsafe extern "C" fn(*mut MpvRenderContext, *mut MpvRenderParam)
 type RenderFreeFn = unsafe extern "C" fn(*mut MpvRenderContext);
 
 enum MpvRuntimeModule {
+    #[cfg(not(target_os = "windows"))]
     Linked,
     Dynamic { _library: Library },
 }
 
 // The symbols are provided by the pinned MPV import library selected by build.rs.
 // Keeping this list explicit makes the unsafe ABI surface small and auditable.
+// Windows never statically imports libmpv: every runtime is loaded through
+// `MpvApi::dynamic` only when the user actually starts playback.
+#[cfg(not(target_os = "windows"))]
 unsafe extern "C" {
     fn mpv_client_api_version() -> c_ulong;
     fn mpv_error_string(code: c_int) -> *const c_char;
@@ -401,19 +408,29 @@ impl MpvApi {
         Self::pinned_runtime()
     }
 
-    /// Returns the pinned build linked into this application.
+    /// Returns the runtime linked into this application on non-Windows targets.
     ///
-    /// Swappable runtimes are deliberately not considered here. Components that
-    /// gain nothing from them stay on the build the application is tested
-    /// against, so a defect in a bundled or user-supplied module cannot reach
-    /// them.
+    /// On Windows libmpv is loaded dynamically (`libmpv-2.dll` beside the
+    /// executable) the first time a decoder or render context is actually
+    /// needed, so the process image carries no eager libmpv import.
     pub fn pinned_runtime() -> Result<Arc<Self>, MpvError> {
-        let api = Self::from_linked();
-        api.api_version().ensure_compatible()?;
-        tracing::debug!("using linked MPV runtime");
-        Ok(Arc::new(api))
+        #[cfg(target_os = "windows")]
+        {
+            let path = windows_runtime_path()?;
+            let api = Self::dynamic(&path)?;
+            tracing::debug!(path = %path.display(), "using dynamically loaded MPV runtime");
+            Ok(Arc::new(api))
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let api = Self::from_linked();
+            api.api_version().ensure_compatible()?;
+            tracing::debug!("using linked MPV runtime");
+            Ok(Arc::new(api))
+        }
     }
 
+    #[cfg(not(target_os = "windows"))]
     fn from_linked() -> Self {
         Self {
             _runtime: MpvRuntimeModule::Linked,
@@ -641,6 +658,37 @@ fn load_runtime_symbol<T: Copy>(
         })
 }
 
+#[cfg(target_os = "windows")]
+fn windows_runtime_path() -> Result<PathBuf, MpvError> {
+    if let Some(path) = env::var_os("STREMIO_MPV_RUNTIME").filter(|path| !path.is_empty()) {
+        return Ok(PathBuf::from(path));
+    }
+    let adjacent = env::current_exe()
+        .ok()
+        .and_then(|executable| executable.parent().map(|dir| dir.join("libmpv-2.dll")));
+    if let Some(path) = adjacent.as_ref()
+        && path.is_file()
+    {
+        return Ok(path.clone());
+    }
+    #[cfg(test)]
+    {
+        // Unit tests execute from Cargo's build-script output directory, while
+        // `build.rs` deploys the DLL into the profile directory.
+        let test_path = PathBuf::from(env!("RUSTYSTREAMS_MPV_DLL"));
+        if test_path.is_file() {
+            return Ok(test_path);
+        }
+    }
+    let path = adjacent.unwrap_or_else(|| PathBuf::from("libmpv-2.dll"));
+    Err(MpvError::RuntimeLoad {
+        path,
+        message: "libmpv-2.dll was not found next to the RustyStreams executable. \
+                  Reinstall RustyStreams or restore the missing DLL beside rustystreams.exe."
+            .to_owned(),
+    })
+}
+
 fn adjacent_omniphony_runtime_candidates() -> Vec<PathBuf> {
     let Ok(executable) = env::current_exe() else {
         return Vec::new();
@@ -773,30 +821,45 @@ impl MpvClient {
     }
 
     pub fn set_flag(&self, name: &str, enabled: bool) -> Result<(), MpvError> {
-        let name = CString::new(name)?;
+        let cname = CString::new(name)?;
         let mut value: c_int = enabled.into();
         // SAFETY: MPV copies the scalar during this synchronous call.
-        self.api.result(unsafe {
+        let code = unsafe {
             (self.api.set_property)(
                 self.handle(),
-                name.as_ptr(),
+                cname.as_ptr(),
                 FORMAT_FLAG,
                 (&mut value as *mut c_int).cast(),
             )
-        })
+        };
+        // Newer mpv builds reject some flag property assignments with
+        // MPV_FORMAT_FLAG (-9); the string property parser accepts "yes"/"no"
+        // for every flag option.
+        if code == MPV_ERROR_PROPERTY_FORMAT {
+            return self.set_string(name, if enabled { "yes" } else { "no" });
+        }
+        self.api.result(code)
     }
 
     pub fn set_double(&self, name: &str, mut value: f64) -> Result<(), MpvError> {
-        let name = CString::new(name)?;
+        let cname = CString::new(name)?;
         // SAFETY: MPV copies the scalar during this synchronous call.
-        self.api.result(unsafe {
+        let code = unsafe {
             (self.api.set_property)(
                 self.handle(),
-                name.as_ptr(),
+                cname.as_ptr(),
                 FORMAT_DOUBLE,
                 (&mut value as *mut f64).cast(),
             )
-        })
+        };
+        // Some properties only accept MPV_FORMAT_FLOAT/NODE in newer mpv
+        // versions and answer -9 to MPV_FORMAT_DOUBLE. Re-encode through the
+        // string property path, which parses into whatever type the property
+        // expects and removes the warning spam from such mismatches.
+        if code == MPV_ERROR_PROPERTY_FORMAT && value.is_finite() {
+            return self.set_string(name, &format!("{value}"));
+        }
+        self.api.result(code)
     }
 
     pub fn set_string(&self, name: &str, value: &str) -> Result<(), MpvError> {

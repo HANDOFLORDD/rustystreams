@@ -62,6 +62,17 @@ pub fn install(ui: &MainWindow, runtime: Arc<Runtime<DesktopEnv, AppModel>>) {
     let last_focus_sync = Cell::new(Instant::now());
     crate::window_hooks::register(ui, move |_window, event| {
         match event {
+            // Minimizing (or fully occluding) the window: release Skia's GPU
+            // texture/buffer caches instead of keeping posters decoded in VRAM
+            // for a window nobody can see.
+            winit::event::WindowEvent::Occluded(true) => {
+                i_slint_renderer_skia::purge_gpu_caches();
+            }
+            winit::event::WindowEvent::Resized(size)
+                if size.width == 0 || size.height == 0 =>
+            {
+                i_slint_renderer_skia::purge_gpu_caches();
+            }
             winit::event::WindowEvent::Focused(true)
                 if last_focus_sync.get().elapsed() >= FOCUS_SYNC_DEBOUNCE =>
             {

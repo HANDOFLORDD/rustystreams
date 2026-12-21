@@ -183,7 +183,7 @@ fn required_utf8_arg(value: Option<OsString>, name: &str) -> Result<String> {
 
 fn make_socket_name() -> Result<String> {
     let nonce = Uuid::new_v4().as_u128() as u64;
-    let filename = format!("snc-{}-{nonce:016x}.sock", std::process::id(),);
+    let filename = format!("rs-{}-{nonce:016x}.sock", std::process::id(),);
     std::env::temp_dir()
         .join(filename)
         .into_os_string()
@@ -337,6 +337,11 @@ fn run_reporter(args: &ReporterArgs) -> Result<()> {
         pending_dump_path: Mutex::new(None),
         report: Arc::clone(&report),
     };
+    // Now that the IPC socket is bound and the helper is about to block in
+    // its idle wait loop, return its pages to the OS. Without this the helper
+    // kept ~18 MB resident just for sitting idle next to the app.
+    trim_reporter_working_set();
+
     let shutdown = AtomicBool::new(false);
     let server_result = server.run(Box::new(handler), &shutdown, None);
 
@@ -352,6 +357,14 @@ fn run_reporter(args: &ReporterArgs) -> Result<()> {
 
     server_result.context("crash reporter IPC loop failed")
 }
+
+#[cfg(windows)]
+fn trim_reporter_working_set() {
+    crate::process::trim_working_set();
+}
+
+#[cfg(not(windows))]
+fn trim_reporter_working_set() {}
 
 fn make_dump_path(crash_dir: &Path, crashed_pid: u32) -> PathBuf {
     let timestamp = Utc::now().format("%Y%m%dT%H%M%S%.3fZ");
@@ -406,7 +419,7 @@ fn append_crash_log(
 fn crash_dialog_message(log_dir: &Path, report: &CrashReport) -> String {
     match (&report.dump_path, &report.error) {
         (Some(path), None) => format!(
-            "RustyStreams closed unexpectedly.\n\nA diagnostic minidump was saved to:\n{}\n\nPlease include this file and stremio.log when reporting the issue.\n\nOpen the crash reports folder?",
+            "RustyStreams closed unexpectedly.\n\nA diagnostic minidump was saved to:\n{}\n\nPlease include this file and rustystreams.log when reporting the issue.\n\nOpen the crash reports folder?",
             path.display()
         ),
         _ => format!(

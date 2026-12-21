@@ -42,6 +42,9 @@ pub struct AppConfig {
     /// When false, the embedded stream-server (libtorrent / archive / YouTube
     /// backend) is never started: only direct HTTP(S) stream URLs are played.
     pub local_torrent_engine_enabled: bool,
+    /// Opt-in notification-area icon. Disabled by default: with no tray icon,
+    /// closing the main window exits the application cleanly.
+    pub show_tray_icon: bool,
 }
 
 fn default_font_family() -> String {
@@ -175,6 +178,7 @@ impl Default for AppConfig {
             region: "US".to_owned(),
             home_row_order: Vec::new(),
             local_torrent_engine_enabled: true,
+            show_tray_icon: false,
         }
     }
 }
@@ -411,6 +415,17 @@ mod tests {
 
         assert!(config.migrate());
         assert_eq!(config.hover_trailer_preview_delay_ms, 250);
+    }
+
+    #[test]
+    fn system_tray_icon_is_opt_in_for_new_and_existing_configs() {
+        assert!(!AppConfig::default().show_tray_icon);
+        let parsed: AppConfig = serde_json::from_str(r#"{"config_version":3}"#)
+            .expect("minimal config should still deserialize");
+        assert!(!parsed.show_tray_icon);
+        let enabled: AppConfig =
+            serde_json::from_str(r#"{"show_tray_icon":true}"#).expect("explicit opt-in parses");
+        assert!(enabled.show_tray_icon);
     }
 
     #[test]

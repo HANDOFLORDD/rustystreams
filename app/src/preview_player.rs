@@ -8,7 +8,12 @@
 //! carries a generation so frames from a trailer the pointer already left are
 //! dropped instead of flashing into the popup of the next card.
 
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::{
+    sync::{Arc, Mutex, MutexGuard, Weak},
+    time::Duration,
+};
+
+const PREVIEW_IDLE_RELEASE_DELAY: Duration = Duration::from_secs(6);
 
 use playback_mpv::{
     MpvError, PreviewController, PreviewEvent, PreviewFrame, PreviewRuntime, PreviewSource,
@@ -36,6 +41,10 @@ struct PreviewShared {
     /// On-demand decoder runtime. Its worker sink only keeps a
     /// `Weak<PreviewShared>` so this does not form a reference cycle.
     runtime: Mutex<Option<PreviewRuntime>>,
+    /// Delayed release of an idle decoder after the popup closes, so quickly
+    /// moving across cards never joins a worker thread on the UI thread.
+    runtime_handle: Option<tokio::runtime::Handle>,
+    idle_release_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     starter: PreviewRuntimeStarter,
     ui: slint::Weak<MainWindow>,
 }
@@ -56,6 +65,8 @@ impl PreviewPlayer {
                 state: Mutex::new(PreviewState::new(enabled)),
                 controller: Mutex::new(None),
                 runtime: Mutex::new(None),
+                runtime_handle: tokio::runtime::Handle::try_current().ok(),
+                idle_release_task: Mutex::new(None),
                 starter,
                 ui,
             }),
@@ -76,6 +87,16 @@ impl PreviewPlayer {
             .runtime
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Re-check under the runtime mutex: a concurrent hover may have
+        // finished starting the decoder while this thread waited for the lock.
+        if let Some(controller) = lock_controller(&self.shared.controller).clone() {
+            return Ok(controller);
+        }
+        if let Some(runtime) = runtime_slot.as_ref() {
+            let controller = runtime.controller();
+            *lock_controller(&self.shared.controller) = Some(controller.clone());
+            return Ok(controller);
+        }
         let weak: Weak<PreviewShared> = Arc::downgrade(&self.shared);
         let sink: PreviewEventSink = Arc::new(move |event| {
             if let Some(shared) = weak.upgrade() {
@@ -93,6 +114,7 @@ impl PreviewPlayer {
     }
 
     /// Stops and joins the hover-preview decoder worker, returning its memory.
+    /// Must only run off the UI thread when a worker may still be alive.
     fn release_runtime(&self) {
         let runtime = self
             .shared
@@ -109,8 +131,21 @@ impl PreviewPlayer {
         lock_state(&self.shared.state).worker_ready = false;
     }
 
+    fn cancel_idle_release(&self) {
+        if let Some(task) = self
+            .shared
+            .idle_release_task
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            task.abort();
+        }
+    }
+
     /// Releases the decoder worker and its buffers (used on app shutdown).
     pub fn shutdown(&self) {
+        self.cancel_idle_release();
         self.release_runtime();
     }
 
@@ -127,6 +162,17 @@ impl PreviewPlayer {
     /// Runs on the UI thread, so the popup's text is populated in the same
     /// frame the popup becomes visible even when no trailer can be decoded.
     pub fn begin(&self, ui: &MainWindow, trailer: &TrailerPreview) {
+        // Mark a session active (and invalidate any pending idle release)
+        // before the slower runtime start so an in-flight grace timer can
+        // never tear down the decoder we are about to use.
+        self.cancel_idle_release();
+        {
+            let mut state = lock_state(&self.shared.state);
+            state.generation = state.generation.wrapping_add(1);
+            state.active_id = Some(trailer.meta_id.clone());
+            state.has_frame = false;
+            state.loading = false;
+        }
         let enabled = lock_state(&self.shared.state).enabled;
         let mut decoder_error = None;
         if enabled && trailer.stream_url.is_some() && self.controller().is_none() {
@@ -136,9 +182,6 @@ impl PreviewPlayer {
         }
         let (source, projection) = {
             let mut state = lock_state(&self.shared.state);
-            state.generation = state.generation.wrapping_add(1);
-            state.active_id = Some(trailer.meta_id.clone());
-            state.has_frame = false;
             let playable = state.enabled && state.worker_ready && trailer.stream_url.is_some();
             state.loading = playable;
             state.status = if !state.enabled {
@@ -174,22 +217,104 @@ impl PreviewPlayer {
         }
     }
 
-    /// Ends the session, stops playback and releases the preview decoder.
+    /// Ends the session and stops playback immediately. The decoder worker is
+    /// kept warm briefly so moving the pointer across cards stays smooth, then
+    /// released off the UI thread if no new session opened in the meantime.
     pub fn dismiss(&self) {
-        let projection = {
+        let (generation, projection) = {
             let mut state = lock_state(&self.shared.state);
             state.generation = state.generation.wrapping_add(1);
             state.active_id = None;
             state.loading = false;
             state.has_frame = false;
             state.status = String::new();
-            state.projection()
+            (state.generation, state.projection())
         };
         if let Some(controller) = self.controller() {
             log_worker_command(controller.stop());
         }
-        self.release_runtime();
+        self.schedule_idle_release(generation);
         self.schedule_projection_with_clear(projection);
+    }
+
+    fn schedule_idle_release(&self, generation: u64) {
+        self.cancel_idle_release();
+        let weak = Arc::downgrade(&self.shared);
+        if let Some(handle) = self.shared.runtime_handle.clone() {
+            let task = handle.spawn(async move {
+                tokio::time::sleep(PREVIEW_IDLE_RELEASE_DELAY).await;
+                let Some(shared) = weak.upgrade() else {
+                    return;
+                };
+                let still_dismissed = {
+                    let state = lock_state(&shared.state);
+                    state.active_id.is_none() && state.generation == generation
+                };
+                if !still_dismissed {
+                    return;
+                }
+                let _ = tokio::task::spawn_blocking(move || {
+                    let player = PreviewPlayer { shared };
+                    if player.release_runtime_if_idle(generation) {
+                        tracing::debug!(
+                            generation,
+                            "released idle hover preview decoder after grace period"
+                        );
+                    }
+                })
+                .await;
+            });
+            *self
+                .shared
+                .idle_release_task
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(task);
+        } else {
+            let _ = std::thread::Builder::new()
+                .name("mpv-preview-idle".to_owned())
+                .spawn(move || {
+                    std::thread::sleep(PREVIEW_IDLE_RELEASE_DELAY);
+                    if let Some(shared) = weak.upgrade() {
+                        let player = PreviewPlayer { shared };
+                        if player.release_runtime_if_idle(generation) {
+                            tracing::debug!(
+                                generation,
+                                "released idle hover preview decoder after grace period"
+                            );
+                        }
+                    }
+                });
+        }
+    }
+
+    /// Takes and shuts down the runtime only if the session that scheduled the
+    /// release is still the dismissed, inactive one.
+    fn release_runtime_if_idle(&self, generation: u64) -> bool {
+        let mut runtime_slot = self
+            .shared
+            .runtime
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        {
+            let state = lock_state(&self.shared.state);
+            if state.active_id.is_some() || state.generation != generation {
+                return false;
+            }
+        }
+        let runtime = runtime_slot.take();
+        *lock_controller(&self.shared.controller) = None;
+        let Some(runtime) = runtime else {
+            return false;
+        };
+        // Keep holding the runtime slot until the old worker is joined and
+        // `worker_ready` reflects the shutdown, so a concurrent `begin` can
+        // only start a fresh worker after this release completes.
+        if let Err(error) = runtime.shutdown() {
+            tracing::debug!(%error, "hover preview worker did not stop cleanly");
+        }
+        lock_state(&self.shared.state).worker_ready = false;
+        drop(runtime_slot);
+        true
     }
 
     /// Flips the mute state and returns the new value.

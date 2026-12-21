@@ -847,10 +847,15 @@ mod tests {
 
     #[test]
     fn cache_path_is_stable_and_sharded() {
+        let _ = crate::paths::initialize();
         let first = cache_path("https://example.com/poster.jpg");
         let second = cache_path("https://example.com/poster.jpg");
         assert_eq!(first, second);
-        assert!(first.parent().and_then(|path| path.file_name()).is_some());
+        let shard = first
+            .parent()
+            .and_then(|path| path.file_name())
+            .and_then(|name| name.to_str());
+        assert_eq!(shard.map(str::len), Some(2));
     }
 
     #[test]

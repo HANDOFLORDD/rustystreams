@@ -1049,7 +1049,19 @@ pub fn start_event_loop(
 
 fn handle_core_event(event: Event, ui_weak: &slint::Weak<MainWindow>) {
     if let Event::Error { error, .. } = &event {
-        tracing::warn!("core error event received");
+        // Guest profiles legitimately get `UserNotLoggedIn` from core models
+        // (library/addon sync) while playing; it is not a failure worth a
+        // warning log or an error banner.
+        if matches!(
+            error,
+            stremio_core::models::ctx::CtxError::Other(
+                stremio_core::models::ctx::OtherError::UserNotLoggedIn
+            )
+        ) {
+            tracing::debug!("core skipped guest-profile sync error");
+            return;
+        }
+        tracing::warn!(error = ?error, "core error event received");
         let ui_weak = ui_weak.clone();
         let message = format!("{error:?}");
         let _ = slint::invoke_from_event_loop(move || {

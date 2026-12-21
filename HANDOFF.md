@@ -73,6 +73,72 @@ images — which is why bundling `intro-background.png` at 1920×1080 alone cost
 
 ---
 
+### Pass 2 benchmark update (final binary after the post-audit pass)
+
+Same test machine, `scripts/measure_app.ps1`, 12 s idle after startup, warm
+runs 1–4 of the final `target\release\rustystreams.exe` (first launch after
+replacing the exe is slower: 584 ms to window / 696 ms wall, Defender/cold
+shell; runs 2–4 are the steady-state numbers cited below).
+
+| Metric | Before (upstream v1.0.6 warm) | Pass 1 (`7037ae9`, warm) | Pass 2 final (warm) | Pass 2 vs Before |
+| --- | --- | --- | --- | --- |
+| Startup (log start → startup complete) | 328.8 ms | 194–224 ms (median 200 ms) | **185.8–194.5 ms (median 190.7 ms)** | −42% |
+| Window visible (`MainWindowHandle` ≠ 0) | 154 ms | 150–154 ms | **147–157 ms** (runs 2–4; run 1 after rebuild 584 ms) | ≈same |
+| **Main process Working Set (idle)** | **774.8 MB** | **168.7 MB** (166.5–169.8) | **61.4 MB** (58.8–69.5) | **−92%** |
+| **Main process Private bytes (idle)** | **759.4 MB** | **261.4 MB** (261.0–266.6) | **233.2 MB** (227.9–237.7) | **−69%** |
+| **Process-tree Working Set (idle)** | **793.4 MB** | **187.6 MB** (185.2–188.5) | **62.7 MB** (60.1–70.9) | **−92%** |
+| **Process-tree Private bytes (idle)** | **780.1 MB** | **282.1 MB** (281.7–287.3) | **240.5 MB** (235.5–245.2) | **−69%** |
+| Crash-monitor helper (WS / Private) | — | ~18.6 / ~20.7 MB | **1.33 / 7.56 MB** | — |
+| Process count | 2 | 2 | 2 | 0 |
+| Graceful close via `WM_CLOSE` | 328–334 ms | 208–221 ms | **215–222 ms (median 215 ms)** | −35% |
+| Leftover processes after close | 0 | 0 | 0 | clean |
+
+**Read the Working Set number carefully:** Pass 2 adds an explicit
+`EmptyWorkingSet` / `SetProcessWorkingSetSizeEx(-1,-1)` trim (`process::
+trim_working_set`) after startup, after the player parks and after the idle
+server stops. Idle pages are therefore paged out (WS ~60 MB), while **private
+commit is ~233 MB** — that is the honest steady-state memory footprint; pages
+fault back into the working set as the user interacts. Private commit still
+dropped ~28 MB from Pass 1 (11%) mostly by removing the eager `libmpv-2.dll`
+import and capping Skia's GPU resource cache. The crash helper's WS dropped
+from ~18.6 MB to 1.3 MB once it trims itself in its idle loop.
+
+**Playback measurements (real 10 s 1280×720 MP4 served over local HTTP):**
+
+- First playback after a fresh build (cold libmpv DLL load + mpv init):
+  engine start ~4.35–4.41 s on the background `mpv-start` thread, first video
+  frame ~4.5–4.7 s; UI stayed responsive throughout (`Responding` sampled
+  every 100 ms during startup: 0 failures, max query 16–37 ms). The gpu
+  pre-warm thread/device no longer blocks the UI thread (dedicated worker,
+  release on close).
+- Warm playback: engine start 10–12 ms, GPU pre-warm 119–131 ms, `Load` →
+  `FileLoaded` 195–215 ms, first video frame **234–253 ms**. Closing the
+  player (Esc) and opening a second video (park → restart) took **262 ms** to
+  first frame with the same event pump and persistent player preferences
+  intact. Previously a second open never delivered events at all (see 2.6).
+- Player-open memory while decoding: ~625–710 MB WS / ~586–671 MB private
+  (Pass 1 smoke used a fake magnet that never decoded video: 730.5 / 711.1 MB).
+- After closing the player (+5 s): WS trimmed to **4.6–11.6 MB**, private
+  ~260–390 MB (D3D11/NVIDIA driver pools linger), threads 108–114 → 49–51,
+  `libmpv-2.dll` unloaded. With the magnet smoke test + idle server auto-park
+  (test override `RUSTYSTREAMS_SERVER_IDLE_SECONDS=5`, production default
+  180 s): player-open 625.2 MB WS / 585.8 MB private / 141 threads → 9 s after
+  player close **6.3 MB WS / 277 MB private / 51 threads** with log line
+  `stopping idle embedded stream-server after playback inactivity idle_seconds=5`.
+- `dumpbin /DEPENDENTS target\release\rustystreams.exe`: 50 DLLs, **no
+  `libmpv-2.dll`**. Copying the exe alone to an empty folder starts the app
+  normally and a play attempt reports the friendly error
+  `libmpv-2.dll was not found next to the RustyStreams executable…` (shown in
+  the player after one recovery retry) instead of a delay-load crash.
+- Idle 27 s log: 26 lines, no tray icon (`system tray icon disabled in
+  settings`), no updater check, no core error events, no lazy-engine markers.
+  Real playback log: **0 WARN/ERROR, 0 `MPV command failed` / `-9` warnings**,
+  no recovery error on player close, no `UserNotLoggedIn` noise.
+- `cargo test --workspace`: **376 passed, 0 failed** (1 ignored in upstream
+  stream-server), exit 0.
+
+---
+
 ## 2. What changed
 
 ### 2.1 Build, repo & provenance
@@ -346,9 +412,9 @@ API keys are in the tree.
   `rustystreams/rustystreams` GitHub repo (no releases exist), so the
   automatic/manual update check fails quietly and onboarding shows no changelog
   until a real release repository is configured.
-- `.github/workflows/release.yml`, `flatpak/*`, and `scripts/generate_release_notes.py`
-  still mention upstream artifact names in places; they are not used by the
-  Windows local build and should be updated when CI/publishing is set up.
+- `.github/workflows/*` still carries upstream CI/packaging references (not
+  used by the Windows local build); `flatpak/*` IDs/metadata and
+  `scripts/generate_release_notes.py` were rebranded in Pass 2.
 - `cargo build --release` builds every workspace member and (because the
   vendored stream-server is a path dependency in the tree) its standalone
   `server.exe` / `settings-gui.exe` bins too; use
@@ -357,6 +423,135 @@ API keys are in the tree.
   errors); only the pre-existing `rust-lld: duplicate symbol GetNumberOfCPU/
   GetNumberOfThreads` linker note from `async-rar` remains (same as upstream,
   suppressed via `/IGNORE:4006`; harmless, handled by `/FORCE:MULTIPLE`).
+
+---
+
+### 2.6 Pass 2 — audit bug fixes, memory & hygiene
+
+**MPV `-9` warning spam (`playback-mpv/src/ffi.rs`, `actor.rs`)**
+- `MpvClient::set_flag` / `set_double` now retry via `mpv_set_property_string`
+  when mpv answers `MPV_ERROR_PROPERTY_FORMAT` (`-9`), so the 20261210 mpv
+  build can never spam `unsupported format for accessing property` from a
+  float/flag property mismatch. Non-subtitle async command-reply errors are
+  debug-logged instead of surfaced as warnings; non-fatal command failures are
+  labelled (`<command>: <error>`) in the warning text/log. Unit probes covered
+  every `PlaybackCommand` property; real HTTP playback produces zero `-9`
+  warnings.
+
+**LazyPlayback correctness & async start (`app/src/mpv_integration.rs`)**
+- Engine creation now runs on a dedicated `mpv-start` thread and never holds
+  the state mutex during `PlaybackRuntime::start`; the UI render thread only
+  calls `request_start()` / `render_source_if_ready()` / `set_renderer_ready()`.
+  Cold start (4.4 s on a fresh build) leaves the UI responsive.
+- Persistent playback preferences (subtitle scale/position/delay, secondary
+  subtitle scale/position, audio delay, speed, volume/mute, video scale, HDR
+  mode, spatial audio mode, Omniphony settings, shader paths) are stored in
+  `PersistentPlaybackSettings` and replayed on **every** engine start, so
+  `park()` no longer loses them for the next video. `park()` joins the old
+  actor on an `mpv-park` thread.
+- Bug A fix: any engine start replays the persistent snapshot and queued
+  commands; nothing is stranded. `Load`/commands are additionally held until
+  the GUI thread has created the MPV render context (`set_renderer_ready(true)`),
+  eliminating the first-play `-16 no audio or video data played` failure that
+  previously triggered a recovery retry. Closing the player before the render
+  context exists now cancels the in-flight start on the renderer visibility
+  transition.
+- **Second-open fix:** `PlaybackEventInbox` no longer closes itself on
+  `PlaybackEvent::Shutdown`. With parking/restarting enabled, the old
+  `closed=true` killed the application event pump after the first video, so a
+  second video played silently with no state updates or first-frame logs. The
+  inbox now lives for the app session and the test verifies events arrive
+  after `Shutdown`.
+- `EndReason::Stopped`/`Quit` are treated as expected (no recovery retry or
+  `"Playback failed after retrying this source"` error on player close).
+- `ConfigureOmniphonyAudio` no longer writes `mpv/omniphony/config.yaml` on
+  the actor thread unless the external Omniphony runtime is actually present,
+  and skips unchanged content. Previously every engine start did a disk write
+  on the actor thread (~3.5 s cold on this AV-protected machine), stalling
+  `Load`; cold/warm playback now starts in 11 ms / ~200 ms.
+
+**No eager `libmpv-2.dll` import + helper trim**
+- `playback-mpv/build.rs` still validates/downloads the pinned runtime and
+  deploys `libmpv-2.dll` beside the exe, but emits no `rustc-link-lib` on
+  Windows. `playback-mpv/src/ffi.rs` gates the static `extern "C"` block and
+  `MpvRuntimeModule::Linked` to non-Windows; Windows `pinned_runtime()` loads
+  `libmpv-2.dll` dynamically via the existing `MpvApi::dynamic` path only when
+  a player/decoder/render source actually starts. Missing DLL returns a
+  friendly `MPV runtime` error (`…was not found next to the RustyStreams
+  executable…`). `dumpbin /DEPENDENTS` confirms 0 libmpv imports for the app
+  and crash-reporter helper.
+- `crash_handler.rs` calls `process::trim_working_set()` (K32EmptyWorkingSet +
+  SetProcessWorkingSetSizeEx(-1,-1)) as the `--rustystreams-crash-reporter`
+  child enters its idle IPC loop; helper is now ~1.3 MB WS / 7.6 MB private.
+
+**Skia GPU cache, GPU pre-warm, working-set trims, idle server park**
+- `vendor/i-slint-renderer-skia/opengl_surface.rs`: caps `GrDirectContext` at
+  24 MiB (`set_resource_cache_limit`), runs a 2 s deferred cleanup after each
+  presented frame, skips rendering and frees GPU resources while minimized,
+  and registers a `purge_gpu_caches()` hook (free_gpu_resources +
+  perform_deferred_cleanup(0)) exposed via `i-slint-renderer-skia` and called
+  on player close/teardown, window occluded/resized-to-zero, and hide-to-tray.
+- `gpu_prewarm.rs`: startup-created worker thread + channel instead of
+  spawning/creating D3D11 on the UI thread; the device is dropped on player
+  close/teardown (`release()`) instead of leaked for process lifetime, and the
+  worker trims the working set.
+- `mpv_integration::park()` trims the working set after the engine finishes
+  parking (`process::trim_working_set`).
+- `stream_server_host.rs`: idle auto-shutdown timer — `note_playback_active()`
+  cancels it while a local stream plays; `mark_playback_idle()` (called on
+  `unload_player` and on non-recovery `Ended`) arms a 180 s timer (override for
+  tests `RUSTYSTREAMS_SERVER_IDLE_SECONDS`, 0 disables). On expiry it shuts the
+  embedded server down, releases libtorrent, and trims the working set.
+
+**False banner, startup noise, updater**
+- `models/board.rs`: “Streaming server offline” banner is only shown when the
+  local engine is enabled, actually running (`stream_server_host::
+  local_server_running()`), the dismissal has expired and settings are `Err`;
+  lazy `On demand` (stopped) and `Direct only` modes never flash it.
+- `main.rs`/`finish_startup`: the streaming-server model's initial fetch
+  effects (settings/devices/network/device at `127.0.0.1:11470`) are dropped;
+  `Reload` is dispatched only after the server starts on demand, removing
+  startup connection-refused core errors.
+- `event_loop.rs`: guest-profile `CtxError::Other(UserNotLoggedIn)` errors from
+  core are debug-filtered instead of logged as warnings and shown as UI errors.
+- `updater.rs`: `const UPDATES_ENABLED: bool = false;` — no automatic GitHub
+  release polling at startup, check button disabled, manual check is a no-op
+  (no `failed to fetch GitHub releases` warnings with the placeholder repo).
+
+**Secondary decoders**
+- `thumbnail_preview.rs` / `preview_player.rs`: re-check controller/runtime
+  after acquiring the runtime mutex to prevent double-starting an MPV worker.
+- `preview_player.rs`: `dismiss()` stops playback immediately, keeps the
+  worker warm for a 6 s grace period, then shuts it down on a blocking-pool
+  thread (`release_runtime_if_idle`, generation guarded); a new hover cancels
+  the pending release and reuses the warm worker.
+
+**Tray icon opt-in (default off)**
+- New `AppConfig.show_tray_icon: bool` (serde default `false`). `main.rs`
+  installs the close handler unconditionally early; `tray::setup` runs only
+  when the pref is true (after config load), otherwise logs `system tray icon
+  disabled in settings`. The close handler quits when no tray icon exists
+  (`TRAY_ENABLED` atomic) regardless of `quit_on_close`; `Tray::drop` clears
+  the flag. Settings UI: “Show system tray icon” toggle under Interface
+  (`settings.slint`/`app.slint`/`models/settings.rs`, applies on next launch).
+  With the default off, `MainWindow.CloseMainWindow()` exits cleanly (verified
+  by `measure_app.ps1`).
+
+**Rebrand leftovers & hygiene**
+- Updated remaining strings/URLs/user agents: `Cargo.toml` repository,
+  `app/Cargo.toml` deb metadata, `app/i18n/{en,pt}.ftl` app-name, diagnostics,
+  customization, crash-socket prefix `snc-`→`rs-`, crash dialog
+  `stremio.log`→`rustystreams.log`, community addons/downloads/network tools/
+  debrid/media-integrations `Stremio-Native/1`→`RustyStreams/1`, settings
+  source URL, onboarding strings, theme studio tab/comments, tray panel
+  header `RUSTYSTREAMS`, release-notes script, and `flatpak/*` (renamed to
+  `com.rustystreams.RustyStreams.Devel.*`, binary/icon install fixed).
+- Removed ad-hoc `scripts/db_tool.cjs` from git and the leftover
+  `target/slint-mini-src` folder.
+- Fixed two pre-existing unit test breakages so `cargo test --workspace` is
+  green: `image_cache::cache_path_is_stable_and_sharded` now initializes app
+  paths, and `theme_studio::text_primary_also_refreshes_its_tints` expects the
+  actual Slint `with_alpha` truncation (`#FFFFFFB2` / `#FFFFFF7F`).
 
 ---
 

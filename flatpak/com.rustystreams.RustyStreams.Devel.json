@@ -1,5 +1,5 @@
 {
-    "app-id": "com.stremio.StremioNative.Devel",
+    "app-id": "com.rustystreams.RustyStreams.Devel",
     "runtime": "org.gnome.Platform",
     "runtime-version": "50",
     "sdk": "org.gnome.Sdk",
@@ -32,8 +32,8 @@
         "--filesystem=xdg-download",
         "--filesystem=xdg-run/pipewire-0:ro",
         "--talk-name=org.kde.StatusNotifierWatcher",
-        "--own-name=com.stremio.StremioNative.Devel",
-        "--own-name=org.mpris.MediaPlayer2.StremioNative",
+        "--own-name=com.rustystreams.RustyStreams.Devel",
+        "--own-name=org.mpris.MediaPlayer2.RustyStreams",
         "--env=LC_NUMERIC=C",
         "--env=LD_LIBRARY_PATH=/app/lib:/app/lib64",
         "--env=RUST_LOG=info"
@@ -185,10 +185,10 @@
                 "cargo --offline build --release --package rustystreams --verbose"
             ],
             "post-install": [
-                "install -Dm755 target/release/rustystreams /app/bin/stremio-native",
-                "install -Dm644 flatpak/com.stremio.StremioNative.Devel.desktop /app/share/applications/com.stremio.StremioNative.Devel.desktop",
-                "install -Dm644 app/ui/assets/images/stremio-logo.svg /app/share/icons/hicolor/scalable/apps/com.stremio.StremioNative.Devel.svg",
-                "install -Dm644 flatpak/com.stremio.StremioNative.Devel.metainfo.xml /app/share/metainfo/com.stremio.StremioNative.Devel.metainfo.xml",
+                "install -Dm755 target/release/rustystreams /app/bin/rustystreams",
+                "install -Dm644 flatpak/com.rustystreams.RustyStreams.Devel.desktop /app/share/applications/com.rustystreams.RustyStreams.Devel.desktop",
+                "install -Dm644 app/ui/assets/images/app_icon.png /app/share/icons/hicolor/256x256/apps/com.rustystreams.RustyStreams.Devel.png",
+                "install -Dm644 flatpak/com.rustystreams.RustyStreams.Devel.metainfo.xml /app/share/metainfo/com.rustystreams.RustyStreams.Devel.metainfo.xml",
                 "mkdir -p /app/lib/codecs-extra",
                 "mkdir -p /app/lib/intel-vaapi-driver"
             ],

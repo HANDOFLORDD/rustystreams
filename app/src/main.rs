@@ -247,6 +247,10 @@ async fn run_app(
     let ui = MainWindow::new()?;
     tracing::info!("MainWindow created");
     process::trace_memory("after_mainwindow_new");
+    // Install the close handler up front: until the persisted `show_tray_icon`
+    // preference is loaded the tray icon is considered disabled, so closing
+    // the window exits cleanly instead of hiding an unreachable app.
+    tray::install_close_handler(&ui);
 
     // Apply Dynamic Theme to Slint Global Theme Singleton
     apply_theme(&ui, &initial_config);
@@ -285,28 +289,17 @@ async fn run_app(
     let startup_ui = ui.clone_strong();
     let startup_navigation = navigation.clone();
     let startup_handle = slint::spawn_local(async move {
-        // Ensure the native event loop can paint the loading shell before even
-        // small synchronous setup such as icon lookup or tray creation begins.
+        // Ensure the native event loop can paint the loading shell before
+        // database, tray and updater setup begin.
         tokio::time::sleep(Duration::from_millis(1)).await;
         process::trace_memory("after_loading_shell_painted");
-        let tray = match tray::setup(&startup_ui, &startup_navigation) {
-            Ok(tray) => Some(tray),
-            Err(error) => {
-                tracing::warn!(%error, "system tray is unavailable; continuing with the GUI");
-                None
-            }
-        };
-        process::trace_memory("after_tray_setup");
-        let updater = updater::setup(&startup_ui, tray.as_ref(), installer_request);
-        process::trace_memory("after_updater_setup");
         let failure_ui = startup_ui.as_weak();
         let result = finish_startup(
             startup_ui,
             startup_navigation,
             initial_command,
             commands,
-            tray,
-            updater,
+            installer_request,
             os_media_session,
         )
         .await;
@@ -473,8 +466,7 @@ async fn finish_startup(
     navigation: NavigationController,
     initial_command: Option<single_instance::AppCommand>,
     commands: tokio::sync::mpsc::UnboundedReceiver<single_instance::AppCommand>,
-    tray: Option<tray::Tray>,
-    updater: updater::UpdaterHandle,
+    installer_request: updater::InstallerRequest,
     media_session: Arc<media_session::MediaSession>,
 ) -> anyhow::Result<AppSession> {
     let ui_weak = ui.as_weak();
@@ -498,6 +490,24 @@ async fn finish_startup(
     core_env::set_active_profile_scope(active_profile_id.as_str());
     config::init_config().await;
     let mut config = config::load_config();
+    // The system tray icon is opt-in (default off): without it closing the
+    // main window exits the application cleanly. Created only after the
+    // persisted preference has been loaded.
+    let tray = if config.show_tray_icon {
+        match tray::setup(&ui, &navigation) {
+            Ok(tray) => Some(tray),
+            Err(error) => {
+                tracing::warn!(%error, "system tray is unavailable; continuing without a tray icon");
+                None
+            }
+        }
+    } else {
+        tracing::info!("system tray icon disabled in settings");
+        None
+    };
+    process::trace_memory("after_tray_setup");
+    let updater = updater::setup(&ui, tray.as_ref(), installer_request);
+    process::trace_memory("after_updater_setup");
     download_manager.set_bandwidth_limit(
         (config.download_bandwidth_limit_bps > 0).then_some(config.download_bandwidth_limit_bps),
     );
@@ -515,6 +525,7 @@ async fn finish_startup(
     ui.set_settings_hardware_acceleration(config.hardware_acceleration);
     ui.set_settings_thumbnail_previews(config.thumbnail_previews_enabled);
     ui.set_settings_torrent_engine_enabled(config.local_torrent_engine_enabled);
+    ui.set_settings_show_tray_icon(config.show_tray_icon);
     ui.set_settings_tidb_api_key(if secure_settings::has_tidb_api_key() {
         "••••••••••••".into()
     } else {
@@ -652,7 +663,12 @@ async fn finish_startup(
     all_effects.extend(continue_watching_effects);
     all_effects.extend(remote_addons_effects);
     all_effects.extend(installed_addons_effects);
-    all_effects.extend(streaming_server_effects);
+    // Do NOT run the streaming-server model's startup fetches here. The
+    // embedded server is lazy and intentionally stopped while browsing, so
+    // firing settings/device/network requests at 127.0.0.1:11470 would only
+    // produce connection-refused core error events. `Reload` is dispatched
+    // once the server actually starts on demand (see `mpv_integration`).
+    drop(streaming_server_effects);
     all_effects.extend(local_search_effects);
 
     let (runtime, rx) = Runtime::<DesktopEnv, _>::new(model, all_effects, 1000);

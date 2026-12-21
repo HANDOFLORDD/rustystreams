@@ -59,6 +59,9 @@ pub mod vulkan_surface;
 #[cfg(any(not(target_vendor = "apple"), target_os = "macos"))]
 pub mod opengl_surface;
 
+#[cfg(any(not(target_vendor = "apple"), target_os = "macos"))]
+pub use opengl_surface::purge_gpu_caches;
+
 #[cfg(feature = "wgpu-28")]
 pub mod wgpu_28_surface;
 #[cfg(feature = "wgpu-29")]

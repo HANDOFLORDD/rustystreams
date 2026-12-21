@@ -131,7 +131,11 @@ mod tests {
             Color::from_rgb_u8(0xff, 0xff, 0xff),
         );
         assert_eq!(theme.text_primary, "#FFFFFFFF");
-        assert_eq!(theme.text_secondary, "#FFFFFFB3");
-        assert_eq!(theme.text_muted, "#FFFFFF80");
+        // `Color::with_alpha(0.7)` rounds 0.7f32 * 255 = 178.49999 down to 178,
+        // matching `text.with-alpha(0.7)` in `pages/theme.slint`.
+        assert_eq!(theme.text_secondary, "#FFFFFFB2");
+        // `Color::with_alpha` truncates f32 alpha * 255 (0.5 * 255 = 127.5 → 127),
+        // matching `text.with-alpha(0.5)` in `pages/theme.slint`.
+        assert_eq!(theme.text_muted, "#FFFFFF7F");
     }
 }

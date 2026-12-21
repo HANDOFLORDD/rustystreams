@@ -1,4 +1,4 @@
-app-name = Stremio Native
+app-name = RustyStreams
 downloads-title = Downloads
 downloads-empty = Ainda não há downloads
 download-count = { $count ->

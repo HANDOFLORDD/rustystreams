@@ -205,6 +205,7 @@ export component SettingsPage inherits Rectangle {
     in-out property <string> seek-duration: "10";
     in-out property <bool> pause-on-minimize: false;
     in-out property <bool> quit-on-close: true;
+    in-out property <bool> show-tray-icon: false;
     in property <bool> export-loading: false;
     in property <int> export-state: 0;
     in property <string> export-detail: "";
@@ -305,6 +306,7 @@ export component SettingsPage inherits Rectangle {
     callback change-seek-duration(string);
     callback change-pause-on-minimize(bool);
     callback change-quit-on-close(bool);
+    callback change-show-tray-icon(bool);
     callback logout;
     callback toggle-trakt;
     callback change-subtitles-text-color(color);
@@ -645,7 +647,7 @@ export component SettingsPage inherits Rectangle {
                     SettingsLink {
                         unit: root.unit;
                         label: @tr("SETTINGS_SOURCE_CODE" => "Source code");
-                        clicked => { root.open-external-url("https://github.com/stremio-native/stremio-native"); }
+                        clicked => { root.open-external-url("https://github.com/rustystreams/rustystreams"); }
                     }
                     SettingsLink {
                         unit: root.unit;
@@ -722,6 +724,12 @@ export component SettingsPage inherits Rectangle {
                         unit: root.unit;
                         label: @tr("SETTINGS_BLUR_UNWATCHED_IMAGE" => "Blur unwatched episodes image");
                         ToggleSwitch { unit: root.unit; checked: root.hide-spoilers; toggled => { root.change-hide-spoilers(self.checked); } }
+                    }
+                    SettingsOption {
+                        unit: root.unit;
+                        label: @tr("SETTINGS_SHOW_TRAY_ICON" => "Show system tray icon");
+                        description: @tr("Keep RustyStreams in the notification area. When off, closing the window quits the app. Applies on next launch.");
+                        ToggleSwitch { unit: root.unit; checked: root.show-tray-icon; toggled => { root.show-tray-icon = self.checked; root.change-show-tray-icon(self.checked); } }
                     }
                     SettingsOption {
                         unit: root.unit;

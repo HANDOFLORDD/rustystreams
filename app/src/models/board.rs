@@ -228,12 +228,21 @@ pub fn sync(
     runtime: &Arc<Runtime<DesktopEnv, AppModel>>,
 ) {
     if let Ok(model) = runtime.model() {
-        let show_warning = model
-            .ctx
-            .profile
-            .settings
-            .streaming_server_warning_dismissed
-            .is_none_or(|dismissed_until| dismissed_until < chrono::Utc::now())
+        // The embedded stream-server is lazy: in "On demand" mode it is
+        // normally stopped while browsing, and in "Direct only" mode it is
+        // never started. Only surface the warning when the engine is enabled,
+        // actually running, and still failing to answer.
+        let engine_enabled =
+            crate::config::with_config(|config| config.local_torrent_engine_enabled);
+        let server_running = crate::stream_server_host::local_server_running();
+        let show_warning = engine_enabled
+            && server_running
+            && model
+                .ctx
+                .profile
+                .settings
+                .streaming_server_warning_dismissed
+                .is_none_or(|dismissed_until| dismissed_until < chrono::Utc::now())
             && matches!(
                 &model.streaming_server.settings,
                 stremio_core::models::common::Loadable::Err(_)

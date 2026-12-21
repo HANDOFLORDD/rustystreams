@@ -505,8 +505,11 @@ impl PlaybackRuntime {
             omniphony_config_path,
             ytdl_path,
         } = config;
+        let start_t0 = std::time::Instant::now();
         let api = MpvApi::playback_runtime()?;
+        let t_api = start_t0.elapsed();
         let client = MpvClient::create(api)?;
+        let t_create = start_t0.elapsed();
 
         if let Some(config_dir) = config_dir {
             client.set_option("config-dir", &config_dir.to_string_lossy())?;
@@ -546,13 +549,29 @@ impl PlaybackRuntime {
         // decoding and keep decoder-to-texture direct rendering disabled.
         client.set_option("vd-lavc-dr", "no")?;
         client.set_option("hwdec", hardware_decoding_option(hardware_decoding))?;
+        let t_options = start_t0.elapsed();
         client.initialize()?;
+        let t_initialize = start_t0.elapsed();
         let (_, _, hdr_result) = apply_hdr_mode(&client, HdrMode::Auto);
         hdr_result?;
+        let t_hdr = start_t0.elapsed();
         let spatial_audio =
             SpatialAudioRuntime::detect(&client, spatial_audio_sofa_path, omniphony_config_path);
         let omniphony_decoder_available = spatial_audio.omniphony_available();
+        let t_detect = start_t0.elapsed();
         observe_properties(&client)?;
+        let t_observe = start_t0.elapsed();
+        tracing::info!(
+            api_ms = t_api.as_millis(),
+            create_ms = (t_create - t_api).as_millis(),
+            options_ms = (t_options - t_create).as_millis(),
+            initialize_ms = (t_initialize - t_options).as_millis(),
+            hdr_ms = (t_hdr - t_initialize).as_millis(),
+            detect_ms = (t_detect - t_hdr).as_millis(),
+            observe_ms = (t_observe - t_detect).as_millis(),
+            total_ms = t_observe.as_millis(),
+            "MPV runtime start profile"
+        );
 
         let (sender, receiver) = mpsc::sync_channel(128);
         let wake = Arc::new(ActorWake::default());
@@ -856,8 +875,16 @@ impl SpatialAudioRuntime {
     }
 
     fn configure_omniphony(&mut self, settings: OmniphonyAudioSettings) -> Result<(), MpvError> {
-        self.omniphony_settings = settings.sanitized();
-        if let Some(path) = self.omniphony_config_path.as_deref() {
+        let settings = settings.sanitized();
+        let omniphony_available = self.omniphony_decoder && self.omniphony_engine.is_ok();
+        self.omniphony_settings = settings;
+        // The YAML file is only consumed by the external Omniphony `orender`
+        // decoder. Writing it eagerly on every engine start blocked the actor
+        // thread on disk I/O (~3.5 s cold on Windows) for every user even when
+        // Omniphony is not installed, delaying the first video frame.
+        if omniphony_available
+            && let Some(path) = self.omniphony_config_path.as_deref()
+        {
             write_omniphony_config(path, &self.omniphony_settings).map_err(|error| {
                 MpvError::InvalidNode(format!(
                     "could not write Omniphony config {}: {error}",
@@ -1018,9 +1045,8 @@ fn write_omniphony_config(path: &Path, settings: &OmniphonyAudioSettings) -> std
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let reference_quat = fs::read_to_string(path)
-        .ok()
-        .and_then(|yaml| preserved_reference_quat(&yaml));
+    let content = fs::read_to_string(path).ok();
+    let reference_quat = content.as_deref().and_then(preserved_reference_quat);
     let hrir_selector = settings.hrir_selector();
     let mut yaml = format!(
         "render:\n  osc: true\n  osc_rx_port: {}\n  binaural:\n    output_mode: {}\n    unit_scale_m: {:.4}\n    head_radius_m: {:.4}\n    hrir_source: {}\n",
@@ -1071,6 +1097,11 @@ fn write_omniphony_config(path: &Path, settings: &OmniphonyAudioSettings) -> std
         settings.reverb_predelay_ms,
         settings.air_absorption,
     ));
+    // Avoid rewriting an unchanged file: this runs on the MPV actor thread
+    // and needless disk writes can stall behind antivirus file scanning.
+    if content.as_deref() == Some(yaml.as_str()) {
+        return Ok(());
+    }
     fs::write(path, yaml)
 }
 
@@ -1274,6 +1305,42 @@ unsafe extern "C" fn wakeup_actor(context: *mut c_void) {
     wake.signal();
 }
 
+fn command_label(command: &PlaybackCommand) -> &'static str {
+    match command {
+        PlaybackCommand::Load { .. } => "load",
+        PlaybackCommand::Stop => "stop",
+        PlaybackCommand::SetPaused(_) => "set-paused",
+        PlaybackCommand::TogglePaused => "toggle-paused",
+        PlaybackCommand::SeekAbsolute(_) => "seek-absolute",
+        PlaybackCommand::SeekRelative(_) => "seek-relative",
+        PlaybackCommand::SetVolume(_) => "set-volume",
+        PlaybackCommand::SetMuted(_) => "set-muted",
+        PlaybackCommand::SetSpeed(_) => "set-speed",
+        PlaybackCommand::SetVideoScale(_) => "set-video-scale",
+        PlaybackCommand::SetAudioTrack(_) => "set-audio-track",
+        PlaybackCommand::SetSubtitleTrack(_) => "set-subtitle-track",
+        PlaybackCommand::SetSecondarySubtitleTrack(_) => "set-secondary-subtitle-track",
+        PlaybackCommand::SetAudioLanguage(_) => "set-audio-language",
+        PlaybackCommand::SetSubtitleLanguage(_) => "set-subtitle-language",
+        PlaybackCommand::AddSubtitle { .. } => "add-subtitle",
+        PlaybackCommand::SetSubtitleDelay(_) => "set-subtitle-delay",
+        PlaybackCommand::SetSubtitleScale(_) => "set-subtitle-scale",
+        PlaybackCommand::SetSubtitlePosition(_) => "set-subtitle-position",
+        PlaybackCommand::SetSecondarySubtitleScale(_) => "set-secondary-subtitle-scale",
+        PlaybackCommand::SetSecondarySubtitlePosition(_) => "set-secondary-subtitle-position",
+        PlaybackCommand::SetAudioDelay(_) => "set-audio-delay",
+        PlaybackCommand::SetAbLoop { .. } => "set-ab-loop",
+        PlaybackCommand::CaptureFrame { .. } => "capture-frame",
+        PlaybackCommand::SetHdrMode(_) => "set-hdr-mode",
+        PlaybackCommand::SetSpatialAudioMode(_) => "set-spatial-audio-mode",
+        PlaybackCommand::ConfigureOmniphonyAudio(_) => "configure-omniphony-audio",
+        PlaybackCommand::RecenterOmniphonyHead => "recenter-omniphony-head",
+        PlaybackCommand::ConfigureVideoShaders { .. } => "configure-video-shaders",
+        PlaybackCommand::ScriptMessage(_) => "script-message",
+        PlaybackCommand::Shutdown => "shutdown",
+    }
+}
+
 fn handle_command(
     client: &MpvClient,
     command: PlaybackCommand,
@@ -1282,6 +1349,7 @@ fn handle_command(
     spatial_audio: &mut SpatialAudioRuntime,
 ) -> bool {
     let fatal_error = matches!(&command, PlaybackCommand::Load { .. });
+    let label = command_label(&command);
     let result = match command {
         PlaybackCommand::Load { url, start_at } => {
             let hdr_mode = state.hdr_mode;
@@ -1514,7 +1582,7 @@ fn handle_command(
         sink(if fatal_error {
             PlaybackEvent::Error(error.to_string())
         } else {
-            PlaybackEvent::Warning(error.to_string())
+            PlaybackEvent::Warning(format!("{label}: {error}"))
         });
     }
     true
@@ -1594,7 +1662,15 @@ fn drain_events(
             EVENT_NONE => return,
             EVENT_COMMAND_REPLY if event.error < 0 => {
                 let error = client.api.operation_error(event.error).to_string();
-                sink(PlaybackEvent::Warning(error));
+                if event.reply_userdata == ADD_SUBTITLE_COMMAND_REPLY_ID {
+                    sink(PlaybackEvent::Warning(format!("add-subtitle: {error}")));
+                } else {
+                    tracing::debug!(
+                        reply_userdata = event.reply_userdata,
+                        %error,
+                        "MPV async command failed"
+                    );
+                }
             }
             EVENT_COMMAND_REPLY => {}
             EVENT_START_FILE => {
@@ -1847,13 +1923,20 @@ fn property_node(property: &MpvEventProperty) -> Option<&MpvNode> {
     }
 }
 
+
 #[cfg(all(test, target_os = "windows"))]
 mod tests {
-    use super::{PlaybackRuntime, PlayerConfig, hardware_decoding_option};
+    use super::{PlaybackCommand, PlaybackRuntime, PlayerConfig, command_label, hardware_decoding_option};
 
     #[test]
     fn hardware_decoding_should_use_copy_safe_windows_backends() {
         assert_eq!(hardware_decoding_option(true), "d3d11va-copy,auto-copy");
+    }
+
+    #[test]
+    fn command_labels_name_the_failing_operation() {
+        assert_eq!(command_label(&PlaybackCommand::SetSubtitleScale(1.0)), "set-subtitle-scale");
+        assert_eq!(command_label(&PlaybackCommand::SetHdrMode(super::HdrMode::Auto)), "set-hdr-mode");
     }
 
     #[test]
@@ -1875,6 +1958,7 @@ mod tests {
             .expect("the MPV actor should shut down cleanly");
     }
 }
+
 
 fn parse_tracks(node: &MpvNode) -> (Vec<AudioTrack>, Vec<SubtitleTrack>) {
     let Some(entries) = node_list(node, FORMAT_NODE_ARRAY) else {

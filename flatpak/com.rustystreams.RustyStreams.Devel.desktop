@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=RustyStreams (Devel)
+Comment=Windows-first low-memory desktop media client
+Exec=rustystreams %U
+Icon=com.rustystreams.RustyStreams.Devel
+Terminal=false
+Categories=AudioVideo;Video;Player;TV;
+MimeType=x-scheme-handler/stremio;x-scheme-handler/magnet;

@@ -101,21 +101,23 @@ fn configure_windows_runtime() -> Result<(), Box<dyn std::error::Error>> {
         Some(directory) => PathBuf::from(directory),
         None => ensure_cached_sdk(&lock, artifact, &cache_dir)?,
     };
+    // On Windows libmpv is loaded dynamically by `playback-mpv` when an actual
+    // player/decoder starts, so the executable and the crash-monitor helper do
+    // not statically import `libmpv-2.dll` (saving ~120 MB of mapped DLL in
+    // every process). We still validate the import library pinned in the lock
+    // so the runtime artifact stays verified, but emit no link directives.
     let import_library = resolve_pinned_file(&sdk_dir, &artifact.import_library, "import library")?;
     let runtime_library = resolve_pinned_file(&sdk_dir, &artifact.runtime_library, "runtime DLL")?;
     validate_file_hash(&import_library, &artifact.import_library.sha256)?;
     validate_file_hash(&runtime_library, &artifact.runtime_library.sha256)?;
 
-    let library_dir = import_library.parent().ok_or_else(|| {
-        io::Error::other(format!(
-            "MPV import library has no parent: {}",
-            import_library.display()
-        ))
-    })?;
-    println!("cargo:rustc-link-search=native={}", library_dir.display());
-    println!("cargo:rustc-link-lib=dylib={}", artifact.link_name);
+    let deployed_runtime = profile_dir.join("libmpv-2.dll");
     println!("cargo:rerun-if-changed={}", import_library.display());
     println!("cargo:rerun-if-changed={}", runtime_library.display());
+    println!(
+        "cargo:rustc-env=RUSTYSTREAMS_MPV_DLL={}",
+        deployed_runtime.display()
+    );
 
     deploy_runtime_library(&runtime_library, &profile_dir)?;
     deploy_runtime_library(&runtime_library, &profile_dir.join("deps"))?;

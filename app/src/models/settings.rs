@@ -769,6 +769,7 @@ pub fn setup(
     ui.set_settings_interface_language_options(interface_language_options());
     ui.set_settings_thumbnail_previews(config.thumbnail_previews_enabled);
     ui.set_settings_torrent_engine_enabled(config.local_torrent_engine_enabled);
+    ui.set_settings_show_tray_icon(config.show_tray_icon);
     let omniphony_decoder_available =
         native_playback.is_some_and(NativePlaybackBridge::omniphony_decoder_available);
     ui.set_settings_omniphony_audio_available(omniphony_decoder_available);
@@ -1164,6 +1165,18 @@ pub fn setup(
             tracing::info!(
                 enabled,
                 "local torrent engine preference changed (direct HTTP(S) only when off)"
+            );
+        }
+    });
+
+    ui.on_settings_change_show_tray_icon({
+        move |enabled| {
+            let mut config = crate::config::load_config();
+            config.show_tray_icon = enabled;
+            crate::config::save_config(&config);
+            tracing::info!(
+                enabled,
+                "system tray icon preference changed (applies on next launch)"
             );
         }
     });

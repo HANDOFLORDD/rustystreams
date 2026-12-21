@@ -12,14 +12,26 @@ mod platform;
 #[path = "tray/windows.rs"]
 mod platform;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use slint::{
     CloseRequestResponse, ComponentHandle, SharedString, Weak, winit_030::WinitWindowAccessor,
 };
 
 use crate::{MainWindow, NavigationController, NavigationIntent, Tab};
 
+/// Whether the Windows notification-area icon is actually present. Defaults
+/// to `false` so a window close before (or without) tray setup exits cleanly.
+static TRAY_ENABLED: AtomicBool = AtomicBool::new(false);
+
 /// The live tray. Dropping it removes the icon from the notification area.
 pub struct Tray(platform::Tray);
+
+impl Drop for Tray {
+    fn drop(&mut self) {
+        TRAY_ENABLED.store(false, Ordering::Release);
+    }
+}
 
 /// A cheap, cloneable handle for pushing updater state into the tray surface.
 /// Setters are no-ops unless called from the Slint event loop.
@@ -36,9 +48,11 @@ pub(crate) struct TrayActions {
     quit: Box<dyn Fn()>,
 }
 
+/// Creates the notification-area icon and its on-demand popup. Only called
+/// when the `show_tray_icon` preference is enabled (default off).
 pub fn setup(ui: &MainWindow, navigation: &NavigationController) -> anyhow::Result<Tray> {
-    install_close_handler(ui);
     let tray = platform::create(TrayActions::new(ui, navigation))?;
+    TRAY_ENABLED.store(true, Ordering::Release);
     tracing::info!("system tray initialized");
     Ok(Tray(tray))
 }
@@ -106,7 +120,7 @@ impl TrayActions {
     }
 }
 
-fn install_close_handler(ui: &MainWindow) {
+pub(crate) fn install_close_handler(ui: &MainWindow) {
     let ui_weak = ui.as_weak();
     ui.window().on_close_requested(move || {
         if let Some(ui) = ui_weak.upgrade()
@@ -116,9 +130,13 @@ fn install_close_handler(ui: &MainWindow) {
             ui.invoke_player_toggle_pip();
             return CloseRequestResponse::KeepWindowShown;
         }
-        let quit_on_close = ui_weak
-            .upgrade()
-            .is_some_and(|ui| ui.get_settings_quit_on_close());
+        // With the tray icon disabled (the default) there is nowhere to
+        // restore the hidden window from, so closing always exits.
+        let tray_enabled = TRAY_ENABLED.load(Ordering::Acquire);
+        let quit_on_close = !tray_enabled
+            || ui_weak
+                .upgrade()
+                .is_some_and(|ui| ui.get_settings_quit_on_close());
         if quit_on_close {
             tracing::info!("main window close requested application shutdown");
             if let Err(error) = slint::quit_event_loop() {
@@ -126,6 +144,7 @@ fn install_close_handler(ui: &MainWindow) {
             }
         } else {
             tracing::info!("main window closed to the system tray");
+            i_slint_renderer_skia::purge_gpu_caches();
         }
         CloseRequestResponse::HideWindow
     });

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate Stremio Native release notes from assets, changelog, and git history."""
+"""Generate RustyStreams release notes from assets, changelog, and git history."""
 
 from __future__ import annotations
 
@@ -254,7 +254,7 @@ def generate_release_notes(
     asset_dir: Path,
     changelog: Path,
 ) -> str:
-    lines = [f"## Stremio Native {tag}", "", PROJECT_DESCRIPTION, ""]
+    lines = [f"## RustyStreams {tag}", "", PROJECT_DESCRIPTION, ""]
     lines.extend(render_downloads(repo, tag, sorted_assets(asset_dir)))
     lines.extend(["### Release notes", ""])
     lines.extend(changelog_section(changelog, tag))

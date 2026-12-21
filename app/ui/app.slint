@@ -805,6 +805,7 @@ export component MainWindow inherits Window {
     in-out property <string> settings-streaming-transcode-profile: "Disabled";
     in-out property <bool> settings-pause-on-minimize: false;
     in-out property <bool> settings-quit-on-close: true;
+    in-out property <bool> settings-show-tray-icon: false;
     in-out property <bool> settings-export-loading: false;
     in-out property <int> settings-export-state: 0;
     in-out property <string> settings-export-detail: "";
@@ -880,6 +881,7 @@ export component MainWindow inherits Window {
     callback settings-change-streaming-transcode-profile(string);
     callback settings-change-pause-on-minimize(bool);
     callback settings-change-quit-on-close(bool);
+    callback settings-change-show-tray-icon(bool);
     in-out property <length> library-scroll-y: 0px;
 
     // Icons from Rust Iconflow
@@ -1984,6 +1986,7 @@ export component MainWindow inherits Window {
                         trakt-authenticated: settings-trakt-authenticated;
                         pause-on-minimize: settings-pause-on-minimize;
                         quit-on-close: settings-quit-on-close;
+                        show-tray-icon: settings-show-tray-icon;
                         export-loading: root.debug-preview-enabled && root.debug-preview-page == 4
                             ? root.debug-preview-state == "exporting"
                             : settings-export-loading;
@@ -2101,6 +2104,7 @@ export component MainWindow inherits Window {
                         change-streaming-transcode-profile(val) => { settings-change-streaming-transcode-profile(val); }
                         change-pause-on-minimize(val) => { settings-change-pause-on-minimize(val); }
                         change-quit-on-close(val) => { settings-change-quit-on-close(val); }
+                        change-show-tray-icon(val) => { settings-change-show-tray-icon(val); }
                         open-external-url(url) => { root.open-external-url(url); }
                         open-theme-studio => { root.theme-studio-open = true; }
                     }

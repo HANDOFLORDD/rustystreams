@@ -79,6 +79,24 @@ pub fn current_process_memory() -> Option<(u64, u64)> {
     }
 }
 
+#[cfg(windows)]
+pub fn trim_working_set() {
+    use windows_sys::Win32::System::Memory::SetProcessWorkingSetSizeEx;
+    use windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    // SAFETY: the pseudo handle (-1) always refers to this process; passing
+    // `usize::MAX` for both sizes is the documented "trim now" request.
+    unsafe {
+        let process = GetCurrentProcess();
+        let _ = K32EmptyWorkingSet(process);
+        let _ = SetProcessWorkingSetSizeEx(process, usize::MAX, usize::MAX, 0);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn trim_working_set() {}
+
 #[cfg(not(windows))]
 pub fn current_process_memory() -> Option<(u64, u64)> {
     None

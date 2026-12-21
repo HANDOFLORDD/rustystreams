@@ -1,9 +1,11 @@
 //! Native MPV playback and render integration primitives.
 //!
-//! On Windows the crate links the import library for the optimized MPV DLL
-//! pinned by `mpv.lock.json`; other desktop platforms resolve dynamic libmpv
-//! through the system toolchain. It validates the client API, serializes player
-//! commands on one actor thread, and exposes a render context for the GUI.
+//! On Windows the runtime (`libmpv-2.dll` beside the executable) is loaded
+//! dynamically only when a player, render context or thumbnail/preview worker
+//! actually starts, so idle processes never map or import libmpv. Other
+//! desktop platforms resolve dynamic libmpv through the system toolchain. It
+//! validates the client API, serializes player commands on one actor thread,
+//! and exposes a render context for the GUI.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 

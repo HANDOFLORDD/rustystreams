@@ -1,18 +1,18 @@
 //! Background GPU-driver pre-warm.
 //!
-//! On a cold Windows/Intel driver, libmpv's render-context creation stalls for
-//! many seconds. With `advanced-control` enabled and a D3D11 hardware decoder
-//! (`hwdec=d3d11va-copy`), that call synchronously spins up a D3D11 device, and
-//! creating the first device cold-loads the D3D11 runtime and the Intel display
-//! driver — the multi-second freeze seen on cold starts (see
-//! `playback-mpv/src/render.rs` phase timings, where `render_create_ms` is the
-//! whole cost).
+//! On a cold Windows driver, libmpv's render-context creation can stall for
+//! many seconds because creating the first D3D11 device loads the driver
+//! runtime synchronously on the UI thread. This module owns a dedicated
+//! background worker thread that creates a throwaway D3D11 device before
+//! libmpv's render context is created, then drops the device again when the
+//! player closes so the driver's worker threads and private memory are
+//! returned to the OS while browsing.
 //!
-//! This creates a throwaway D3D11 device on a background thread first, so the
-//! runtime and driver are already hot by the time libmpv needs them on the UI
-//! thread. The device is kept alive for the process lifetime so the driver does
-//! not cool back down. The MPV render context must be *gated* on [`is_ready`]:
-//! warming only helps if it finishes before that synchronous call runs.
+//! The worker thread is spawned once at startup (before any libmpv DLL load
+//! can hold the OS loader lock), and requests are queued through a channel so
+//! the UI thread never blocks creating threads or touching the GPU driver.
+//! The MPV render context must be *gated* on [`is_ready`]: warming only helps
+//! if it finishes before that synchronous call runs.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -26,30 +26,28 @@ pub fn is_ready() -> bool {
     READY.load(Ordering::Acquire)
 }
 
-/// Start warming on a background thread. `on_complete` runs once warming
-/// finishes — used to nudge a redraw so the now-unblocked render context is
-/// created promptly.
+/// Starts the idle pre-warm worker thread at application startup. Calling it
+/// again is a no-op. It does not touch the GPU until the first [`spawn`].
+pub fn init_worker() {
+    #[cfg(target_os = "windows")]
+    {
+        windows_impl::init();
+    }
+}
+
+/// Queues driver warming on the background worker. `on_complete` runs once
+/// warming finishes — used to nudge a redraw so the now-unblocked render
+/// context is created promptly. Never blocks the calling thread.
 #[cfg(target_os = "windows")]
 pub fn spawn(on_complete: impl FnOnce() + Send + 'static) {
-    let spawned = std::thread::Builder::new()
-        .name("gpu-prewarm".to_owned())
-        .spawn(move || {
-            let start = std::time::Instant::now();
-            match windows_impl::warm() {
-                Ok(()) => tracing::info!(
-                    elapsed_ms = start.elapsed().as_millis(),
-                    "GPU driver pre-warm complete"
-                ),
-                Err(error) => tracing::warn!(%error, "GPU driver pre-warm skipped"),
-            }
-            READY.store(true, Ordering::Release);
-            on_complete();
-        });
-    if spawned.is_err() {
-        // Could not start the warmer; do not gate playback on it.
-        READY.store(true, Ordering::Release);
-        tracing::warn!("could not spawn the GPU pre-warm thread");
-    }
+    windows_impl::request_warm(on_complete);
+}
+
+/// Releases the pre-warm device (called when the player closes or the render
+/// surface is torn down) so driver resources don't stay resident forever.
+#[cfg(target_os = "windows")]
+pub fn release() {
+    windows_impl::request_release();
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -58,8 +56,16 @@ pub fn spawn(on_complete: impl FnOnce() + Send + 'static) {
     on_complete();
 }
 
+#[cfg(not(target_os = "windows"))]
+pub fn release() {}
+
 #[cfg(target_os = "windows")]
 mod windows_impl {
+    use std::{
+        sync::{Mutex, OnceLock, atomic::Ordering, mpsc, mpsc::Sender},
+        time::Instant,
+    };
+
     use windows::Win32::{
         Foundation::HMODULE,
         Graphics::{
@@ -70,7 +76,94 @@ mod windows_impl {
         },
     };
 
-    pub(super) fn warm() -> Result<(), String> {
+    enum Command {
+        Warm(Box<dyn FnOnce() + Send>),
+        Release,
+    }
+
+    static WORKER: OnceLock<Mutex<Sender<Command>>> = OnceLock::new();
+
+    pub(super) fn init() {
+        let _ = worker();
+    }
+
+    fn worker() -> &'static Mutex<Sender<Command>> {
+        WORKER.get_or_init(|| {
+            let (sender, receiver) = mpsc::channel::<Command>();
+            let spawn_result = std::thread::Builder::new()
+                .name("gpu-prewarm".to_owned())
+                .spawn(move || worker_loop(receiver));
+            if spawn_result.is_err() {
+                super::READY.store(true, std::sync::atomic::Ordering::Release);
+                tracing::warn!("could not spawn the GPU pre-warm thread");
+            }
+            Mutex::new(sender)
+        })
+    }
+
+    fn send(command: Command) -> Result<(), mpsc::SendError<Command>> {
+        let worker = worker();
+        let sender = worker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        sender.send(command)
+    }
+
+    pub(super) fn request_warm(on_complete: impl FnOnce() + Send + 'static) {
+        match send(Command::Warm(Box::new(on_complete))) {
+            Ok(()) => {}
+            Err(mpsc::SendError(Command::Warm(callback))) => {
+                // Worker died: never leave the renderer gated forever.
+                super::READY.store(true, std::sync::atomic::Ordering::Release);
+                callback();
+            }
+            Err(mpsc::SendError(Command::Release)) => {}
+        }
+    }
+
+    pub(super) fn request_release() {
+        if WORKER.get().is_some() {
+            let _ = send(Command::Release);
+        }
+    }
+
+    fn worker_loop(receiver: mpsc::Receiver<Command>) {
+        let mut device: Option<ID3D11Device> = None;
+        while let Ok(command) = receiver.recv() {
+            match command {
+                Command::Warm(callback) => {
+                    if device.is_none() {
+                        let start = Instant::now();
+                        match create_device() {
+                            Ok(created) => {
+                                tracing::info!(
+                                    elapsed_ms = start.elapsed().as_millis(),
+                                    "GPU driver pre-warm complete"
+                                );
+                                device = Some(created);
+                            }
+                            Err(error) => {
+                                tracing::warn!(%error, "GPU driver pre-warm skipped");
+                            }
+                        }
+                    }
+                    super::READY.store(true, Ordering::Release);
+                    callback();
+                }
+                Command::Release => {
+                    // Dropping the last device releases the D3D11 driver
+                    // runtime's worker threads and private allocations.
+                    if device.take().is_some() {
+                        tracing::debug!("GPU driver pre-warm device released");
+                    }
+                    super::READY.store(false, Ordering::Release);
+                    crate::process::trim_working_set();
+                }
+            }
+        }
+    }
+
+    fn create_device() -> Result<ID3D11Device, String> {
         let mut device: Option<ID3D11Device> = None;
         // SAFETY: a standard hardware device creation with default parameters;
         // all output pointers are valid for the call.
@@ -88,12 +181,6 @@ mod windows_impl {
             )
         }
         .map_err(|error| format!("D3D11CreateDevice: {error}"))?;
-
-        // Hold the device for the process lifetime so the driver stays hot;
-        // libmpv creates its own device against the now-warm runtime.
-        if let Some(device) = device {
-            std::mem::forget(device);
-        }
-        Ok(())
+        device.ok_or_else(|| "D3D11CreateDevice returned no device".to_owned())
     }
 }
