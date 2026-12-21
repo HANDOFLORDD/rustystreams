@@ -168,14 +168,14 @@ export component CalendarPage inherits Rectangle {
                val == "December" ? @tr("December") : val;
     }
 
-    if (!root.authenticated) : EmptyState {
+    if (false && !root.authenticated) : EmptyState {
         unit: root.unit;
         icon-source: @image-url("../assets/images/icons/calendar.svg");
-        title: @tr("NOT_LOGGED_IN_CALENDAR" => "Schedule your personal watching calendar");
-        message: @tr("Log in to see release dates for series in your Library.");
+        title: @tr("NOT_LOGGED_IN_CALENDAR" => "Your local watching calendar");
+        message: @tr("Add series to your Library to track upcoming episodes locally.");
     }
 
-    if (root.authenticated) : VerticalLayout {
+    if (true) : VerticalLayout {
         padding-left: 1.5 * root.unit;
         padding-right: 0.5 * root.unit;
         padding-bottom: 1.5 * root.unit;

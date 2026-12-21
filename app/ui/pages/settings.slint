@@ -493,12 +493,13 @@ export component SettingsPage inherits Rectangle {
                                 clip: true;
 
                                 Image {
-                                    width: parent.width;
-                                    height: parent.height;
-                                    source: root.authenticated
-                                        ? (root.has-avatar ? root.user-avatar : root.default-avatar)
-                                        : root.anonymous-avatar;
-                                    image-fit: cover;
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                    width: 2.6 * root.unit;
+                                    height: 2.6 * root.unit;
+                                    source: @image-url("../assets/images/icons/person.svg");
+                                    colorize: Theme.primary-foreground;
+                                    image-fit: contain;
                                 }
                             }
 
@@ -508,26 +509,18 @@ export component SettingsPage inherits Rectangle {
                                 spacing: 0.35 * root.unit;
 
                                 Text {
-                                    text: root.authenticated
-                                        ? root.user-email
-                                        : @tr("ANONYMOUS_USER" => "Anonymous user");
+                                    text: @tr("RustyStreams Local Profile");
                                     color: Theme.text-primary;
                                     font-size: 1.05 * root.unit;
                                     font-weight: 600;
                                     overflow: elide;
                                 }
-                                SettingsLink {
-                                    unit: root.unit;
-                                    label: root.authenticated
-                                        ? @tr("LOG_OUT" => "Log out")
-                                        : @tr("LOG_IN_SIGN_UP" => "Log in / Sign up");
-                                    clicked => {
-                                        if (root.authenticated) {
-                                            root.logout();
-                                        } else {
-                                            root.open-external-url("https://web.stremio.com/#/intro");
-                                        }
-                                    }
+                                Text {
+                                    text: @tr("100% local · Zero accounts · Zero telemetry · Device sync planned");
+                                    color: Theme.primary-accent;
+                                    font-size: 0.88 * root.unit;
+                                    font-weight: 500;
+                                    wrap: word-wrap;
                                 }
                             }
                         }
@@ -588,7 +581,7 @@ export component SettingsPage inherits Rectangle {
                         unit: root.unit;
                         label: @tr("SETTINGS_DATA_EXPORT" => "Export user data");
                         description: root.export-state == 1
-                            ? @tr("Sign in to export your data.")
+                            ? @tr("Local backup ready to export.")
                             : (root.export-state == 2
                                 ? @tr("Preparing export…")
                                 : (root.export-state == 3

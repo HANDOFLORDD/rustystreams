@@ -283,11 +283,13 @@ export component DetailsPage inherits Rectangle {
     // right edge, so only the left corners are rounded.
     if (!root.loading) : Rectangle {
         x: parent.width - root.drawer-width;
-        y: 6 * root.unit;
+        y: 5.5 * root.unit;
         width: root.drawer-width;
-        height: parent.height - 6 * root.unit;
+        height: parent.height - 5.5 * root.unit;
         border-top-left-radius: Theme.border-radius;
         border-bottom-left-radius: Theme.border-radius;
+        border-width: 1px;
+        border-color: Theme.card-border;
         background: Theme.drawer-background;
         clip: true;
 
@@ -519,60 +521,92 @@ export component DetailsPage inherits Rectangle {
 
             if ((!root.is-series || root.in-stream-view) && root.streams.length == 0) : VerticalLayout {
                 vertical-stretch: 1;
-                padding-top: root.unit;
-                padding-bottom: root.unit;
+                padding-top: 1.5 * root.unit;
+                padding-bottom: 1.5 * root.unit;
+                padding-left: 0.5 * root.unit;
+                padding-right: 0.5 * root.unit;
                 spacing: 1.25 * root.unit;
                 alignment: center;
 
-                if (root.is-series) : HorizontalLayout {
-                    height: 3.5 * root.unit;
-                    spacing: 0.75 * root.unit;
-                    alignment: center;
-
-                    NumberInput {
-                        width: 12.5 * root.unit;
-                        unit: root.unit;
-                        label: @tr("SEASON" => "Season");
-                        value <=> root.manual-season;
-                        show-buttons: true;
-                        has-explicit-minimum: true;
-                        minimum: 0;
-                    }
-                    NumberInput {
-                        width: 12.5 * root.unit;
-                        unit: root.unit;
-                        label: @tr("EPISODE" => "Episode");
-                        value <=> root.manual-episode;
-                        show-buttons: true;
-                        has-explicit-minimum: true;
-                        minimum: 1;
-                    }
-                }
-
-                if (root.is-series) : PillButton {
-                    width: 15 * root.unit;
-                    unit: root.unit;
-                    label: @tr("SIDEBAR_SHOW_STREAMS" => "Show streams");
-                    clicked => {
-                        root.manual-episode-selected(root.manual-season, root.manual-episode);
-                        root.in-stream-view = true;
-                    }
-                }
-
                 EmptyState {
-                    height: 16 * root.unit;
                     unit: root.unit;
                     icon-source: @image-url("../assets/images/icons/addons-outline.svg");
                     title: @tr("NO_STREAM" => "No streams were found");
                     message: @tr("INSTALL_MORE_ADDONS" => "For more streams, please install more addons");
                 }
 
-                PillButton {
-                    width: 16 * root.unit;
-                    unit: root.unit;
-                    label: @tr("ADDON_CATALOGUE_MORE" => "Install more addons");
-                    outlined: true;
-                    clicked => { root.open-addons(); }
+                HorizontalLayout {
+                    alignment: center;
+                    PillButton {
+                        width: 16 * root.unit;
+                        height: 3.1 * root.unit;
+                        unit: root.unit;
+                        label: @tr("ADDON_CATALOGUE_MORE" => "Install more addons");
+                        primary: true;
+                        surface-color: Theme.primary-accent;
+                        hover-color: Theme.accent-hover;
+                        foreground-color: Theme.secondary-foreground;
+                        hover-foreground-color: Theme.secondary-foreground;
+                        outline-color: Theme.primary-accent;
+                        hover-outline-color: Theme.accent-hover;
+                        clicked => { root.open-addons(); }
+                    }
+                }
+
+                if (root.is-series) : Rectangle {
+                    border-radius: Theme.border-radius;
+                    background: Theme.card-background;
+                    border-width: 1px;
+                    border-color: Theme.card-border;
+
+                    VerticalLayout {
+                        padding: 1 * root.unit;
+                        spacing: 0.85 * root.unit;
+                        alignment: center;
+
+                        HorizontalLayout {
+                            height: 3.5 * root.unit;
+                            spacing: 0.75 * root.unit;
+                            alignment: center;
+
+                            NumberInput {
+                                width: 11.5 * root.unit;
+                                unit: root.unit;
+                                label: @tr("SEASON" => "Season");
+                                value <=> root.manual-season;
+                                show-buttons: true;
+                                has-explicit-minimum: true;
+                                minimum: 0;
+                            }
+                            NumberInput {
+                                width: 11.5 * root.unit;
+                                unit: root.unit;
+                                label: @tr("EPISODE" => "Episode");
+                                value <=> root.manual-episode;
+                                show-buttons: true;
+                                has-explicit-minimum: true;
+                                minimum: 1;
+                            }
+                        }
+
+                        HorizontalLayout {
+                            alignment: center;
+                            PillButton {
+                                width: 14 * root.unit;
+                                height: 2.9 * root.unit;
+                                unit: root.unit;
+                                label: @tr("SIDEBAR_SHOW_STREAMS" => "Show streams");
+                                outlined: true;
+                                surface-color: Theme.overlay-color;
+                                outline-color: Theme.card-border;
+                                hover-outline-color: Theme.primary-accent;
+                                clicked => {
+                                    root.manual-episode-selected(root.manual-season, root.manual-episode);
+                                    root.in-stream-view = true;
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -700,11 +734,11 @@ export component DetailsPage inherits Rectangle {
     }
 
     if (!root.loading) : HorizontalLayout {
-        x: parent.width - 11 * root.unit;
+        x: parent.width - 8.5 * root.unit;
         y: root.unit;
         height: 3.5 * root.unit;
         spacing: 0.5 * root.unit;
-        alignment: start;
+        alignment: end;
         z: 50;
 
         IconAction {
@@ -712,7 +746,7 @@ export component DetailsPage inherits Rectangle {
             height: 3.5 * root.unit;
             unit: root.unit;
             border-radius: 0.75 * root.unit;
-            icon-size: 2 * root.unit;
+            icon-size: 1.85 * root.unit;
             icon-source: @image-url("../assets/images/icons/maximize.svg");
             label: @tr("SETTINGS_SHORTCUT_FULLSCREEN" => "Toggle Fullscreen");
             surface-color: transparent;
@@ -721,6 +755,7 @@ export component DetailsPage inherits Rectangle {
 
         Rectangle {
             width: 3.5 * root.unit;
+            height: 3.5 * root.unit;
             border-radius: 0.75 * root.unit;
             background: transparent;
             Rectangle {
@@ -728,29 +763,20 @@ export component DetailsPage inherits Rectangle {
                 y: 0.55 * root.unit;
                 width: 2.4 * root.unit;
                 height: 2.4 * root.unit;
-                background: Theme.accent;
+                background: Theme.card-background;
                 border-radius: self.width / 2;
-                border-width: 0.15 * root.unit;
-                border-color: Theme.accent;
+                border-width: 1px;
+                border-color: Theme.primary-accent.with-alpha(0.6);
                 clip: true;
 
-                if (root.username == "" || root.username == "Guest") : Image {
-                    width: parent.width;
-                    height: parent.height;
-                    source: root.anonymous-icon;
-                    image-fit: cover;
-                }
-                if (root.username != "" && root.username != "Guest" && root.has-avatar-image) : Image {
-                    width: parent.width;
-                    height: parent.height;
-                    source: root.avatar-image;
-                    image-fit: cover;
-                }
-                if (root.username != "" && root.username != "Guest" && !root.has-avatar-image) : Image {
-                    width: parent.width;
-                    height: parent.height;
-                    source: root.default-avatar-icon;
-                    image-fit: cover;
+                Image {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    width: 1.5 * root.unit;
+                    height: 1.5 * root.unit;
+                    source: @image-url("../assets/images/icons/person.svg");
+                    colorize: Theme.primary-foreground;
+                    image-fit: contain;
                 }
             }
         }

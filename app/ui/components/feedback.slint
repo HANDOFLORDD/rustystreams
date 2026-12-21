@@ -64,36 +64,39 @@ export component EmptyState inherits Rectangle {
     in property <string> message: "";
 
     horizontal-stretch: 1;
-    height: 24 * root.unit;
+    preferred-height: layout.preferred-height;
+    min-height: layout.preferred-height;
     background: transparent;
 
-    VerticalLayout {
+    layout := VerticalLayout {
+        width: parent.width;
         alignment: center;
-        spacing: root.unit;
-        padding: 2 * root.unit;
+        spacing: 0.75 * root.unit;
+        padding: 1.25 * root.unit;
 
         HorizontalLayout {
             alignment: center;
             Image {
-                width: 10 * root.unit;
-                height: 10 * root.unit;
+                width: 5.25 * root.unit;
+                height: 5.25 * root.unit;
                 source: root.icon-source;
                 colorize: Theme.text-primary;
-                opacity: 0.3;
+                opacity: 0.28;
                 image-fit: contain;
             }
         }
         Text {
             text: root.title;
-            color: Theme.text-secondary;
-            font-size: 1.6 * root.unit;
+            color: Theme.text-primary;
+            font-size: 1.25 * root.unit;
+            font-weight: 600;
             horizontal-alignment: center;
             wrap: word-wrap;
         }
         if (root.message != "") : Text {
             text: root.message;
             color: Theme.text-muted;
-            font-size: root.unit;
+            font-size: 0.92 * root.unit;
             horizontal-alignment: center;
             wrap: word-wrap;
         }

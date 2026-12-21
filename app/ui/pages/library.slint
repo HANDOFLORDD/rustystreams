@@ -167,7 +167,7 @@ export component LibraryPage inherits Rectangle {
             }
         }
 
-        if (!root.authenticated && !root.local-mode) : VerticalLayout {
+        if (false && !root.authenticated && !root.local-mode) : VerticalLayout {
             vertical-stretch: 1;
             alignment: center;
             spacing: 1.5 * root.unit;
@@ -242,14 +242,14 @@ export component LibraryPage inherits Rectangle {
             }
         }
 
-        if (!root.local-mode && root.authenticated && root.loading) : MediaGridPlaceholder {
+        if (root.loading) : MediaGridPlaceholder {
             vertical-stretch: 1;
             unit: root.unit;
             card-width: root.card-width;
             card-height: root.card-height;
         }
 
-        if ((root.local-mode || root.authenticated) && !root.loading && root.visible-rows.length == 0) : EmptyState {
+        if (!root.loading && root.visible-rows.length == 0) : EmptyState {
             vertical-stretch: 1;
             unit: root.unit;
             icon-source: root.continue-watching-mode

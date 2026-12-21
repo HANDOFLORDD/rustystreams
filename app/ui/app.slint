@@ -366,10 +366,10 @@ export component MainWindow inherits Window {
         : root.show-player;
     private property <bool> show-auth-page: root.debug-preview-enabled
         ? root.debug-preview-page == -1
-        : root.username == "";
+        : false;
     private property <bool> show-main-shell: root.debug-preview-enabled
         ? (root.debug-preview-page >= 0 && root.debug-preview-page <= 6) || root.debug-preview-page == 9 || root.debug-preview-page == 10
-        : root.username != "";
+        : true;
 
     // Bindings / API exposed to Rust code
     in-out property <int> active-tab: 0; // 0: Board, 1: Discover, 2: Library, 3: Addons, 4: Settings, 5: Calendar, 6: Search, 7: Downloads
@@ -1372,31 +1372,20 @@ export component MainWindow inherits Window {
                                 y: 0.55 * root.ui-unit;
                                 width: 2.4 * root.ui-unit;
                                 height: 2.4 * root.ui-unit;
-                                background: Theme.accent;
+                                background: Theme.card-background;
                                 border-radius: self.width / 2;
-                                border-width: 0.15 * root.ui-unit;
-                                border-color: Theme.accent;
+                                border-width: 1px;
+                                border-color: Theme.primary-accent.with-alpha(0.65);
                                 clip: true;
-                            
-                                if (username == "" || username == "Guest") : Image {
-                                    source: anonymous-icon;
-                                    width: parent.width;
-                                    height: parent.height;
-                                    image-fit: cover;
-                                }
-                            
-                                if (username != "" && username != "Guest" && has-avatar-image) : Image {
-                                    source: avatar-image;
-                                    width: parent.width;
-                                    height: parent.height;
-                                    image-fit: cover;
-                                }
-                            
-                                if (username != "" && username != "Guest" && !has-avatar-image) : Image {
-                                    source: default-avatar-icon;
-                                    width: parent.width;
-                                    height: parent.height;
-                                    image-fit: cover;
+
+                                Image {
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                    width: 1.4 * root.ui-unit;
+                                    height: 1.4 * root.ui-unit;
+                                    source: @image-url("assets/images/icons/person.svg");
+                                    colorize: Theme.primary-foreground;
+                                    image-fit: contain;
                                 }
                             }
 
@@ -1443,70 +1432,54 @@ export component MainWindow inherits Window {
                         spacing: 0px;
 
                         HorizontalLayout {
-                            height: 7 * root.ui-unit;
+                            height: 6.2 * root.ui-unit;
                             padding-left: root.ui-unit;
                             padding-right: root.ui-unit;
                             spacing: root.ui-unit;
                             alignment: start;
 
                             Rectangle {
-                                width: 4 * root.ui-unit;
-                                height: 4 * root.ui-unit;
+                                width: 3.4 * root.ui-unit;
+                                height: 3.4 * root.ui-unit;
                                 border-radius: self.width / 2;
-                                background: Theme.text-primary;
+                                background: Theme.card-background;
+                                border-width: 1px;
+                                border-color: Theme.primary-accent.with-alpha(0.65);
                                 clip: true;
                                 y: (parent.height - self.height) / 2;
 
-                                if (username == "" || username == "Guest") : Image {
-                                    source: anonymous-icon;
-                                    width: parent.width;
-                                    height: parent.height;
-                                    image-fit: cover;
-                                }
-                                if (username != "" && username != "Guest" && has-avatar-image) : Image {
-                                    source: avatar-image;
-                                    width: parent.width;
-                                    height: parent.height;
-                                    image-fit: cover;
-                                }
-                                if (username != "" && username != "Guest" && !has-avatar-image) : Image {
-                                    source: default-avatar-icon;
-                                    width: parent.width;
-                                    height: parent.height;
-                                    image-fit: cover;
+                                Image {
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                    width: 1.9 * root.ui-unit;
+                                    height: 1.9 * root.ui-unit;
+                                    source: @image-url("assets/images/icons/person.svg");
+                                    colorize: Theme.primary-foreground;
+                                    image-fit: contain;
                                 }
                             }
 
                             VerticalLayout {
                                 alignment: center;
-                                spacing: 0.5 * root.ui-unit;
+                                spacing: 0.3 * root.ui-unit;
                                 Text {
-                                    text: username == "" || username == "Guest" ? @tr("ANONYMOUS_USER" => "Anonymous user") : username;
+                                    text: @tr("Local Profile");
                                     color: Theme.text-primary;
                                     font-size: root.ui-unit;
+                                    font-weight: 600;
                                     overflow: elide;
                                 }
                                 Text {
-                                    text: username == "" || username == "Guest" ? @tr("Log in / Sign up") : @tr("LOG_OUT" => "Log out");
-                                    color: Theme.accent;
-                                    font-size: 0.9 * root.ui-unit;
-                                    font-weight: 600;
-                                    TouchArea {
-                                        mouse-cursor: pointer;
-                                        clicked => {
-                                            root.profile-menu-open = false;
-                                            if (username == "" || username == "Guest") {
-                                                username = "";
-                                            } else {
-                                                root.logout();
-                                            }
-                                        }
-                                    }
+                                    text: @tr("Zero accounts · Zero telemetry");
+                                    color: Theme.primary-accent;
+                                    font-size: 0.82 * root.ui-unit;
+                                    font-weight: 500;
+                                    overflow: elide;
                                 }
                             }
                         }
 
-                        Rectangle { height: 1px; background: Theme.overlay; }
+                        Rectangle { height: 1px; background: Theme.divider; }
 
                         MenuButton {
                             unit: root.ui-unit;
@@ -1519,7 +1492,7 @@ export component MainWindow inherits Window {
                             }
                         }
 
-                        Rectangle { height: 1px; background: Theme.overlay; }
+                        Rectangle { height: 1px; background: Theme.divider; }
 
                         MenuButton {
                             unit: root.ui-unit;
@@ -1551,45 +1524,15 @@ export component MainWindow inherits Window {
                                 root.play-url-magnet-from-clipboard();
                             }
                         }
+
+                        Rectangle { height: 1px; background: Theme.divider; }
+
                         MenuButton {
                             unit: root.ui-unit;
-                            label: @tr("HELP_FEEDBACK" => "Help & Feedback");
+                            label: @tr("Device Sync (Coming Soon)");
                             show-icon: true;
-                            icon-source: @image-url("assets/images/icons/help.svg");
-                            clicked => {
-                                root.profile-menu-open = false;
-                                root.open-external-url("https://stremio.zendesk.com/");
-                            }
-                        }
-
-                        Rectangle { height: 1px; background: Theme.overlay; }
-
-                        MenuButton {
-                            unit: root.ui-unit;
-                            label: @tr("TERMS_OF_SERVICE" => "Terms of Service");
-                            show-icon: false;
-                            clicked => {
-                                root.profile-menu-open = false;
-                                root.open-external-url("https://www.stremio.com/tos");
-                            }
-                        }
-                        MenuButton {
-                            unit: root.ui-unit;
-                            label: @tr("PRIVACY_POLICY" => "Privacy Policy");
-                            show-icon: false;
-                            clicked => {
-                                root.profile-menu-open = false;
-                                root.open-external-url("https://www.stremio.com/privacy");
-                            }
-                        }
-                        if (username != "" && username != "Guest") : MenuButton {
-                            unit: root.ui-unit;
-                            label: @tr("USER_PANEL" => "User Panel");
-                            show-icon: false;
-                            clicked => {
-                                root.profile-menu-open = false;
-                                root.open-external-url("https://www.stremio.com/acc-settings");
-                            }
+                            icon-source: @image-url("assets/images/icons/cloud-sync.svg");
+                            enabled: false;
                         }
                     }
                 }
