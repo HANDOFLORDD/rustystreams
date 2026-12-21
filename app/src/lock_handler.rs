@@ -1,9 +1,6 @@
-use std::{
-    collections::HashSet,
-    path::{Path, PathBuf},
-    process::Command,
-    time::Duration,
-};
+use std::{collections::HashSet, path::{Path, PathBuf}, time::Duration};
+#[cfg(not(windows))]
+use std::process::Command;
 
 use anyhow::Context;
 use tracing::warn;
@@ -214,9 +211,11 @@ fn find_database_lock_owners(database_path: &Path) -> Vec<LockingProcess> {
 
 fn force_terminate_process(pid: u32) -> bool {
     #[cfg(windows)]
-    let status = Command::new("taskkill")
-        .args(["/F", "/PID", &pid.to_string()])
-        .status();
+    let status = {
+        let mut command = crate::process::hidden_command("taskkill");
+        command.args(["/F", "/PID", &pid.to_string()]);
+        command.status()
+    };
 
     #[cfg(not(windows))]
     let status = Command::new("kill")

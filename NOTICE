@@ -67,8 +67,13 @@ modified version of the upstream work. Principal modifications:
   and hover-preview decoders, the Skia/OpenGL MPV render context and its
   double-buffered video textures, and the embedded stream-server (libtorrent).
   Direct HTTP(S) streams never start the torrent engine.
-- Bounded decoded-image caches with size-classed poster/backdrop decoding, and
-  eviction of detail backdrops when leaving the details page.
+- Bounded decoded-image caches with size-classed poster/backdrop decoding
+  (posters ≤ 320×480, backdrops ≤ 1280×720, 12 MiB base + 16 MiB working-set
+  caps), downscaled oversized UI image assets, and eviction of detail backdrops
+  when leaving the details page.
+- Lazy tray popup window creation and lazy Windows SMTC (souvlaki) control
+  creation on first playback metadata, so an idle browsing session does not
+  allocate a second Slint window or initialize WinRT media controls.
 - Windows `CREATE_NO_WINDOW` creation flags on every console subprocess in the
   app and the vendored stream-server (ffmpeg, ffprobe, curl, yt-dlp, helpers).
 - Bounded application shutdown with hard timeouts for the stream server,

@@ -102,8 +102,8 @@ export { CrashDialog } from "crash_dialog.slint";
 
 export component AppTray inherits SystemTrayIcon {
     icon: @image-url("assets/images/app_icon.png");
-    title: "Stremio";
-    tooltip: "Stremio";
+    title: "RustyStreams";
+    tooltip: "RustyStreams";
 
     in property <string> version: "";
     in property <int> update-state: 0;
@@ -122,7 +122,7 @@ export component AppTray inherits SystemTrayIcon {
 
     Menu {
         MenuItem {
-            title: "Stremio";
+            title: "RustyStreams";
             icon: @image-url("assets/images/app_icon.png");
             enabled: false;
         }
@@ -177,7 +177,7 @@ export component AppTray inherits SystemTrayIcon {
 }
 
 export component MainWindow inherits Window {
-    title: "Stremio";
+    title: "RustyStreams";
     icon: @image-url("assets/images/app_icon.png");
     preferred-width: 1280px;
     preferred-height: 720px;
@@ -769,6 +769,7 @@ export component MainWindow inherits Window {
     in-out property <bool> settings-hardware-acceleration: true;
     in-out property <bool> settings-thumbnail-previews: true;
     in-out property <string> settings-thumbnail-preview-status: "Starting thumbnail decoder…";
+    in-out property <bool> settings-torrent-engine-enabled: true;
     in-out property <bool> settings-binge-watching: true;
     in-out property <bool> settings-discord-rpc-enabled: false;
     in-out property <string> settings-tidb-api-key: "";
@@ -1011,6 +1012,7 @@ export component MainWindow inherits Window {
     callback settings-change-torrent-profile(string);
     callback settings-change-hardware-acceleration(bool);
     callback settings-change-thumbnail-previews(bool);
+    callback settings-change-torrent-engine-enabled(bool);
     callback settings-clear-search-history();
     callback shutdown-server();
     callback tab-changed(int);
@@ -1943,6 +1945,7 @@ export component MainWindow inherits Window {
                         hardware-acceleration: settings-hardware-acceleration;
                         thumbnail-previews: settings-thumbnail-previews;
                         thumbnail-preview-status: settings-thumbnail-preview-status;
+                        torrent-engine-enabled: settings-torrent-engine-enabled;
                         binge-watching: settings-binge-watching;
                         discord-rpc-enabled: settings-discord-rpc-enabled;
                         tidb-api-key: settings-tidb-api-key;
@@ -2048,6 +2051,7 @@ export component MainWindow inherits Window {
                         change-torrent-profile(prof) => { settings-change-torrent-profile(prof); }
                         change-hardware-acceleration(val) => { settings-change-hardware-acceleration(val); }
                         change-thumbnail-previews(val) => { settings-change-thumbnail-previews(val); }
+                        change-torrent-engine-enabled(val) => { settings-change-torrent-engine-enabled(val); }
                         clear-search-history => { settings-clear-search-history(); }
                         shutdown-server => { shutdown-server(); }
 

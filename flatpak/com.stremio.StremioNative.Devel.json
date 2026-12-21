@@ -20,7 +20,7 @@
             "enable-if": "have-intel-gpu"
         }
     },
-    "command": "stremio-native",
+    "command": "rustystreams",
     "finish-args": [
         "--socket=wayland",
         "--socket=fallback-x11",
@@ -28,7 +28,7 @@
         "--share=ipc",
         "--share=network",
         "--device=dri",
-        "--persist=.stremio-native",
+        "--persist=.rustystreams",
         "--filesystem=xdg-download",
         "--filesystem=xdg-run/pipewire-0:ro",
         "--talk-name=org.kde.StatusNotifierWatcher",
@@ -172,20 +172,20 @@
             ]
         },
         {
-            "name": "stremio-native",
+            "name": "rustystreams",
             "buildsystem": "simple",
             "build-options": {
                 "env": {
-                    "CARGO_HOME": "/run/build/stremio-native/cargo",
+                    "CARGO_HOME": "/run/build/rustystreams/cargo",
                     "RUSTFLAGS": "-L /app/lib -L /app/lib64 -C link-arg=-Wl,-rpath-link=/app/lib -C link-arg=-Wl,-rpath-link=/app/lib64"
                 }
             },
             "build-commands": [
                 "cargo --offline fetch --manifest-path Cargo.toml --verbose",
-                "cargo --offline build --release --package stremio-native --verbose"
+                "cargo --offline build --release --package rustystreams --verbose"
             ],
             "post-install": [
-                "install -Dm755 target/release/stremio-native /app/bin/stremio-native",
+                "install -Dm755 target/release/rustystreams /app/bin/stremio-native",
                 "install -Dm644 flatpak/com.stremio.StremioNative.Devel.desktop /app/share/applications/com.stremio.StremioNative.Devel.desktop",
                 "install -Dm644 app/ui/assets/images/stremio-logo.svg /app/share/icons/hicolor/scalable/apps/com.stremio.StremioNative.Devel.svg",
                 "install -Dm644 flatpak/com.stremio.StremioNative.Devel.metainfo.xml /app/share/metainfo/com.stremio.StremioNative.Devel.metainfo.xml",

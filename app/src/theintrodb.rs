@@ -2,6 +2,9 @@ use std::{sync::OnceLock, time::Duration};
 
 use anyhow::Context;
 
+/// TheIntroDB API v4 (v2/v3 are frozen and stop working on 18 Jan 2027).
+const API_MEDIA_URL: &str = "https://api.theintrodb.org/v4/media";
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct TidbSegment {
     pub segment_type: String,
@@ -56,11 +59,34 @@ pub fn fetch_segments(
             request_segments(&api_key, id_type, &media_id, season, episode, duration_secs)
                 .await
                 .unwrap_or_else(|error| {
-                    tracing::warn!(%error, "TheIntroDB request failed");
+                    // Optional enrichment: a missing/blocked API must never
+                    // spam the log or interrupt playback.
+                    tracing::debug!(%error, "TheIntroDB request failed");
                     Vec::new()
                 });
         on_complete(segments);
     })
+}
+
+fn request_url(
+    id_type: &str,
+    media_id: &str,
+    season: Option<u32>,
+    episode: Option<u32>,
+    duration_secs: i64,
+) -> anyhow::Result<url::Url> {
+    // v4 accepts tvdb_id / tmdb_id / imdb_id with the same query names.
+    let mut url = url::Url::parse(API_MEDIA_URL).context("invalid TheIntroDB endpoint")?;
+    {
+        let mut query = url.query_pairs_mut();
+        query.append_pair("duration_ms", &(duration_secs.max(0) * 1_000).to_string());
+        query.append_pair(id_type, media_id);
+        if let (Some(season), Some(episode)) = (season, episode) {
+            query.append_pair("season", &season.to_string());
+            query.append_pair("episode", &episode.to_string());
+        }
+    }
+    Ok(url)
 }
 
 async fn request_segments(
@@ -71,24 +97,12 @@ async fn request_segments(
     episode: Option<u32>,
     duration_secs: i64,
 ) -> anyhow::Result<Vec<TidbSegment>> {
-    let mut url = url::Url::parse("https://api.theintrodb.org/v3/media")
-        .context("invalid TheIntroDB endpoint")?;
-    {
-        let mut query = url.query_pairs_mut();
-        query.append_pair("duration_ms", &(duration_secs * 1_000).to_string());
-        query.append_pair(id_type, media_id);
-        if let Some(season) = season {
-            query.append_pair("season", &season.to_string());
-        }
-        if let Some(episode) = episode {
-            query.append_pair("episode", &episode.to_string());
-        }
-    }
+    let url = request_url(id_type, media_id, season, episode, duration_secs)?;
 
-    tracing::info!(%url, "fetching TheIntroDB segments");
+    tracing::debug!(%url, "fetching TheIntroDB v4 segments");
     let mut request = client()
         .get(url)
-        .header("User-Agent", "TheIntroDB Stremio Native Client");
+        .header("User-Agent", "TheIntroDB RustyStreams Client");
     if !api_key.is_empty() {
         request = request.bearer_auth(api_key);
     }
@@ -108,7 +122,7 @@ async fn request_segments(
     append_segments(&mut segments, response.recap, "recap", duration_secs);
     append_segments(&mut segments, response.credits, "credits", duration_secs);
     append_segments(&mut segments, response.preview, "preview", duration_secs);
-    tracing::info!(count = segments.len(), "loaded TheIntroDB segments");
+    tracing::debug!(count = segments.len(), "loaded TheIntroDB segments");
     Ok(segments)
 }
 
@@ -141,7 +155,24 @@ pub fn check_active_segment(current_time: f64, segments: &[TidbSegment]) -> Opti
 
 #[cfg(test)]
 mod tests {
-    use super::{TidbSegment, check_active_segment};
+    use super::{TidbSegment, check_active_segment, request_url};
+
+    #[test]
+    fn request_url_targets_the_v4_media_endpoint() {
+        let url = request_url("imdb_id", "tt1254207", None, None, 7_200).expect("valid url");
+        assert_eq!(url.host_str(), Some("api.theintrodb.org"));
+        assert_eq!(url.path(), "/v4/media");
+        let query: Vec<(String, String)> = url.query_pairs().into_owned().collect();
+        assert!(query.contains(&("duration_ms".to_owned(), "7200000".to_owned())));
+        assert!(query.contains(&("imdb_id".to_owned(), "tt1254207".to_owned())));
+        assert!(!query.iter().any(|(key, _)| key == "season" || key == "episode"));
+
+        let episode = request_url("tmdb_id", "1399", Some(1), Some(2), 3_600).expect("valid url");
+        let query: Vec<(String, String)> = episode.query_pairs().into_owned().collect();
+        assert!(query.contains(&("tmdb_id".to_owned(), "1399".to_owned())));
+        assert!(query.contains(&("season".to_owned(), "1".to_owned())));
+        assert!(query.contains(&("episode".to_owned(), "2".to_owned())));
+    }
 
     #[test]
     fn active_segment_uses_inclusive_start_and_exclusive_end() {

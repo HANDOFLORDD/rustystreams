@@ -130,7 +130,7 @@ jobs:
           key: Windows-vcpkg-x86-64-v3-static-md-release-v1-${{ hashFiles('vcpkg.json', 'triplets/**', 'vcpkg-overlays/**') }}
       - uses: Swatinem/rust-cache@v2
       - name: Build release
-        run: cargo build --locked --release --package stremio-native
+        run: cargo build --locked --release --package rustystreams
         env:
           VCPKG_ROOT: ${{ github.workspace }}/vcpkg
           VCPKG_INSTALLED_DIR: ${{ github.workspace }}/vcpkg_installed
@@ -143,7 +143,7 @@ jobs:
         shell: pwsh
         run: |
           $root = "target/release"
-          @("stremio-native.exe", "libmpv-2.dll", "licenses/mpv/LICENSE.GPL", "licenses/mpv/LICENSE.LGPL") | ForEach-Object {
+          @("rustystreams.exe", "libmpv-2.dll", "licenses/mpv/LICENSE.GPL", "licenses/mpv/LICENSE.LGPL") | ForEach-Object {
             if (-not (Test-Path (Join-Path $root $_))) { throw "Missing release artifact: $_" }
           }
       - name: Provide Inno Setup for the installer
@@ -182,14 +182,14 @@ jobs:
           call setup\create_setup.cmd
       - uses: actions/upload-artifact@v7
         with:
-          name: stremio-native-windows-x64
+          name: rustystreams-windows-x64
           path: |
-            target/release/stremio-native.exe
+            target/release/rustystreams.exe
             target/release/libmpv-2.dll
             target/release/msvc-runtime
             target/release/licenses/mpv
-            artifacts/StremioSetup-v*-x64.exe
-            artifacts/stremio-native-v*-x86_64-pc-windows-msvc.zip
+            artifacts/RustyStreamsSetup-v*-x64.exe
+            artifacts/rustystreams-v*-x86_64-pc-windows-msvc.zip
           if-no-files-found: error
 
   linux:
@@ -250,21 +250,21 @@ jobs:
           path: vcpkg_installed
           key: Linux-vcpkg-x64-linux-v3-static-release-v1-${{ hashFiles('vcpkg.json', 'triplets/**', 'vcpkg-overlays/**') }}
       - name: Build release
-        run: cargo build --locked --release --package stremio-native
+        run: cargo build --locked --release --package rustystreams
       - name: Install cargo-deb
         uses: taiki-e/install-action@v2.85.4
         with:
           tool: cargo-deb
       - name: Build DEB Package
-        run: cargo deb --package stremio-native --no-build
+        run: cargo deb --package rustystreams --no-build
       - uses: actions/upload-artifact@v7
         with:
-          name: stremio-native-linux-x64
-          path: target/release/stremio-native
+          name: rustystreams-linux-x64
+          path: target/release/rustystreams
           if-no-files-found: error
       - uses: actions/upload-artifact@v7
         with:
-          name: stremio-native-linux-deb
+          name: rustystreams-linux-deb
           path: target/debian/*.deb
           if-no-files-found: error
 
@@ -278,7 +278,7 @@ jobs:
       - name: Download Linux binary
         uses: actions/download-artifact@v8
         with:
-          name: stremio-native-linux-x64
+          name: rustystreams-linux-x64
           path: target/release
       - name: Install packaging dependencies
         run: |
@@ -290,23 +290,23 @@ jobs:
           mkdir -p pkg
           cat > pkg/PKGBUILD << EOF
           # Maintainer: perpetus <perpetus.github@gmail.com>
-          pkgname=stremio-native
+          pkgname=rustystreams
           pkgver=${pkgver}
           pkgrel=1
-          pkgdesc="High-performance native Stremio client built with Rust and Slint"
+          pkgdesc="Windows-first low-memory desktop media client derived from rustystreams (Rust + Slint)"
           arch=('x86_64')
-          url="https://github.com/stremio-native/stremio-native"
+          url="https://github.com/rustystreams/rustystreams"
           license=('GPL-3.0')
           depends=('openssl' 'mpv' 'gtk3' 'libayatana-appindicator' 'fontconfig' 'freetype2' 'libxkbcommon' 'libxcursor' 'libx11' 'wayland')
           options=('!strip' '!debug')
-          source=("stremio-native")
+          source=("rustystreams")
           sha256sums=('SKIP')
 
           package() {
-              install -Dm755 "\$srcdir/stremio-native" "\$pkgdir/usr/bin/stremio-native"
+              install -Dm755 "\$srcdir/rustystreams" "\$pkgdir/usr/bin/rustystreams"
           }
           EOF
-          cp target/release/stremio-native pkg/stremio-native
+          cp target/release/rustystreams pkg/rustystreams
       - name: Build package
         run: |
           cd pkg
@@ -318,7 +318,7 @@ jobs:
       - name: Upload Arch Package
         uses: actions/upload-artifact@v7
         with:
-          name: stremio-native-arch-pkg
+          name: rustystreams-arch-pkg
           path: pkg/*.pkg.tar.zst
           if-no-files-found: error
 
@@ -332,7 +332,7 @@ jobs:
       - name: Download Linux binary
         uses: actions/download-artifact@v8
         with:
-          name: stremio-native-linux-x64
+          name: rustystreams-linux-x64
           path: target/release
       - name: Restore dnf cache
         id: dnf-cache
@@ -353,44 +353,44 @@ jobs:
         run: |
           pkgver=$(grep -m1 'version = ' app/Cargo.toml | cut -d '"' -f2)
           mkdir -p rpmbuild/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
-          cp target/release/stremio-native rpmbuild/SOURCES/
-          cat > rpmbuild/SPECS/stremio-native.spec << 'SPEC'
-          Name:           stremio-native
+          cp target/release/rustystreams rpmbuild/SOURCES/
+          cat > rpmbuild/SPECS/rustystreams.spec << 'SPEC'
+          Name:           rustystreams
           Version:        __VERSION__
           Release:        1%{?dist}
-          Summary:        High-performance native Stremio client built with Rust and Slint
+          Summary:        Windows-first low-memory desktop media client derived from rustystreams (Rust + Slint)
           License:        GPLv3
-          URL:            https://github.com/stremio-native/stremio-native
-          Source0:        stremio-native
+          URL:            https://github.com/rustystreams/rustystreams
+          Source0:        rustystreams
           Requires:       openssl mpv-libs gtk3 libayatana-appindicator-gtk3 fontconfig freetype libxkbcommon libXcursor libX11 libwayland-client
 
           %description
-          High-performance native Stremio client built with Rust and Slint.
+          Windows-first low-memory desktop media client derived from rustystreams (Rust + Slint).
 
           %install
           rm -rf %{buildroot}
           mkdir -p %{buildroot}%{_bindir}
-          install -p -m 755 %{_sourcedir}/stremio-native %{buildroot}%{_bindir}/stremio-native
+          install -p -m 755 %{_sourcedir}/rustystreams %{buildroot}%{_bindir}/rustystreams
 
           %files
-          %{_bindir}/stremio-native
+          %{_bindir}/rustystreams
 
           %changelog
           * Sun Jul 19 2026 perpetus <perpetus.github@gmail.com> - __VERSION__-1
           - Initial release
           SPEC
-          sed -i "s/__VERSION__/$pkgver/g" rpmbuild/SPECS/stremio-native.spec
+          sed -i "s/__VERSION__/$pkgver/g" rpmbuild/SPECS/rustystreams.spec
       - name: Validate RPM runtime dependencies
         run: |
-          read -r -a runtime_deps <<< "$(sed -n 's/^Requires:[[:space:]]*//p' rpmbuild/SPECS/stremio-native.spec)"
+          read -r -a runtime_deps <<< "$(sed -n 's/^Requires:[[:space:]]*//p' rpmbuild/SPECS/rustystreams.spec)"
           dnf install -y "${runtime_deps[@]}"
       - name: Build RPM Package
         run: |
-          rpmbuild -bb rpmbuild/SPECS/stremio-native.spec --define "_topdir $(pwd)/rpmbuild"
+          rpmbuild -bb rpmbuild/SPECS/rustystreams.spec --define "_topdir $(pwd)/rpmbuild"
       - name: Upload RPM Package
         uses: actions/upload-artifact@v7
         with:
-          name: stremio-native-fedora-rpm
+          name: rustystreams-fedora-rpm
           path: rpmbuild/RPMS/x86_64/*.rpm
           if-no-files-found: error
 
@@ -426,18 +426,18 @@ jobs:
             cp "$source" release/
           }
 
-          copy_latest "StremioSetup-v*-x64.exe"
-          copy_latest "stremio-native-v*-x86_64-pc-windows-msvc.zip"
+          copy_latest "RustyStreamsSetup-v*-x64.exe"
+          copy_latest "rustystreams-v*-x86_64-pc-windows-msvc.zip"
           copy_latest "*.deb"
-          copy_latest "stremio-native-[0-9]*.pkg.tar.zst"
+          copy_latest "rustystreams-[0-9]*.pkg.tar.zst"
           copy_latest "*.rpm"
 
-          linux_binary="$(find artifacts/stremio-native-linux-x64 -type f -name stremio-native | head -n 1)"
+          linux_binary="$(find artifacts/rustystreams-linux-x64 -type f -name rustystreams | head -n 1)"
           if [[ -z "$linux_binary" ]]; then
             echo "Missing required Linux release binary" >&2
             exit 1
           fi
-          linux_asset="release/stremio-native-${GITHUB_REF_NAME}-x86_64-unknown-linux-gnu"
+          linux_asset="release/rustystreams-${GITHUB_REF_NAME}-x86_64-unknown-linux-gnu"
           cp "$linux_binary" "$linux_asset"
           chmod +x "$linux_asset"
 

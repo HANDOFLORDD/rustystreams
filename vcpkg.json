@@ -1,5 +1,5 @@
 {
-  "name": "stremio-native",
+  "name": "rustystreams",
   "version-string": "1.0.1",
   "dependencies": [
     {

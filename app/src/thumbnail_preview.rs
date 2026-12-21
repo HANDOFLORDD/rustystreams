@@ -1,64 +1,336 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard, Weak},
     time::Instant,
 };
 
 use crate::MainWindow;
 use playback_mpv::{
-    ThumbnailController, ThumbnailEvent, ThumbnailFrame, ThumbnailQuality, ThumbnailRequest,
-    ThumbnailSource, ThumbnailUnavailableReason,
+    MpvError, ThumbnailController, ThumbnailEvent, ThumbnailFrame, ThumbnailQuality,
+    ThumbnailRequest, ThumbnailRuntime, ThumbnailSource, ThumbnailUnavailableReason,
 };
 
 const LEGACY_SCRIPT_HEADER: &str =
     "-- thumbfast.lua: Thumbnail preview generator for libmpv embeddings";
 
-#[derive(Clone)]
-pub struct ThumbnailPreview {
-    coordinator: Arc<Mutex<ThumbnailCoordinator>>,
-    controller: Arc<Mutex<Option<ThumbnailController>>>,
+/// The event sink a [`ThumbnailRuntime`] calls from its worker thread.
+pub type ThumbnailEventSink = Arc<dyn Fn(ThumbnailEvent) + Send + Sync>;
+
+/// Factory that builds the timeline thumbnail decoder. Invoked lazily, at most
+/// once per active player session (the runtime is released again on unload).
+pub type ThumbnailRuntimeStarter =
+    Arc<dyn Fn(ThumbnailEventSink) -> Result<ThumbnailRuntime, MpvError> + Send + Sync>;
+
+struct ThumbnailShared {
+    coordinator: Mutex<ThumbnailCoordinator>,
+    controller: Mutex<Option<ThumbnailController>>,
+    /// On-demand decoder runtime. Its worker sink only keeps a
+    /// `Weak<ThumbnailShared>` so this does not form a reference cycle.
+    runtime: Mutex<Option<ThumbnailRuntime>>,
+    starter: ThumbnailRuntimeStarter,
     ui: slint::Weak<MainWindow>,
 }
 
+#[derive(Clone)]
+pub struct ThumbnailPreview {
+    shared: Arc<ThumbnailShared>,
+}
+
 impl ThumbnailPreview {
-    pub fn new(enabled: bool, ui: slint::Weak<MainWindow>) -> Self {
+    pub fn new(
+        enabled: bool,
+        ui: slint::Weak<MainWindow>,
+        starter: ThumbnailRuntimeStarter,
+    ) -> Self {
         Self {
-            coordinator: Arc::new(Mutex::new(ThumbnailCoordinator::new(enabled))),
-            controller: Arc::new(Mutex::new(None)),
-            ui,
+            shared: Arc::new(ThumbnailShared {
+                coordinator: Mutex::new(ThumbnailCoordinator::new(enabled)),
+                controller: Mutex::new(None),
+                runtime: Mutex::new(None),
+                starter,
+                ui,
+            }),
         }
     }
 
-    pub fn attach_controller(&self, controller: ThumbnailController) {
-        *lock_controller(&self.controller) = Some(controller);
+    fn coordinator(&self) -> MutexGuard<'_, ThumbnailCoordinator> {
+        lock_coordinator(&self.shared.coordinator)
+    }
+
+    fn controller(&self) -> Option<ThumbnailController> {
+        lock_controller(&self.shared.controller).clone()
+    }
+
+    /// Starts the thumbnail decoder worker on first demand. Nothing is
+    /// allocated until the user actually hovers the timeline.
+    fn ensure_runtime(&self) -> Result<ThumbnailController, String> {
+        if let Some(controller) = self.controller() {
+            return Ok(controller);
+        }
+        let mut runtime_slot = self
+            .shared
+            .runtime
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let weak: Weak<ThumbnailShared> = Arc::downgrade(&self.shared);
+        let sink: ThumbnailEventSink = Arc::new(move |event| {
+            if let Some(shared) = weak.upgrade() {
+                shared.handle_event(event);
+            }
+        });
+        let runtime = (self.shared.starter)(sink).map_err(|error| error.to_string())?;
+        let controller = runtime.controller();
+        *runtime_slot = Some(runtime);
+        *lock_controller(&self.shared.controller) = Some(controller.clone());
+        drop(runtime_slot);
+        lock_coordinator(&self.shared.coordinator).worker_ready = true;
+        tracing::info!(worker = "mpv-thumbnail", "thumbnail decoder started on demand");
+        Ok(controller)
+    }
+
+    /// Stops and joins the thumbnail decoder worker, returning its memory.
+    fn release_runtime(&self) {
+        let runtime = self
+            .shared
+            .runtime
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        *lock_controller(&self.shared.controller) = None;
+        if let Some(runtime) = runtime {
+            if let Err(error) = runtime.shutdown() {
+                tracing::debug!(%error, "thumbnail worker did not stop cleanly");
+            }
+        }
+        let mut coordinator = self.coordinator();
+        coordinator.worker_ready = false;
+        coordinator.desired_source = None;
+        coordinator.hover = None;
+        coordinator.loading = false;
+        coordinator.has_frame = false;
+        coordinator.warming_started = None;
+        coordinator.source_state = SourceState::Idle;
+    }
+
+    /// Releases the decoder worker and its buffers (used on app shutdown).
+    pub fn shutdown(&self) {
+        self.release_runtime();
+    }
+
+    fn fail_worker(&self, message: String) {
         let projection = {
-            let mut coordinator = lock_coordinator(&self.coordinator);
-            coordinator.worker_ready = true;
+            let mut coordinator = self.coordinator();
+            coordinator.worker_ready = false;
+            coordinator.source_state = SourceState::Unavailable;
+            coordinator.hover = None;
+            coordinator.has_frame = false;
+            coordinator.loading = false;
+            coordinator.warming_started = None;
+            coordinator.desired_source = None;
+            coordinator.status = format!("Thumbnail decoder unavailable: {message}");
+            coordinator.next_projection(true)
+        };
+        self.shared.schedule_projection(projection);
+    }
+
+    #[cfg_attr(feature = "profiling", hotpath::measure)]
+    pub fn begin_load(&self, generation: u64) {
+        let projection = {
+            let mut coordinator = self.coordinator();
+            coordinator.generation = generation;
+            coordinator.source_state = SourceState::Idle;
+            coordinator.warming_started = None;
+            coordinator.desired_source = None;
+            coordinator.hover = None;
+            coordinator.has_frame = false;
+            coordinator.loading = false;
+            coordinator.aspect_ratio = 16.0 / 9.0;
+            coordinator.last_quality = None;
+            coordinator.status = if coordinator.enabled {
+                "Waiting for the video to load…".to_owned()
+            } else {
+                "Timeline previews are off.".to_owned()
+            };
+            coordinator.next_projection(true)
+        };
+        if let Some(controller) = self.controller() {
+            log_worker_command(controller.unload());
+        }
+        self.shared.schedule_projection(projection);
+    }
+
+    /// Records the freshly loaded video so the first timeline hover can start
+    /// the decoder on demand. Deliberately starts nothing yet.
+    #[cfg_attr(feature = "profiling", hotpath::measure)]
+    pub fn prewarm(&self, source: ThumbnailSource) {
+        let projection = {
+            let mut coordinator = self.coordinator();
+            if !coordinator.enabled || source.generation != coordinator.generation {
+                return;
+            }
+            coordinator.desired_source = Some(source);
+            if coordinator.source_state != SourceState::Ready {
+                coordinator.source_state = SourceState::Deferred;
+                coordinator.status = "Hover the timeline to load previews…".to_owned();
+            }
+            coordinator.next_projection(false)
+        };
+        self.shared.schedule_projection(projection);
+    }
+
+    pub fn hover(&self, progress: f32, duration: f64) {
+        {
+            let coordinator = self.coordinator();
+            if !coordinator.enabled
+                || !duration.is_finite()
+                || duration <= 0.0
+                || matches!(
+                    coordinator.source_state,
+                    SourceState::Idle | SourceState::Unavailable
+                )
+                || (coordinator.desired_source.is_none() && !coordinator.worker_ready)
+            {
+                return;
+            }
+        }
+        // Lazily start the decoder the first time the user hovers the timeline.
+        let controller = match self.ensure_runtime() {
+            Ok(controller) => controller,
+            Err(error) => {
+                tracing::warn!(%error, "timeline thumbnail decoder could not be started");
+                self.fail_worker(error);
+                return;
+            }
+        };
+        let (request, projection, source_to_load) = {
+            let mut coordinator = self.coordinator();
+            if !coordinator.enabled
+                || !duration.is_finite()
+                || duration <= 0.0
+                || matches!(
+                    coordinator.source_state,
+                    SourceState::Idle | SourceState::Unavailable
+                )
+            {
+                return;
+            }
+            let source_to_load = if coordinator.source_state == SourceState::Deferred {
+                coordinator.warming_started = Some(Instant::now());
+                coordinator.source_state = SourceState::Warming;
+                coordinator.desired_source.clone()
+            } else {
+                None
+            };
+            let progress = progress.clamp(0.0, 1.0);
+            let seconds = (duration * f64::from(progress)).clamp(0.0, (duration - 0.001).max(0.0));
+            coordinator.next_request_id = coordinator.next_request_id.wrapping_add(1).max(1);
+            let request_id = coordinator.next_request_id;
+            coordinator.hover = Some(HoverState {
+                request_id,
+                requested_at: Instant::now(),
+            });
+            coordinator.loading = true;
+            coordinator.hover_x = progress;
+            coordinator.time_label = format_timestamp(seconds);
+            let request = ThumbnailRequest {
+                generation: coordinator.generation,
+                request_id,
+                seconds,
+            };
+            tracing::debug!(
+                generation = request.generation,
+                request_id,
+                requested_seconds = seconds,
+                "thumbnail requested"
+            );
+            (
+                request,
+                coordinator.next_projection(false),
+                source_to_load,
+            )
+        };
+        self.shared.apply_projection_now(projection);
+        if let Some(source) = source_to_load {
+            log_worker_command(controller.load_source(source));
+        }
+        log_worker_command(controller.request(request));
+    }
+
+    pub fn leave(&self) {
+        let projection = {
+            let mut coordinator = self.coordinator();
+            coordinator.hover = None;
+            coordinator.loading = false;
+            coordinator.next_projection(false)
+        };
+        self.shared.apply_projection_now(projection);
+        if let Some(controller) = self.controller() {
+            log_worker_command(controller.clear());
+        }
+    }
+
+    /// Releases the decoder worker when the player closes so no thumbnail
+    /// buffers stay resident while browsing.
+    pub fn unload(&self, generation: u64) {
+        self.release_runtime();
+        let projection = {
+            let mut coordinator = self.coordinator();
+            coordinator.generation = generation;
+            coordinator.source_state = SourceState::Idle;
+            coordinator.warming_started = None;
+            coordinator.desired_source = None;
+            coordinator.hover = None;
+            coordinator.loading = false;
+            coordinator.has_frame = false;
+            coordinator.last_quality = None;
             coordinator.status = if coordinator.enabled {
                 "Waiting for a video…".to_owned()
             } else {
                 "Timeline previews are off.".to_owned()
             };
-            coordinator.next_projection(false)
-        };
-        self.schedule_projection(projection);
-    }
-
-    pub fn worker_failed(&self, message: String) {
-        let projection = {
-            let mut coordinator = lock_coordinator(&self.coordinator);
-            coordinator.worker_ready = false;
-            coordinator.source_state = SourceState::Unavailable;
-            coordinator.hover = None;
-            coordinator.has_frame = false;
-            coordinator.status = format!("Thumbnail decoder unavailable: {message}");
             coordinator.next_projection(true)
         };
-        self.schedule_projection(projection);
+        self.shared.schedule_projection(projection);
     }
 
-    pub fn handle_event(&self, event: ThumbnailEvent) {
+    pub fn set_enabled(&self, enabled: bool, current_source: Option<ThumbnailSource>) {
+        if !enabled {
+            self.release_runtime();
+        }
+        let projection = {
+            let mut coordinator = self.coordinator();
+            coordinator.enabled = enabled;
+            coordinator.hover = None;
+            coordinator.loading = false;
+            coordinator.has_frame = false;
+            coordinator.last_quality = None;
+            coordinator.warming_started = None;
+            if enabled {
+                if let Some(source) = current_source
+                    && source.generation == coordinator.generation
+                {
+                    coordinator.desired_source = Some(source);
+                    coordinator.source_state = SourceState::Deferred;
+                    coordinator.status = "Hover the timeline to load previews…".to_owned();
+                } else {
+                    coordinator.desired_source = None;
+                    coordinator.source_state = SourceState::Idle;
+                    coordinator.status = "Waiting for a video…".to_owned();
+                }
+            } else {
+                coordinator.desired_source = None;
+                coordinator.source_state = SourceState::Idle;
+                coordinator.status = "Timeline previews are off.".to_owned();
+            }
+            coordinator.next_projection(true)
+        };
+        self.shared.apply_projection_now(projection);
+    }
+}
+
+impl ThumbnailShared {
+    fn handle_event(self: &Arc<Self>, event: ThumbnailEvent) {
         match event {
             ThumbnailEvent::WorkerReady => {
                 tracing::info!(worker = "mpv-thumbnail", "thumbnail worker ready");
@@ -99,6 +371,8 @@ impl ThumbnailPreview {
                     coordinator.warming_started = None;
                     coordinator.hover = None;
                     coordinator.has_frame = false;
+                    coordinator.loading = false;
+                    coordinator.desired_source = None;
                     coordinator.status = reason_status(&reason);
                     coordinator.next_projection(true)
                 };
@@ -137,7 +411,7 @@ impl ThumbnailPreview {
         }
     }
 
-    fn handle_frame(&self, frame: ThumbnailFrame) {
+    fn handle_frame(self: &Arc<Self>, frame: ThumbnailFrame) {
         let update = {
             let mut coordinator = lock_coordinator(&self.coordinator);
             let Some(hover) = coordinator.hover.as_ref() else {
@@ -178,184 +452,7 @@ impl ThumbnailPreview {
         self.schedule_frame(update);
     }
 
-    #[cfg_attr(feature = "profiling", hotpath::measure)]
-    pub fn begin_load(&self, generation: u64) {
-        let projection = {
-            let mut coordinator = lock_coordinator(&self.coordinator);
-            coordinator.generation = generation;
-            coordinator.source_state = SourceState::Idle;
-            coordinator.warming_started = None;
-            coordinator.hover = None;
-            coordinator.has_frame = false;
-            coordinator.loading = false;
-            coordinator.aspect_ratio = 16.0 / 9.0;
-            coordinator.last_quality = None;
-            coordinator.status = if coordinator.enabled {
-                "Waiting for the video to load…".to_owned()
-            } else {
-                "Timeline previews are off.".to_owned()
-            };
-            coordinator.next_projection(true)
-        };
-        if let Some(controller) = self.controller() {
-            log_worker_command(controller.unload());
-        }
-        self.schedule_projection(projection);
-    }
-
-    #[cfg_attr(feature = "profiling", hotpath::measure)]
-    pub fn prewarm(&self, source: ThumbnailSource) {
-        let should_load = {
-            let mut coordinator = lock_coordinator(&self.coordinator);
-            if !coordinator.enabled
-                || !coordinator.worker_ready
-                || source.generation != coordinator.generation
-            {
-                false
-            } else {
-                coordinator.source_state = SourceState::Warming;
-                coordinator.warming_started = Some(Instant::now());
-                coordinator.status = "Preparing timeline previews…".to_owned();
-                let projection = coordinator.next_projection(false);
-                drop(coordinator);
-                self.schedule_projection(projection);
-                true
-            }
-        };
-        if should_load && let Some(controller) = self.controller() {
-            log_worker_command(controller.load_source(source));
-        }
-    }
-
-    pub fn hover(&self, progress: f32, duration: f64) {
-        let command = {
-            let mut coordinator = lock_coordinator(&self.coordinator);
-            if !coordinator.enabled
-                || !coordinator.worker_ready
-                || !duration.is_finite()
-                || duration <= 0.0
-                || matches!(
-                    coordinator.source_state,
-                    SourceState::Idle | SourceState::Unavailable
-                )
-            {
-                return;
-            }
-            let progress = progress.clamp(0.0, 1.0);
-            let seconds = (duration * f64::from(progress)).clamp(0.0, (duration - 0.001).max(0.0));
-            coordinator.next_request_id = coordinator.next_request_id.wrapping_add(1).max(1);
-            let request_id = coordinator.next_request_id;
-            coordinator.hover = Some(HoverState {
-                request_id,
-                requested_at: Instant::now(),
-            });
-            coordinator.loading = true;
-            coordinator.hover_x = progress;
-            coordinator.time_label = format_timestamp(seconds);
-            let request = ThumbnailRequest {
-                generation: coordinator.generation,
-                request_id,
-                seconds,
-            };
-            tracing::debug!(
-                generation = request.generation,
-                request_id,
-                requested_seconds = seconds,
-                "thumbnail requested"
-            );
-            let projection = coordinator.next_projection(false);
-            (request, projection)
-        };
-        self.apply_projection_now(command.1);
-        if let Some(controller) = self.controller() {
-            log_worker_command(controller.request(command.0));
-        }
-    }
-
-    pub fn leave(&self) {
-        let projection = {
-            let mut coordinator = lock_coordinator(&self.coordinator);
-            coordinator.hover = None;
-            coordinator.loading = false;
-            coordinator.next_projection(false)
-        };
-        self.apply_projection_now(projection);
-        if let Some(controller) = self.controller() {
-            log_worker_command(controller.clear());
-        }
-    }
-
-    pub fn unload(&self, generation: u64) {
-        let projection = {
-            let mut coordinator = lock_coordinator(&self.coordinator);
-            coordinator.generation = generation;
-            coordinator.source_state = SourceState::Idle;
-            coordinator.warming_started = None;
-            coordinator.hover = None;
-            coordinator.loading = false;
-            coordinator.has_frame = false;
-            coordinator.last_quality = None;
-            coordinator.status = if coordinator.enabled {
-                "Waiting for a video…".to_owned()
-            } else {
-                "Timeline previews are off.".to_owned()
-            };
-            coordinator.next_projection(true)
-        };
-        if let Some(controller) = self.controller() {
-            log_worker_command(controller.unload());
-        }
-        self.schedule_projection(projection);
-    }
-
-    pub fn set_enabled(&self, enabled: bool, current_source: Option<ThumbnailSource>) {
-        let (load, projection) = {
-            let mut coordinator = lock_coordinator(&self.coordinator);
-            coordinator.enabled = enabled;
-            coordinator.hover = None;
-            coordinator.loading = false;
-            coordinator.has_frame = false;
-            coordinator.last_quality = None;
-            let load = if enabled && coordinator.worker_ready {
-                if let Some(source) = current_source
-                    && source.generation == coordinator.generation
-                {
-                    coordinator.source_state = SourceState::Warming;
-                    coordinator.warming_started = Some(Instant::now());
-                    coordinator.status = "Preparing timeline previews…".to_owned();
-                    Some(source)
-                } else {
-                    coordinator.source_state = SourceState::Idle;
-                    coordinator.status = "Waiting for a video…".to_owned();
-                    None
-                }
-            } else {
-                coordinator.source_state = SourceState::Idle;
-                coordinator.warming_started = None;
-                coordinator.status = if enabled {
-                    "Thumbnail decoder unavailable.".to_owned()
-                } else {
-                    "Timeline previews are off.".to_owned()
-                };
-                None
-            };
-            (load, coordinator.next_projection(true))
-        };
-        self.apply_projection_now(projection);
-        if let Some(controller) = self.controller() {
-            if let Some(source) = load {
-                log_worker_command(controller.load_source(source));
-            } else {
-                log_worker_command(controller.unload());
-            }
-        }
-    }
-
-    fn controller(&self) -> Option<ThumbnailController> {
-        lock_controller(&self.controller).clone()
-    }
-
-    fn apply_projection_now(&self, projection: UiProjection) {
+    fn apply_projection_now(self: &Arc<Self>, projection: UiProjection) {
         let Some(ui) = self.ui.upgrade() else {
             return;
         };
@@ -364,11 +461,11 @@ impl ThumbnailPreview {
         }
     }
 
-    fn schedule_projection(&self, projection: UiProjection) {
+    fn schedule_projection(self: &Arc<Self>, projection: UiProjection) {
         let ui = self.ui.clone();
-        let coordinator = self.coordinator.clone();
+        let shared = self.clone();
         let _ = slint::invoke_from_event_loop(move || {
-            if lock_coordinator(&coordinator).ui_token != projection.token {
+            if lock_coordinator(&shared.coordinator).ui_token != projection.token {
                 return;
             }
             if let Some(ui) = ui.upgrade() {
@@ -377,12 +474,12 @@ impl ThumbnailPreview {
         });
     }
 
-    fn schedule_frame(&self, update: FrameUpdate) {
+    fn schedule_frame(self: &Arc<Self>, update: FrameUpdate) {
         let ui = self.ui.clone();
-        let coordinator = self.coordinator.clone();
+        let shared = self.clone();
         let _ = slint::invoke_from_event_loop(move || {
             let current = {
-                let coordinator = lock_coordinator(&coordinator);
+                let coordinator = lock_coordinator(&shared.coordinator);
                 coordinator.ui_token == update.token
                     && coordinator.generation == update.generation
                     && coordinator
@@ -416,6 +513,7 @@ struct ThumbnailCoordinator {
     worker_ready: bool,
     generation: u64,
     source_state: SourceState,
+    desired_source: Option<ThumbnailSource>,
     warming_started: Option<Instant>,
     hover: Option<HoverState>,
     next_request_id: u64,
@@ -436,6 +534,7 @@ impl ThumbnailCoordinator {
             worker_ready: false,
             generation: 0,
             source_state: SourceState::Idle,
+            desired_source: None,
             warming_started: None,
             hover: None,
             next_request_id: 0,
@@ -446,7 +545,7 @@ impl ThumbnailCoordinator {
             hover_x: 0.0,
             time_label: "00:00".to_owned(),
             status: if enabled {
-                "Starting thumbnail decoder…".to_owned()
+                "Hover the timeline to load previews…".to_owned()
             } else {
                 "Timeline previews are off.".to_owned()
             },
@@ -479,8 +578,12 @@ impl ThumbnailCoordinator {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SourceState {
     Idle,
+    /// A source is known (the file has loaded) but the decoder has not been
+    /// started yet; it starts on the first timeline hover.
+    Deferred,
     Warming,
     Ready,
     Unavailable,

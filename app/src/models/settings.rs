@@ -768,6 +768,7 @@ pub fn setup(
 ) {
     ui.set_settings_interface_language_options(interface_language_options());
     ui.set_settings_thumbnail_previews(config.thumbnail_previews_enabled);
+    ui.set_settings_torrent_engine_enabled(config.local_torrent_engine_enabled);
     let omniphony_decoder_available =
         native_playback.is_some_and(NativePlaybackBridge::omniphony_decoder_available);
     ui.set_settings_omniphony_audio_available(omniphony_decoder_available);
@@ -1148,6 +1149,22 @@ pub fn setup(
                 playback.set_thumbnail_previews_enabled(enabled);
             }
             tracing::info!(enabled, "timeline thumbnail preview preference changed");
+        }
+    });
+
+    ui.on_settings_change_torrent_engine_enabled({
+        let native_playback = native_playback.cloned();
+        move |enabled| {
+            let mut config = crate::config::load_config();
+            config.local_torrent_engine_enabled = enabled;
+            crate::config::save_config(&config);
+            if let Some(playback) = native_playback.as_ref() {
+                playback.local_server().set_enabled(enabled);
+            }
+            tracing::info!(
+                enabled,
+                "local torrent engine preference changed (direct HTTP(S) only when off)"
+            );
         }
     });
 
@@ -1653,7 +1670,8 @@ pub fn setup(
                     let path = logs.log_dir;
                     #[cfg(target_os = "windows")]
                     {
-                        let _ = std::process::Command::new("explorer").arg(&path).spawn();
+                        let mut command = crate::process::hidden_command("explorer");
+                        let _ = command.arg(&path).spawn();
                     }
                     #[cfg(not(target_os = "windows"))]
                     {

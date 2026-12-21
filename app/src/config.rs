@@ -39,6 +39,9 @@ pub struct AppConfig {
     pub download_bandwidth_limit_bps: u64,
     pub region: String,
     pub home_row_order: Vec<String>,
+    /// When false, the embedded stream-server (libtorrent / archive / YouTube
+    /// backend) is never started: only direct HTTP(S) stream URLs are played.
+    pub local_torrent_engine_enabled: bool,
 }
 
 fn default_font_family() -> String {
@@ -171,6 +174,7 @@ impl Default for AppConfig {
             download_bandwidth_limit_bps: 0,
             region: "US".to_owned(),
             home_row_order: Vec::new(),
+            local_torrent_engine_enabled: true,
         }
     }
 }

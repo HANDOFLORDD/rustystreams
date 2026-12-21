@@ -913,7 +913,7 @@ pub fn sync(
         .as_ref()
         .or(meta_item.preview.poster.as_ref());
     ui.set_detail_background_url(background.map(url::Url::as_str).unwrap_or_default().into());
-    ui.set_detail_background(crate::image_cache::get_poster_image_ref(
+    ui.set_detail_background(crate::image_cache::get_backdrop_image_ref(
         background, ui_weak,
     ));
     ui.set_detail_has_trailer(!meta_item.preview.trailer_streams.is_empty());

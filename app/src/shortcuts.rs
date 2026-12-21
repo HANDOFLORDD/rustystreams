@@ -677,6 +677,7 @@ pub fn install_platform_shortcuts(ui: &MainWindow, media_session: Arc<MediaSessi
             media_session.attach(hwnd);
             if let Some(raw_hwnd) = hwnd {
                 crate::taskbar_media::init(raw_hwnd, weak_ui.clone());
+                crate::process::trace_memory("after_taskbar_media_init");
             }
             media_controls_attached = true;
         }

@@ -497,7 +497,11 @@ pub fn start_event_loop(
                     let streaming_stats_sync_needed =
                         first_render || fields.contains(&AppModelField::StreamingServer);
 
+                    let was_first_render = first_render;
                     first_render = false;
+                    if was_first_render {
+                        crate::process::trace_memory("first_model_update");
+                    }
 
                     let _clone_span = tracing::debug_span!("clone_model_state").entered();
                     // Clone core submodels for thread-safe UI thread updates (only if needed)

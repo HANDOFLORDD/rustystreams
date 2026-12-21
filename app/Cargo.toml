@@ -1,9 +1,10 @@
 [package]
-name = "stremio-native"
+name = "rustystreams"
 version = "1.0.6"
-authors = ["perpetus <perpetus.github@gmail.com>"]
+authors = ["perpetus <perpetus.github@gmail.com>", "RustyStreams contributors"]
 edition = "2024"
 license = "GPL-3.0-only"
+description = "Windows-first, low-memory desktop media client derived from stremio-native"
 
 [dependencies]
 stremio-core.workspace = true
@@ -113,5 +114,5 @@ depends = "$auto, libmpv2 | libmpv1, libssl3 | libssl1.1, libfontconfig1, libfre
 section = "video"
 priority = "optional"
 assets = [
-    ["target/release/stremio-native", "usr/bin/stremio-native", "755"],
+    ["target/release/rustystreams", "usr/bin/rustystreams", "755"],
 ]

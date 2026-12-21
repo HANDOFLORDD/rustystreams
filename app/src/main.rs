@@ -60,6 +60,8 @@ mod mpv_integration;
 pub mod network_tools;
 mod paths;
 mod performance;
+pub mod process;
+mod stream_server_host;
 mod playback;
 mod player_features;
 #[cfg(feature = "plugins")]
@@ -95,16 +97,91 @@ pub use app_model::{AppModel, AppModelField};
 pub use discord::DiscordRpc;
 pub use navigation::{DetailsPresentation, NavigationController, NavigationIntent, Tab};
 
-fn main() -> anyhow::Result<()> {
-    if crash_handler::run_helper_from_args()? {
-        return Ok(());
+fn main() {
+    match crash_handler::run_helper_from_args() {
+        Ok(true) => return,
+        Ok(false) => {}
+        Err(error) => {
+            report_fatal_startup_error(&format!(
+                "The crash-reporter helper could not start: {error:#}"
+            ));
+            std::process::exit(1);
+        }
     }
 
-    run_application()
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            report_fatal_startup_error(&format!("Could not start the async runtime: {error}"));
+            std::process::exit(1);
+        }
+    };
+    let result = runtime.block_on(run_application());
+    // Never let a lingering blocking task keep the process alive on exit.
+    runtime.shutdown_timeout(Duration::from_secs(2));
+    if let Err(error) = result {
+        tracing::error!(error = ?error, "RustyStreams exited with an error");
+        report_fatal_startup_error(&format!("{error:#}"));
+        std::process::exit(1);
+    }
 }
 
-#[tokio::main]
-#[cfg_attr(feature = "profiling", hotpath::main)]
+/// Last-resort startup error reporting: the tracing logger may not be running
+/// yet when this is called, so append directly to the log file and show a
+/// native message box instead of letting `panic = "abort"` / a silent `Result`
+/// return terminate the GUI process without any explanation.
+fn report_fatal_startup_error(message: &str) {
+    if let Some(log_dir) = dirs::data_local_dir().map(|dir| dir.join("RustyStreams").join("logs")) {
+        let _ = std::fs::create_dir_all(&log_dir);
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_dir.join("rustystreams.log"))
+        {
+            use std::io::Write as _;
+            let _ = writeln!(file, "FATAL STARTUP ERROR: {message}");
+        }
+    }
+    tracing::error!(%message, "fatal startup error");
+    show_fatal_error_dialog(message);
+}
+
+#[cfg(target_os = "windows")]
+fn show_fatal_error_dialog(message: &str) {
+    use windows::{
+        Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW},
+        core::PCWSTR,
+    };
+    let title: Vec<u16> = "RustyStreams"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let body_text = format!(
+        "{message}\n\nDetails were written to %LOCALAPPDATA%\\RustyStreams\\logs\\rustystreams.log."
+    );
+    let body: Vec<u16> = body_text
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: both UTF-16 buffers are NUL-terminated and alive for the call.
+    unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(body.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            MB_OK | MB_ICONERROR | MB_SETFOREGROUND,
+        );
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn show_fatal_error_dialog(message: &str) {
+    eprintln!("RustyStreams: {message}");
+}
+
 async fn run_application() -> anyhow::Result<()> {
     let startup_started = Instant::now();
     // Core callbacks may originate on native threads (notably libmpv's actor),
@@ -121,11 +198,12 @@ async fn run_application() -> anyhow::Result<()> {
     // A forwarded process exits before touching the primary process's log.
     let app_paths = paths::initialize()?;
     let _guards = logger::init_logger(&profile, app_paths)?;
-    tracing::info!(data_root = %app_paths.root().display(), "Starting Stremio-Rust GUI client...");
+    tracing::info!(data_root = %app_paths.root().display(), "Starting RustyStreams GUI client...");
+    process::trace_memory("after_logger_init");
 
     let res = run_app(&profile, primary_instance, startup_started).await;
     if let Err(ref e) = res {
-        tracing::error!(error = ?e, "Stremio-Rust execution failed with error");
+        tracing::error!(error = ?e, "RustyStreams execution failed with error");
         let _ = db::insert_log("ERROR", &format!("Application crash: {:?}", e)).await;
     }
     res
@@ -155,6 +233,7 @@ async fn run_app(
         opengl_version_policy = "highest-available-desktop",
         "Slint backend selected"
     );
+    process::trace_memory("after_backend_select");
     let initial_config = config::AppConfig::default();
 
     // Icon fonts are registered/embedded at compile time via app.slint imports.
@@ -167,6 +246,7 @@ async fn run_app(
     // 5. Initialize Slint MainWindow UI
     let ui = MainWindow::new()?;
     tracing::info!("MainWindow created");
+    process::trace_memory("after_mainwindow_new");
 
     // Apply Dynamic Theme to Slint Global Theme Singleton
     apply_theme(&ui, &initial_config);
@@ -194,11 +274,12 @@ async fn run_app(
     tracing::info!(
         start_hidden,
         shell_ready_ms = startup_started.elapsed().as_millis(),
-        "Stremio client shell is ready"
+        "RustyStreams client shell is ready"
     );
     if !start_hidden {
         ui.show()?;
     }
+    process::trace_memory("after_window_show");
 
     let (installer_request, installer_launcher) = updater::installer_handoff();
     let startup_ui = ui.clone_strong();
@@ -207,6 +288,7 @@ async fn run_app(
         // Ensure the native event loop can paint the loading shell before even
         // small synchronous setup such as icon lookup or tray creation begins.
         tokio::time::sleep(Duration::from_millis(1)).await;
+        process::trace_memory("after_loading_shell_painted");
         let tray = match tray::setup(&startup_ui, &startup_navigation) {
             Ok(tray) => Some(tray),
             Err(error) => {
@@ -214,7 +296,9 @@ async fn run_app(
                 None
             }
         };
+        process::trace_memory("after_tray_setup");
         let updater = updater::setup(&startup_ui, tray.as_ref(), installer_request);
+        process::trace_memory("after_updater_setup");
         let failure_ui = startup_ui.as_weak();
         let result = finish_startup(
             startup_ui,
@@ -242,7 +326,7 @@ async fn run_app(
         .then(performance::spawn_reporter)
         .flatten();
 
-    tracing::info!("Stremio-Rust GUI loop starting...");
+    tracing::info!("RustyStreams GUI loop starting...");
     let ui_result = tokio::task::block_in_place(slint::run_event_loop);
     if let Some(reporter) = performance_reporter {
         reporter.abort();
@@ -269,12 +353,38 @@ async fn run_app(
 }
 
 struct AppSession {
-    server_handle: stream_server::ServerHandle,
+    local_server: stream_server_host::LocalServerHost,
     native_playback: Option<mpv_integration::NativePlayback>,
     command_task: tokio::task::JoinHandle<()>,
     tray: Option<tray::Tray>,
     updater: updater::UpdaterHandle,
     download_ui_task: tokio::task::JoinHandle<()>,
+}
+
+const SHUTDOWN_PLAYBACK_TIMEOUT: Duration = Duration::from_millis(2_000);
+const SHUTDOWN_SERVER_TIMEOUT: Duration = Duration::from_millis(1_500);
+const SHUTDOWN_DB_TIMEOUT: Duration = Duration::from_millis(1_000);
+
+/// Runs a blocking teardown step on a helper thread and refuses to wait longer
+/// than `timeout`, so exiting RustyStreams can never hang as a zombie process.
+fn join_with_timeout<T: Send + 'static>(
+    label: &'static str,
+    timeout: Duration,
+    task: impl FnOnce() -> T + Send + 'static,
+) -> anyhow::Result<T> {
+    let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name(format!("shutdown-{label}"))
+        .spawn(move || {
+            let _ = done_tx.send(task());
+        })
+        .with_context(|| format!("could not spawn the {label} shutdown worker"))?;
+    done_rx.recv_timeout(timeout).map_err(|_| {
+        anyhow::anyhow!(
+            "{label} shutdown exceeded {} ms; detaching",
+            timeout.as_millis()
+        )
+    })
 }
 
 impl AppSession {
@@ -287,24 +397,31 @@ impl AppSession {
         self.command_task.abort();
         self.download_ui_task.abort();
         let playback_result = match self.native_playback.take() {
-            Some(playback) => playback.shutdown(),
+            Some(playback) => {
+                join_with_timeout("playback", SHUTDOWN_PLAYBACK_TIMEOUT, move || {
+                    playback.shutdown()
+                })
+                .and_then(|result| result)
+            }
             None => Ok(()),
         };
-        if let Err(error) = self.server_handle.shutdown() {
-            tracing::warn!(%error, "stream-server was already stopped");
+        if let Err(error) = playback_result {
+            tracing::warn!(%error, "native playback did not shut down cleanly; continuing exit");
         }
-        let server_result = self.server_handle.join();
-
-        playback_result?;
-        match server_result? {
-            Some(source) => tracing::info!(?source, "stream-server stopped"),
-            None => tracing::info!("stream-server stopped"),
+        if let Err(error) = self.local_server.shutdown_blocking(SHUTDOWN_SERVER_TIMEOUT) {
+            tracing::warn!(%error, "embedded stream-server did not stop in time; continuing exit");
         }
-        tokio::task::block_in_place(|| {
+        let db_closed = tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(async {
-                db::close_and_checkpoint_db().await;
-            });
+                tokio::time::timeout(SHUTDOWN_DB_TIMEOUT, db::close_and_checkpoint_db())
+                    .await
+                    .is_ok()
+            })
         });
+        if !db_closed {
+            tracing::warn!("database checkpoint exceeded the shutdown timeout");
+        }
+        tracing::info!("RustyStreams shutdown complete");
         Ok(())
     }
 }
@@ -361,8 +478,10 @@ async fn finish_startup(
     media_session: Arc<media_session::MediaSession>,
 ) -> anyhow::Result<AppSession> {
     let ui_weak = ui.as_weak();
+    process::trace_memory("finish_startup_begin");
 
     lock_handler::init_db_with_lock_handling(paths::get().database()).await?;
+    process::trace_memory("after_db_open");
     let credential_store: Arc<dyn credential_store::CredentialStore> =
         Arc::new(credential_store::PlatformCredentialStore::default());
     core_env::install_credential_store(credential_store.clone());
@@ -395,6 +514,7 @@ async fn finish_startup(
     apply_theme(&ui, &config);
     ui.set_settings_hardware_acceleration(config.hardware_acceleration);
     ui.set_settings_thumbnail_previews(config.thumbnail_previews_enabled);
+    ui.set_settings_torrent_engine_enabled(config.local_torrent_engine_enabled);
     ui.set_settings_tidb_api_key(if secure_settings::has_tidb_api_key() {
         "••••••••••••".into()
     } else {
@@ -421,7 +541,7 @@ async fn finish_startup(
         paths::get()
             .root()
             .join("backups")
-            .join(format!("stremio-native-{timestamp}.zip"))
+            .join(format!("rustystreams-{timestamp}.zip"))
             .to_string_lossy()
             .into_owned()
             .into(),
@@ -440,32 +560,37 @@ async fn finish_startup(
         navigation.dispatch_and_project(&ui, NavigationIntent::SelectTab(active_tab));
     }
 
-    let server_cfg = stream_server::ServerConfig {
-        http_addr: std::net::SocketAddr::from(([127, 0, 0, 1], config.torrent_port)),
-        config_dir: Some(paths::get().streaming_server().to_path_buf()),
-        cache_dir: Some(paths::get().streaming_server_cache().to_path_buf()),
-        print_startup: true,
-        init_logging: false,
-        ..stream_server::ServerConfig::embedded()
-    };
-    tracing::info!("launching stream-server engine");
-    let server_task = tokio::task::spawn_blocking(move || stream_server::start(server_cfg));
+    // The embedded stream-server (libtorrent / archive / YouTube backend) is
+    // intentionally NOT started here. Direct HTTP(S) streams go straight to
+    // libmpv; the server boots on demand only when a torrent/magnet/archive/
+    // proxy-header stream needs a local URL (see `mpv_integration::sync_player`
+    // and `stream_server_host::LocalServerHost`).
+    let local_server = stream_server_host::LocalServerHost::new(config.local_torrent_engine_enabled);
+    local_server.configure(
+        std::net::SocketAddr::from(([127, 0, 0, 1], config.torrent_port)),
+        paths::get().streaming_server().to_path_buf(),
+        paths::get().streaming_server_cache().to_path_buf(),
+    );
     let storage_task = tokio::spawn(load_startup_storage());
     let playback_files_task = tokio::spawn(mpv_integration::prepare_playback_files());
 
     // Await these independent tasks from Slint's local executor so the event
     // loop keeps painting and processing input while the loading UI is visible.
-    let server_handle = server_task
-        .await
-        .map_err(|error| anyhow::anyhow!("stream-server startup task failed: {error}"))?
-        .map_err(|error| anyhow::anyhow!("failed to start stream-server: {error}"))?;
     let mut startup_storage = storage_task
         .await
         .map_err(|error| anyhow::anyhow!("storage startup task failed: {error}"))?;
-    let server_url = format!("http://{}", server_handle.http_addr());
+    process::trace_memory("after_startup_storage");
+    let server_url = format!("http://127.0.0.1:{}", config.torrent_port);
     startup_storage.profile.settings.streaming_server_url = url::Url::parse(&server_url)?;
     ui.set_server_url(server_url.into());
-    ui.set_server_status("Online".into());
+    ui.set_server_status(
+        if config.local_torrent_engine_enabled {
+            "On demand"
+        } else {
+            "Direct only"
+        }
+        .into(),
+    );
 
     let StartupStorage {
         profile,
@@ -632,6 +757,7 @@ async fn finish_startup(
             media_session.clone(),
             tokio::runtime::Handle::current(),
             prepared_files,
+            local_server.clone(),
         ) {
             Ok(playback) => Some(playback),
             Err(error) => {
@@ -643,6 +769,7 @@ async fn finish_startup(
     let native_playback_bridge = native_playback
         .as_ref()
         .map(mpv_integration::NativePlayback::bridge);
+    process::trace_memory("after_native_playback_start");
 
     // The hover popup is only offered when the secondary preview engine came
     // up with native playback; without it the card would never fill in.
@@ -665,6 +792,7 @@ async fn finish_startup(
         None => ui.set_hover_preview_enabled(false),
     }
 
+    process::trace_memory("after_ui_callbacks");
     event_loop::start_event_loop(
         rx,
         runtime.clone(),
@@ -742,6 +870,18 @@ async fn finish_startup(
     }
     ui.set_loading(false);
     callbacks::trigger_initial_load(&runtime);
+    process::trace_memory("after_initial_load_dispatch");
+    {
+        let runtime_handle = tokio::runtime::Handle::current();
+        runtime_handle.spawn(async {
+            for seconds in [2_u64, 5, 10] {
+                tokio::time::sleep(Duration::from_secs(seconds)).await;
+                if std::env::var_os("RUSTYSTREAMS_MEM_TRACE").is_some() {
+                    crate::process::trace_memory("idle_timer");
+                }
+            }
+        });
+    }
     let command_task = deep_link::start_command_receiver(
         commands,
         ui.as_weak(),
@@ -752,8 +892,9 @@ async fn finish_startup(
         deep_link::handle(command, &ui, &runtime, &navigation);
     }
     tracing::info!("background application startup completed");
+    process::trace_memory("finish_startup_end");
     Ok(AppSession {
-        server_handle,
+        local_server,
         native_playback,
         command_task,
         tray,
@@ -1105,7 +1246,7 @@ fn setup_integration_management(ui: &MainWindow) {
                             integrations::send_notification(
                                 profile.as_str(),
                                 kind,
-                                "Stremio Native notification test succeeded.",
+                                "RustyStreams notification test succeeded.",
                             )
                             .await?;
                             format!("{provider} connected and tested")

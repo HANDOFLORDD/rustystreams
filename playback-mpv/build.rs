@@ -301,7 +301,7 @@ fn download_verified(url: &str, destination: &Path, expected: &str) -> Result<()
 
     println!("cargo:warning=Downloading pinned optimized libmpv runtime from {url}");
     let client = reqwest::blocking::Client::builder()
-        .user_agent("stremio-native-build")
+        .user_agent("rustystreams-build")
         .timeout(Duration::from_secs(300))
         .build()
         .map_err(|error| io::Error::other(format!("failed to create HTTP client: {error}")))?;
@@ -470,17 +470,20 @@ fn cargo_profile_dir() -> Result<PathBuf, io::Error> {
     let out_dir = PathBuf::from(
         env::var_os("OUT_DIR").ok_or_else(|| io::Error::other("Cargo did not provide OUT_DIR"))?,
     );
-    out_dir
-        .parent()
-        .and_then(Path::parent)
-        .and_then(Path::parent)
-        .map(Path::to_path_buf)
-        .ok_or_else(|| {
-            io::Error::other(format!(
-                "could not derive Cargo's profile directory from {}",
-                out_dir.display()
-            ))
-        })
+    // Cargo lays build scripts out as `<target>/<profile>/build/<package>[/<hash>]/out`
+    // (newer toolchains insert the package/hash levels). The profile directory
+    // is always the parent of the `build` directory, wherever it sits.
+    for ancestor in out_dir.ancestors() {
+        if ancestor.file_name().and_then(|name| name.to_str()) == Some("build")
+            && let Some(profile) = ancestor.parent()
+        {
+            return Ok(profile.to_path_buf());
+        }
+    }
+    Err(io::Error::other(format!(
+        "could not derive Cargo's profile directory from {}",
+        out_dir.display()
+    )))
 }
 
 fn mpv_cache_dir(lock: &MpvLock, profile_dir: &Path) -> PathBuf {

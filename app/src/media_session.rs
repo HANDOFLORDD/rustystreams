@@ -28,9 +28,9 @@ use souvlaki::{
 
 use crate::MainWindow;
 
-const DISPLAY_NAME: &str = "Stremio Native";
-const DBUS_NAME: &str = "stremio_native";
-const WAKE_REVERSE_DOMAIN: &str = "com.stremio.native";
+const DISPLAY_NAME: &str = "RustyStreams";
+const DBUS_NAME: &str = "rustystreams";
+const WAKE_REVERSE_DOMAIN: &str = "com.rustystreams.desktop";
 
 /// Handler invoked for every media-key / OS-control event. Runs on the media
 /// backend's own thread, so it must be `Send`.
@@ -155,6 +155,8 @@ struct Worker {
     commands: Sender<Command>,
     /// Taken and installed the first time the controls are created.
     pending_handler: Option<EventHandler>,
+    /// Native window handle reported by the GUI thread; Windows SMTC needs it.
+    hwnd: Option<usize>,
     /// Runtime used to prepare cover art off this OS thread; `None` if the session
     /// was created outside a Tokio runtime, in which case remote covers are skipped.
     runtime: Option<tokio::runtime::Handle>,
@@ -173,6 +175,7 @@ impl Worker {
             controls: None,
             commands,
             pending_handler: Some(on_event),
+            hwnd: None,
             runtime,
             wake: None,
             last_metadata: None,
@@ -197,13 +200,40 @@ impl Worker {
         }
     }
 
+    /// Records the native window handle. The OS media controls themselves are
+    /// created lazily by the first metadata/playback update so a browsing-only
+    /// session never initializes WinRT SMTC / keeps wake state around.
     fn attach(&mut self, hwnd: Option<usize>) {
+        if hwnd.is_some() {
+            self.hwnd = hwnd;
+        }
+        if self.controls.is_some() || (self.last_metadata.is_none() && self.last_playback.is_none())
+        {
+            return;
+        }
+        self.ensure_controls();
+        if let Some((title, cover_url, duration)) = self.last_metadata.clone() {
+            let resolved_cover = cover_url.as_deref().map(|url| match url.strip_prefix("file://") {
+                Some(local) => {
+                    let clean = local.strip_prefix('/').unwrap_or(local);
+                    path_to_file_url(std::path::Path::new(clean))
+                }
+                None => url.to_owned(),
+            });
+            self.apply_metadata(&title, resolved_cover.as_deref(), duration);
+        }
+        if let Some((playing, position)) = self.last_playback {
+            self.apply_playback(playing, position);
+        }
+    }
+
+    fn ensure_controls(&mut self) {
         if self.controls.is_some() {
             return;
         }
         // Windows SMTC needs the window handle; without it there is nothing to
         // create yet, so wait for a later attach that carries one.
-        if cfg!(target_os = "windows") && hwnd.is_none() {
+        if cfg!(target_os = "windows") && self.hwnd.is_none() {
             return;
         }
         let Some(handler) = self.pending_handler.take() else {
@@ -213,7 +243,7 @@ impl Worker {
         let config = PlatformConfig {
             display_name: DISPLAY_NAME,
             dbus_name: DBUS_NAME,
-            hwnd: hwnd.map(|hwnd| hwnd as *mut std::ffi::c_void),
+            hwnd: self.hwnd.map(|hwnd| hwnd as *mut std::ffi::c_void),
         };
 
         match MediaControls::new(config) {
@@ -225,6 +255,7 @@ impl Worker {
                 }
                 self.controls = Some(controls);
                 tracing::info!("OS media controls attached");
+                crate::process::trace_memory("smtc_controls_created");
             }
             Err(error) => {
                 tracing::warn!(%error, "OS media controls are unavailable");
@@ -247,6 +278,7 @@ impl Worker {
         }
 
         let resolved_cover_url = self.resolve_cover(&cover_url, fallback_cover_url);
+        self.ensure_controls();
         self.apply_metadata(&title, resolved_cover_url.as_deref(), duration);
         self.last_metadata = Some(key);
     }
@@ -325,7 +357,7 @@ impl Worker {
             };
             let result = controls.set_metadata(MediaMetadata {
                 title: Some(title),
-                artist: Some("Stremio"),
+                artist: Some("RustyStreams"),
                 cover_url,
                 duration: duration_opt,
                 ..MediaMetadata::default()
@@ -335,7 +367,7 @@ impl Worker {
                 if cover_url.is_some() {
                     let fallback_result = controls.set_metadata(MediaMetadata {
                         title: Some(title),
-                        artist: Some("Stremio"),
+                        artist: Some("RustyStreams"),
                         cover_url: None,
                         duration: duration_opt,
                         ..MediaMetadata::default()
@@ -354,6 +386,12 @@ impl Worker {
         if self.last_playback == Some((playing, position)) {
             return;
         }
+        self.ensure_controls();
+        self.apply_playback(playing, position);
+        self.last_playback = Some((playing, position));
+    }
+
+    fn apply_playback(&mut self, playing: bool, position: Duration) {
         if let Some(controls) = self.controls.as_mut() {
             let progress = Some(MediaPosition(position));
             let playback = if playing {
@@ -365,7 +403,6 @@ impl Worker {
                 tracing::warn!(%error, "OS media playback update failed");
             }
         }
-        self.last_playback = Some((playing, position));
     }
 
     fn clear(&mut self) {

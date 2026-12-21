@@ -146,6 +146,13 @@ impl NavigationSnapshot {
         matches!(self.routes.last(), Some(Route::AddonDetails { .. }))
     }
 
+    fn last_details_id(&self) -> Option<&str> {
+        self.routes.iter().rev().find_map(|route| match route {
+            Route::Details { media_id } => Some(media_id.as_str()),
+            _ => None,
+        })
+    }
+
     fn details_presentation(&self, media_id: &str) -> Option<DetailsPresentation> {
         if self.routes.iter().rev().any(
             |route| matches!(route, Route::Details { media_id: expected } if expected == media_id),
@@ -265,6 +272,15 @@ impl NavigationController {
     ) -> NavigationTransition {
         let transition = self.dispatch(intent);
         Self::project_snapshot(ui, &transition.after);
+        if transition.changed
+            && transition.before.show_details()
+            && (!transition.after.show_details()
+                || transition.before.last_details_id() != transition.after.last_details_id())
+        {
+            // Leaving the details page: drop its decoded backdrop so the
+            // off-screen hero image does not stay resident in the image cache.
+            crate::image_cache::release_backdrop(ui.get_detail_background_url().as_str());
+        }
         transition
     }
 

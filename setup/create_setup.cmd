@@ -20,9 +20,9 @@ if not exist "%ISCC_EXE%" (
   exit /b 1
 )
 
-echo Building Stremio %APP_VERSION%...
+echo Building RustyStreams %APP_VERSION%...
 if not defined SKIP_BUILD (
-  cargo build --release --package stremio-native
+  cargo build --release --package rustystreams
   if errorlevel 1 exit /b %errorlevel%
 ) else (
   echo Reusing the completed Cargo release build.
@@ -33,12 +33,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\stage_windows_msvc_r
 if errorlevel 1 exit /b %errorlevel%
 
 echo Creating the installer...
-"%ISCC_EXE%" "/DAppVersion=%APP_VERSION%" "/DBuildRoot=%CD%\target\release" "/DArtifactsDir=%CD%\artifacts" setup\StremioNative.iss
+"%ISCC_EXE%" "/DAppVersion=%APP_VERSION%" "/DBuildRoot=%CD%\target\release" "/DArtifactsDir=%CD%\artifacts" setup\RustyStreams.iss
 if errorlevel 1 exit /b %errorlevel%
 
-set "INSTALLER=%CD%\artifacts\StremioSetup-v%APP_VERSION%-x64.exe"
+set "INSTALLER=%CD%\artifacts\RustyStreamsSetup-v%APP_VERSION%-x64.exe"
 set "UPDATER_PACKAGE_DIR=%CD%\artifacts\updater-package"
-set "UPDATER_ARCHIVE=%CD%\artifacts\stremio-native-v%APP_VERSION%-x86_64-pc-windows-msvc.zip"
+set "UPDATER_ARCHIVE=%CD%\artifacts\rustystreams-v%APP_VERSION%-x86_64-pc-windows-msvc.zip"
 
 if not exist "%INSTALLER%" (
   echo Expected installer was not created: %INSTALLER%
@@ -46,15 +46,15 @@ if not exist "%INSTALLER%" (
 )
 
 if not exist "%UPDATER_PACKAGE_DIR%" mkdir "%UPDATER_PACKAGE_DIR%"
-if exist "%UPDATER_PACKAGE_DIR%\stremio-installer.exe" del /q "%UPDATER_PACKAGE_DIR%\stremio-installer.exe"
-copy /y "%INSTALLER%" "%UPDATER_PACKAGE_DIR%\stremio-installer.exe" >nul
+if exist "%UPDATER_PACKAGE_DIR%\rustystreams-installer.exe" del /q "%UPDATER_PACKAGE_DIR%\rustystreams-installer.exe"
+copy /y "%INSTALLER%" "%UPDATER_PACKAGE_DIR%\rustystreams-installer.exe" >nul
 if errorlevel 1 exit /b %errorlevel%
 
 if exist "%UPDATER_ARCHIVE%" del /q "%UPDATER_ARCHIVE%"
-tar -a -c -f "%UPDATER_ARCHIVE%" -C "%UPDATER_PACKAGE_DIR%" stremio-installer.exe
+tar -a -c -f "%UPDATER_ARCHIVE%" -C "%UPDATER_PACKAGE_DIR%" rustystreams-installer.exe
 if errorlevel 1 exit /b %errorlevel%
 
-del /q "%UPDATER_PACKAGE_DIR%\stremio-installer.exe"
+del /q "%UPDATER_PACKAGE_DIR%\rustystreams-installer.exe"
 rmdir "%UPDATER_PACKAGE_DIR%"
 
 echo Installer and updater archive created in %CD%\artifacts.

@@ -15,7 +15,60 @@ use tokio::sync::Semaphore;
 use url::Url;
 
 type ImageEntry = SharedPixelBuffer<Rgba8Pixel>;
-type RefreshFn = Arc<dyn Fn(Vec<String>) + Send + Sync>;
+
+/// Size class a decoded image is prepared for.
+///
+/// Posters, episode thumbnails, logos and avatars are only ever shown in small
+/// UI cards; decoding them at their source resolution (frequently 2000×3000)
+/// and holding that RGBA buffer in the texture cache wastes tens of megabytes.
+/// Backdrops are shown full-width but never need more than a 720p class on a
+/// desktop window.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum ImageVariant {
+    Poster,
+    Backdrop,
+}
+
+impl ImageVariant {
+    const fn max_width(self) -> u32 {
+        match self {
+            Self::Poster => 320,
+            Self::Backdrop => 1280,
+        }
+    }
+
+    const fn max_height(self) -> u32 {
+        match self {
+            Self::Poster => 480,
+            Self::Backdrop => 720,
+        }
+    }
+}
+
+/// Decoded-image cache key: source URL plus the size class it was decoded for.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct ImageKey {
+    pub url: String,
+    pub variant: ImageVariant,
+}
+
+impl ImageKey {
+    pub fn poster(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            variant: ImageVariant::Poster,
+        }
+    }
+
+    pub fn backdrop(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            variant: ImageVariant::Backdrop,
+        }
+    }
+}
+
+type RefreshFn = Arc<dyn Fn(Vec<ImageKey>) + Send + Sync>;
 
 #[derive(Clone)]
 enum DownloadState {
@@ -24,27 +77,29 @@ enum DownloadState {
 }
 
 static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-static IMAGE_CACHE: OnceLock<Cache<String, ImageEntry>> = OnceLock::new();
-static REQUIRED_IMAGE_CACHE: OnceLock<Cache<String, ImageEntry>> = OnceLock::new();
-static DOWNLOAD_STATE: OnceLock<Cache<String, DownloadState>> = OnceLock::new();
+static IMAGE_CACHE: OnceLock<Cache<ImageKey, ImageEntry>> = OnceLock::new();
+static REQUIRED_IMAGE_CACHE: OnceLock<Cache<ImageKey, ImageEntry>> = OnceLock::new();
+static DOWNLOAD_STATE: OnceLock<Cache<ImageKey, DownloadState>> = OnceLock::new();
 static FETCH_QUEUE: OnceLock<Mutex<FetchQueue>> = OnceLock::new();
 static NETWORK_SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
 static DISK_SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
 static DECODE_SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
 static REFRESH_CALLBACK: OnceLock<RefreshFn> = OnceLock::new();
-static REFRESH_URLS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+static REFRESH_URLS: OnceLock<Mutex<HashSet<ImageKey>>> = OnceLock::new();
 static READY_CACHE_DIRS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
 static REFRESH_PENDING: AtomicBool = AtomicBool::new(false);
 static MAINTENANCE_STARTED: AtomicBool = AtomicBool::new(false);
 
-const MEMORY_CAPACITY_BYTES: u64 = 32 * 1024 * 1024;
-const REQUIRED_IMAGE_CAPACITY_BYTES: u64 = 64 * 1024 * 1024;
-const REQUIRED_IMAGE_IDLE_TTL: Duration = Duration::from_secs(60);
+/// Base decoded-image cache (12 MiB) plus a short-lived working set (16 MiB)
+/// for the images the current screen is actually using. Together they cap the
+/// decoded RGBA textures held in RAM at 28 MiB (and therefore also the GPU
+/// textures Slint derives from them).
+const MEMORY_CAPACITY_BYTES: u64 = 12 * 1024 * 1024;
+const REQUIRED_IMAGE_CAPACITY_BYTES: u64 = 16 * 1024 * 1024;
+const REQUIRED_IMAGE_IDLE_TTL: Duration = Duration::from_secs(45);
 const DISK_CAPACITY_BYTES: u64 = 1536 * 1024 * 1024;
 const DISK_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
-const MAX_DECODE_WIDTH: u32 = 1920;
-const MAX_DECODE_HEIGHT: u32 = 1920;
 const MAX_CONCURRENT_DOWNLOADS: usize = 8;
 const MAX_CONCURRENT_DISK_READS: usize = 4;
 const MAX_CONCURRENT_DECODES: usize = 3;
@@ -52,7 +107,7 @@ const MAX_FETCH_WORKERS: usize = 16;
 const MAX_RETRY_ATTEMPTS: u32 = 3;
 
 struct FetchJob {
-    url: String,
+    key: ImageKey,
     previous_attempts: u32,
 }
 
@@ -62,7 +117,7 @@ struct FetchQueue {
     active_workers: usize,
 }
 
-pub fn set_refresh_callback(f: impl Fn(Vec<String>) + Send + Sync + 'static) {
+pub fn set_refresh_callback(f: impl Fn(Vec<ImageKey>) + Send + Sync + 'static) {
     let _ = REFRESH_CALLBACK.set(Arc::new(f));
 }
 
@@ -82,7 +137,38 @@ pub fn get_poster_image_ref(
         return slint::Image::default();
     };
 
-    get_image(url.as_str(), true)
+    get_image(ImageKey::poster(url.as_str()), true)
+}
+
+/// Returns a downscaled backdrop-class image for the full-width details hero.
+#[cfg_attr(feature = "profiling", hotpath::measure)]
+pub fn get_backdrop_image_ref(
+    url: Option<&Url>,
+    _ui_weak: &slint::Weak<crate::MainWindow>,
+) -> slint::Image {
+    let Some(url) = url else {
+        return slint::Image::default();
+    };
+
+    get_image(ImageKey::backdrop(url.as_str()), true)
+}
+
+/// Drops the decoded backdrop copy of `url` from both memory caches. Called
+/// when the details page is left so off-screen hero art does not linger.
+pub fn release_backdrop(url: &str) {
+    if url.is_empty() {
+        return;
+    }
+    let key = ImageKey::backdrop(url);
+    if let Some(cache) = IMAGE_CACHE.get() {
+        cache.invalidate(&key);
+    }
+    if let Some(cache) = REQUIRED_IMAGE_CACHE.get() {
+        cache.invalidate(&key);
+    }
+    if let Some(cache) = DOWNLOAD_STATE.get() {
+        cache.invalidate(&key);
+    }
 }
 
 /// Returns an already-decoded image without initiating I/O. This is used while
@@ -93,50 +179,55 @@ pub fn get_cached_image(url: &Option<Url>) -> slint::Image {
         return slint::Image::default();
     };
 
-    get_image(url.as_str(), false)
+    get_image(ImageKey::poster(url.as_str()), false)
+}
+
+/// Read-only lookup of an already-decoded image for `key` (no I/O).
+pub fn get_cached(key: &ImageKey) -> slint::Image {
+    get_image(key.clone(), false)
 }
 
 pub fn get_cached_image_url(url: &str) -> slint::Image {
     if url.is_empty() {
         slint::Image::default()
     } else {
-        get_image(url, false)
+        get_image(ImageKey::poster(url), false)
     }
 }
 
 pub fn request_image(url: &str) {
     if !url.is_empty() {
-        let _ = get_image(url, true);
+        let _ = get_image(ImageKey::poster(url), true);
     }
 }
 
-fn get_image(url: &str, request_on_miss: bool) -> slint::Image {
-    if let Some(buffer) = required_image_cache().get(url) {
+fn get_image(key: ImageKey, request_on_miss: bool) -> slint::Image {
+    if let Some(buffer) = required_image_cache().get(&key) {
         crate::performance::counters().record_image_memory_hit();
         return slint::Image::from_rgba8(buffer);
     }
-    if let Some(buffer) = image_cache().get(url) {
+    if let Some(buffer) = image_cache().get(&key) {
         crate::performance::counters().record_image_memory_hit();
         if request_on_miss {
-            required_image_cache().insert(url.to_owned(), buffer.clone());
+            required_image_cache().insert(key.clone(), buffer.clone());
         }
         return slint::Image::from_rgba8(buffer);
     }
 
     if request_on_miss {
-        schedule_fetch(url.to_owned());
+        schedule_fetch(key);
     }
 
     slint::Image::default()
 }
 
 /// Holds the currently requested decoded working set. It starts empty and
-/// grows beyond the 32 MiB base cache only while images continue to be used.
-fn required_image_cache() -> &'static Cache<String, ImageEntry> {
+/// grows beyond the 16 MiB base cache only while images continue to be used.
+fn required_image_cache() -> &'static Cache<ImageKey, ImageEntry> {
     REQUIRED_IMAGE_CACHE.get_or_init(|| {
         Cache::builder()
             .max_capacity(REQUIRED_IMAGE_CAPACITY_BYTES)
-            .weigher(|_key: &String, value: &ImageEntry| {
+            .weigher(|_key: &ImageKey, value: &ImageEntry| {
                 value
                     .width()
                     .saturating_mul(value.height())
@@ -147,11 +238,11 @@ fn required_image_cache() -> &'static Cache<String, ImageEntry> {
     })
 }
 
-fn image_cache() -> &'static Cache<String, ImageEntry> {
+fn image_cache() -> &'static Cache<ImageKey, ImageEntry> {
     IMAGE_CACHE.get_or_init(|| {
         Cache::builder()
             .max_capacity(MEMORY_CAPACITY_BYTES)
-            .weigher(|_key: &String, value: &ImageEntry| {
+            .weigher(|_key: &ImageKey, value: &ImageEntry| {
                 value
                     .width()
                     .saturating_mul(value.height())
@@ -162,7 +253,7 @@ fn image_cache() -> &'static Cache<String, ImageEntry> {
     })
 }
 
-fn download_state() -> &'static Cache<String, DownloadState> {
+fn download_state() -> &'static Cache<ImageKey, DownloadState> {
     DOWNLOAD_STATE.get_or_init(|| {
         Cache::builder()
             .max_capacity(10_000)
@@ -212,16 +303,16 @@ fn decode_semaphore() -> &'static Arc<Semaphore> {
     DECODE_SEMAPHORE.get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_DECODES)))
 }
 
-fn schedule_fetch(url: String) {
+fn schedule_fetch(key: ImageKey) {
     let now = Instant::now();
-    let previous_attempts = match download_state().get(&url) {
+    let previous_attempts = match download_state().get(&key) {
         Some(DownloadState::InProgress) => return,
         Some(DownloadState::Failed { retry_at, .. }) if retry_at > now => return,
         Some(DownloadState::Failed { attempts, .. }) => attempts,
         None => 0,
     };
 
-    download_state().insert(url.clone(), DownloadState::InProgress);
+    download_state().insert(key.clone(), DownloadState::InProgress);
     start_disk_maintenance_once();
 
     let workers_to_start = {
@@ -229,7 +320,7 @@ fn schedule_fetch(url: String) {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         queue.jobs.push_back(FetchJob {
-            url,
+            key,
             previous_attempts,
         });
         let available_workers = MAX_FETCH_WORKERS.saturating_sub(queue.active_workers);
@@ -265,34 +356,35 @@ async fn fetch_worker() {
 }
 
 async fn process_fetch(job: FetchJob) {
-    let result = match load_from_disk(&job.url).await {
+    let result = match load_from_disk(&job.key).await {
         Some(buffer) => {
             crate::performance::counters().record_image_disk_hit();
             Ok(buffer)
         }
-        None => download_and_cache(&job.url).await,
+        None => download_and_cache(&job.key).await,
     };
 
     match result {
         Ok(buffer) => {
-            required_image_cache().insert(job.url.clone(), buffer.clone());
-            image_cache().insert(job.url.clone(), buffer);
-            download_state().invalidate(&job.url);
-            notify_ui_refresh(job.url);
+            required_image_cache().insert(job.key.clone(), buffer.clone());
+            image_cache().insert(job.key.clone(), buffer);
+            download_state().invalidate(&job.key);
+            notify_ui_refresh(job.key);
         }
         Err(error) => {
             crate::performance::counters().record_image_failure();
             let attempts = job.previous_attempts.saturating_add(1);
             let backoff_seconds = 2_u64.saturating_pow(attempts.min(6)).max(2);
             download_state().insert(
-                job.url.clone(),
+                job.key.clone(),
                 DownloadState::Failed {
                     attempts,
                     retry_at: Instant::now() + Duration::from_secs(backoff_seconds),
                 },
             );
             tracing::warn!(
-                url = %sanitized_url_for_log(&job.url),
+                url = %sanitized_url_for_log(&job.key.url),
+                variant = ?job.key.variant,
                 %error,
                 attempts,
                 "image request failed"
@@ -308,9 +400,9 @@ fn sanitized_url_for_log(raw: &str) -> String {
 }
 
 #[tracing::instrument(skip_all)]
-async fn load_from_disk(url: &str) -> Option<ImageEntry> {
+async fn load_from_disk(key: &ImageKey) -> Option<ImageEntry> {
     let _permit = disk_semaphore().clone().acquire_owned().await.ok()?;
-    let path = cache_path(url);
+    let path = cache_path(&key.url);
     let bytes = tokio::task::spawn_blocking(move || {
         let mut file = std::fs::File::open(&path).ok()?;
         let metadata = file.metadata().ok()?;
@@ -329,11 +421,17 @@ async fn load_from_disk(url: &str) -> Option<ImageEntry> {
     .ok()
     .flatten()?;
 
-    decode(bytes).await.ok().map(|(decoded, _bytes)| decoded)
+    let variant = key.variant;
+    decode(bytes, variant)
+        .await
+        .ok()
+        .map(|(decoded, _bytes)| decoded)
 }
 
 #[tracing::instrument(skip_all)]
-async fn download_and_cache(url: &str) -> Result<ImageEntry, String> {
+async fn download_and_cache(key: &ImageKey) -> Result<ImageEntry, String> {
+    let url = &key.url;
+    let variant = key.variant;
     let _permit = network_semaphore()
         .clone()
         .acquire_owned()
@@ -342,7 +440,7 @@ async fn download_and_cache(url: &str) -> Result<ImageEntry, String> {
     let bytes = download_with_retry(url).await?;
     crate::performance::counters().record_image_download();
 
-    let (decoded, bytes) = decode(bytes).await?;
+    let (decoded, bytes) = decode(bytes, variant).await?;
     let path = cache_path(url);
     match tokio::task::spawn_blocking(move || write_cache_file(&path, &bytes)).await {
         Ok(Ok(())) => {}
@@ -424,21 +522,24 @@ async fn download_with_retry(url: &str) -> Result<Vec<u8>, String> {
 }
 
 #[tracing::instrument(skip_all, fields(size = bytes.len()))]
-async fn decode(bytes: Vec<u8>) -> Result<(ImageEntry, Vec<u8>), String> {
+async fn decode(
+    bytes: Vec<u8>,
+    variant: ImageVariant,
+) -> Result<(ImageEntry, Vec<u8>), String> {
     let _permit = decode_semaphore()
         .clone()
         .acquire_owned()
         .await
         .map_err(|_| "image decode queue closed".to_owned())?;
     tokio::task::spawn_blocking(move || {
-        let decoded = decode_image(&bytes)?;
+        let decoded = decode_image(&bytes, variant)?;
         Ok((decoded, bytes))
     })
     .await
     .map_err(|error| format!("image decoder stopped: {error}"))?
 }
 
-fn decode_image(bytes: &[u8]) -> Result<ImageEntry, String> {
+fn decode_image(bytes: &[u8], variant: ImageVariant) -> Result<ImageEntry, String> {
     use image::ImageDecoder as _;
 
     let reader = image::ImageReader::new(Cursor::new(bytes))
@@ -446,11 +547,12 @@ fn decode_image(bytes: &[u8]) -> Result<ImageEntry, String> {
         .map_err(|error| error.to_string())?;
     let decoder = reader.into_decoder().map_err(|error| error.to_string())?;
     let (width, height) = decoder.dimensions();
+    let (max_width, max_height) = (variant.max_width(), variant.max_height());
 
-    // Decode posters straight into Slint's backing allocation instead of building
-    // an intermediate `DynamicImage` and copying out of it. Posters are already
-    // small, so only the oversized fallback below needs to resize.
-    if width <= MAX_DECODE_WIDTH && height <= MAX_DECODE_HEIGHT {
+    // Decode images that already fit their display size class straight into
+    // Slint's backing allocation instead of building an intermediate
+    // `DynamicImage` and copying out of it.
+    if width <= max_width && height <= max_height {
         match decoder.color_type() {
             image::ColorType::Rgba8 => {
                 let mut decoded = SharedPixelBuffer::<Rgba8Pixel>::new(width, height);
@@ -483,11 +585,14 @@ fn decode_image(bytes: &[u8]) -> Result<ImageEntry, String> {
         }
     }
 
+    // Oversized source: decode, then downscale to fit the display size class
+    // (aspect ratio preserved) before the image ever reaches a Skia texture or
+    // an in-memory cache.
     let image = image::load_from_memory(bytes).map_err(|error| error.to_string())?;
-    let image = if image.width() > MAX_DECODE_WIDTH || image.height() > MAX_DECODE_HEIGHT {
+    let image = if image.width() > max_width || image.height() > max_height {
         image.resize(
-            MAX_DECODE_WIDTH,
-            MAX_DECODE_HEIGHT,
+            max_width,
+            max_height,
             image::imageops::FilterType::Triangle,
         )
     } else {
@@ -547,7 +652,7 @@ pub async fn cover_art_file(url: String) -> Option<PathBuf> {
     let output = png_path.clone();
     tokio::task::spawn_blocking(move || -> Option<()> {
         use image::ImageEncoder as _;
-        let decoded = decode_image(&source).ok()?;
+        let decoded = decode_image(&source, ImageVariant::Poster).ok()?;
         let mut png = Vec::new();
         image::codecs::png::PngEncoder::new(&mut png)
             .write_image(
@@ -666,12 +771,12 @@ fn maintain_disk_cache() -> std::io::Result<()> {
     Ok(())
 }
 
-fn notify_ui_refresh(url: String) {
+fn notify_ui_refresh(key: ImageKey) {
     REFRESH_URLS
         .get_or_init(|| Mutex::new(HashSet::new()))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(url);
+        .insert(key);
 
     if REFRESH_PENDING
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
@@ -706,7 +811,7 @@ fn dispatch_ui_refresh() {
     }
 }
 
-fn drain_refresh_urls() -> Vec<String> {
+fn drain_refresh_urls() -> Vec<ImageKey> {
     REFRESH_URLS
         .get_or_init(|| Mutex::new(HashSet::new()))
         .lock()
@@ -734,8 +839,8 @@ fn finish_ui_refresh() {
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_RESPONSE_BYTES, MEMORY_CAPACITY_BYTES, REQUIRED_IMAGE_CAPACITY_BYTES,
-        REQUIRED_IMAGE_IDLE_TTL, cache_path, decode_image, required_image_cache,
+        ImageVariant, MAX_RESPONSE_BYTES, MEMORY_CAPACITY_BYTES, REQUIRED_IMAGE_CAPACITY_BYTES,
+        REQUIRED_IMAGE_IDLE_TTL, cache_path, decode_image, release_backdrop, required_image_cache,
         sanitized_url_for_log,
     };
     use image::ImageEncoder as _;
@@ -755,9 +860,35 @@ mod tests {
 
     #[test]
     fn decoded_cache_has_a_small_base_and_temporary_growth_window() {
-        assert_eq!(MEMORY_CAPACITY_BYTES, 32 * 1024 * 1024);
-        assert_eq!(REQUIRED_IMAGE_CAPACITY_BYTES, 64 * 1024 * 1024);
+        assert_eq!(MEMORY_CAPACITY_BYTES, 12 * 1024 * 1024);
+        assert_eq!(REQUIRED_IMAGE_CAPACITY_BYTES, 16 * 1024 * 1024);
         assert!(!REQUIRED_IMAGE_IDLE_TTL.is_zero());
+    }
+
+    #[test]
+    fn oversized_images_are_downscaled_to_their_display_class() {
+        // 800x1600 portrait poster: must shrink to fit the 320x480 poster box.
+        let (w, h) = (800u32, 1600u32);
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for pixel in rgba.chunks_exact_mut(4) {
+            pixel[3] = 255;
+        }
+        let mut encoded = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut encoded)
+            .write_image(&rgba, w, h, image::ExtendedColorType::Rgba8)
+            .expect("encode fixture");
+        let decoded = decode_image(&encoded, ImageVariant::Poster).expect("decode fixture");
+        assert!(decoded.width() <= 320 && decoded.height() <= 480);
+        assert!(decoded.width() > 0 && decoded.height() > 0);
+        // Aspect ratio (1:2) is preserved within rounding.
+        let ratio = f64::from(decoded.width()) / f64::from(decoded.height());
+        assert!((ratio - 0.5).abs() < 0.02, "unexpected ratio {ratio}");
+    }
+
+    #[test]
+    fn releasing_an_unknown_backdrop_is_a_no_op() {
+        release_backdrop("");
+        release_backdrop("https://example.com/backdrop.jpg");
     }
 
     #[test]
@@ -776,7 +907,7 @@ mod tests {
             .write_image(&source, 2, 1, image::ExtendedColorType::Rgba8)
             .expect("encode fixture");
 
-        let decoded = decode_image(&encoded).expect("decode fixture");
+        let decoded = decode_image(&encoded, ImageVariant::Poster).expect("decode fixture");
         assert_eq!((decoded.width(), decoded.height()), (2, 1));
         assert_eq!(decoded.as_bytes(), source);
     }
@@ -789,7 +920,7 @@ mod tests {
             .write_image(&source, 2, 1, image::ExtendedColorType::Rgb8)
             .expect("encode fixture");
 
-        let decoded = decode_image(&encoded).expect("decode fixture");
+        let decoded = decode_image(&encoded, ImageVariant::Poster).expect("decode fixture");
         assert_eq!((decoded.width(), decoded.height()), (2, 1));
         // RGB pixels are preserved and every alpha byte is opaque.
         assert_eq!(decoded.as_bytes(), [255, 0, 0, 255, 0, 128, 255, 255]);

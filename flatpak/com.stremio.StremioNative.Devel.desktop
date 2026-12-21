@@ -2,7 +2,7 @@
 Type=Application
 Name=Stremio Native (Devel)
 Comment=Ultra-Fast & Lightweight Native Stremio Desktop Client
-Exec=stremio-native %U
+Exec=rustystreams %U
 Icon=com.stremio.StremioNative.Devel
 Terminal=false
 Categories=AudioVideo;Video;Player;TV;

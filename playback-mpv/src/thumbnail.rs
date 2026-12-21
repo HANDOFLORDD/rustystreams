@@ -434,9 +434,10 @@ fn worker_main(
     sink: Arc<dyn Fn(ThumbnailEvent) + Send + Sync>,
     initialization_time: Duration,
 ) {
-    eprintln!(
-        "thumbnail_worker_ready initialization_ms={}",
-        initialization_time.as_millis()
+    tracing::debug!(
+        worker = "mpv-thumbnail",
+        initialization_ms = initialization_time.as_millis(),
+        "thumbnail worker ready"
     );
     sink(ThumbnailEvent::WorkerReady);
     let mut state = WorkerState {
@@ -476,7 +477,7 @@ fn take_latest_request(shared: &SharedMailbox) -> Option<VersionedRequest> {
     let request = mailbox.latest_request.take();
     let coalesced = std::mem::take(&mut mailbox.coalesced_requests);
     if coalesced > 0 {
-        eprintln!("thumbnail_requests_coalesced count={coalesced}");
+        tracing::debug!(coalesced, "thumbnail requests coalesced");
     }
     request
 }
@@ -669,7 +670,7 @@ fn apply_scale_filter(
             return Ok(());
         }
         if !state.hdr_filter_warning_emitted {
-            eprintln!("thumbnail_hdr_filter_unavailable fallback=ordinary_conversion");
+            tracing::debug!("thumbnail HDR filter unavailable; falling back to ordinary conversion");
             state.hdr_filter_warning_emitted = true;
         }
     }

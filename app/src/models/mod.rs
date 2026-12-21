@@ -486,11 +486,28 @@ pub fn chunk_vector_owned<T>(items: Vec<T>, chunk_size: usize) -> Vec<Vec<T>> {
 /// Updates only the cards whose async image requests just completed. Keeping
 /// the existing `ModelRc`s alive avoids rebuilding every catalog row when a
 /// poster becomes available.
-pub(crate) fn refresh_cached_media_images(ui: &MainWindow, urls: &[String]) -> usize {
-    let images = urls
-        .iter()
-        .filter_map(|url| cached_image(url).map(|image| (url.as_str(), image)))
-        .collect::<HashMap<_, _>>();
+pub(crate) fn refresh_cached_media_images(
+    ui: &MainWindow,
+    keys: &[crate::image_cache::ImageKey],
+) -> usize {
+    use crate::image_cache::ImageVariant;
+
+    let mut images: HashMap<&str, slint::Image> = HashMap::new();
+    let mut backdrops: HashMap<&str, slint::Image> = HashMap::new();
+    for key in keys {
+        let image = crate::image_cache::get_cached(key);
+        if image.size().width == 0 {
+            continue;
+        }
+        match key.variant {
+            ImageVariant::Poster => {
+                images.insert(key.url.as_str(), image);
+            }
+            ImageVariant::Backdrop => {
+                backdrops.insert(key.url.as_str(), image);
+            }
+        }
+    }
     let mut updated = 0;
 
     updated += patch_cards(&ui.get_board_continue_watching(), &images);
@@ -545,7 +562,7 @@ pub(crate) fn refresh_cached_media_images(ui: &MainWindow, urls: &[String]) -> u
         updated += 1;
     }
     let detail_background_url = ui.get_detail_background_url();
-    if let Some(background) = images.get(detail_background_url.as_str()) {
+    if let Some(background) = backdrops.get(detail_background_url.as_str()) {
         ui.set_detail_background(background.clone());
         updated += 1;
     }
@@ -579,11 +596,6 @@ pub(crate) fn refresh_cached_media_images(ui: &MainWindow, urls: &[String]) -> u
     }
 
     updated
-}
-
-fn cached_image(url: &str) -> Option<slint::Image> {
-    let image = crate::image_cache::get_cached_image_url(url);
-    (image.size().width > 0).then_some(image)
 }
 
 fn patch_cards(model: &ModelRc<MediaCardItem>, images: &HashMap<&str, slint::Image>) -> usize {

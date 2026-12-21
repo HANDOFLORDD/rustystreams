@@ -17,12 +17,12 @@ use tokio::task::JoinHandle;
 
 use crate::{MainWindow, tray};
 
-const REPOSITORY_OWNER: &str = "perpetus";
-const REPOSITORY_NAME: &str = "stremio-native";
+const REPOSITORY_OWNER: &str = "rustystreams";
+const REPOSITORY_NAME: &str = "rustystreams";
 #[cfg(target_os = "windows")]
-const WINDOWS_ASSET_IDENTIFIER: &str = "stremio-native";
+const WINDOWS_ASSET_IDENTIFIER: &str = "rustystreams";
 #[cfg(target_os = "windows")]
-const WINDOWS_INSTALLER_NAME: &str = "stremio-installer";
+const WINDOWS_INSTALLER_NAME: &str = "rustystreams-installer";
 
 #[derive(Clone)]
 struct AvailableUpdate {
@@ -402,7 +402,7 @@ fn stage_installer(version: &str) -> Result<PathBuf> {
     let update_dir = crate::paths::get().updates().join(display_version(version));
     std::fs::create_dir_all(&update_dir)
         .with_context(|| format!("failed to create {}", update_dir.display()))?;
-    let installer = update_dir.join("stremio-installer.exe");
+    let installer = update_dir.join("rustystreams-installer.exe");
     if installer.exists() {
         std::fs::remove_file(&installer)
             .with_context(|| format!("failed to remove stale {}", installer.display()))?;
@@ -417,7 +417,7 @@ fn stage_installer(version: &str) -> Result<PathBuf> {
         .target_version_tag(&release_tag)
         .current_version(env!("CARGO_PKG_VERSION"))
         .bin_name(WINDOWS_INSTALLER_NAME)
-        .bin_path_in_archive("stremio-installer.exe")
+        .bin_path_in_archive("rustystreams-installer.exe")
         .bin_install_path(&installer)
         .show_download_progress(false)
         .show_output(false)
@@ -436,7 +436,8 @@ fn stage_installer(version: &str) -> Result<PathBuf> {
 
 #[cfg(target_os = "windows")]
 fn launch_installer(installer: &std::path::Path) -> Result<()> {
-    std::process::Command::new(installer)
+    let mut command = crate::process::hidden_command(installer);
+    command
         .args([
             "/SP-",
             "/SILENT",
@@ -614,8 +615,8 @@ mod tests {
 
     #[test]
     fn updater_targets_the_published_repository() {
-        assert_eq!(REPOSITORY_OWNER, "perpetus");
-        assert_eq!(REPOSITORY_NAME, "stremio-native");
+        assert_eq!(REPOSITORY_OWNER, "rustystreams");
+        assert_eq!(REPOSITORY_NAME, "rustystreams");
     }
 
     #[test]
@@ -631,12 +632,12 @@ mod tests {
     fn installer_handoff_preserves_the_staged_path() {
         let (request, launcher) = installer_handoff();
         request
-            .queue(PathBuf::from("stremio-installer.exe"))
+            .queue(PathBuf::from("rustystreams-installer.exe"))
             .unwrap();
 
         assert_eq!(
             launcher.take_pending(),
-            Some(PathBuf::from("stremio-installer.exe"))
+            Some(PathBuf::from("rustystreams-installer.exe"))
         );
     }
 }

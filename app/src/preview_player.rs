@@ -2,14 +2,17 @@
 //!
 //! Ownership mirrors [`crate::thumbnail_preview`]: this type holds the UI
 //! projection and the session bookkeeping, while `playback_mpv::PreviewRuntime`
-//! owns the decoder thread. Every session carries a generation so frames from a
-//! trailer the pointer already left are dropped instead of flashing into the
-//! popup of the next card.
+//! owns the decoder thread. The runtime is created lazily on the first hover
+//! over a card that has a trailer and is released again when the popup closes,
+//! so no preview decoder memory stays resident while browsing. Every session
+//! carries a generation so frames from a trailer the pointer already left are
+//! dropped instead of flashing into the popup of the next card.
 
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use playback_mpv::{
-    PreviewController, PreviewEvent, PreviewFrame, PreviewSource, PreviewUnavailableReason,
+    MpvError, PreviewController, PreviewEvent, PreviewFrame, PreviewRuntime, PreviewSource,
+    PreviewUnavailableReason,
 };
 use slint::ComponentHandle;
 
@@ -19,45 +22,104 @@ use crate::{MainWindow, playback::TrailerPreview};
 /// bumper or black, which reads as a broken preview in a card this small.
 const TRAILER_START_SECONDS: f64 = 3.0;
 
-#[derive(Clone)]
-pub struct PreviewPlayer {
-    state: Arc<Mutex<PreviewState>>,
-    controller: Arc<Mutex<Option<PreviewController>>>,
+/// The event sink a [`PreviewRuntime`] calls from its worker thread.
+pub type PreviewEventSink = Arc<dyn Fn(PreviewEvent) + Send + Sync>;
+
+/// Factory that builds the hover trailer decoder. Invoked lazily, at most once
+/// per hover session.
+pub type PreviewRuntimeStarter =
+    Arc<dyn Fn(PreviewEventSink) -> Result<PreviewRuntime, MpvError> + Send + Sync>;
+
+struct PreviewShared {
+    state: Mutex<PreviewState>,
+    controller: Mutex<Option<PreviewController>>,
+    /// On-demand decoder runtime. Its worker sink only keeps a
+    /// `Weak<PreviewShared>` so this does not form a reference cycle.
+    runtime: Mutex<Option<PreviewRuntime>>,
+    starter: PreviewRuntimeStarter,
     ui: slint::Weak<MainWindow>,
 }
 
+#[derive(Clone)]
+pub struct PreviewPlayer {
+    shared: Arc<PreviewShared>,
+}
+
 impl PreviewPlayer {
-    pub fn new(enabled: bool, ui: slint::Weak<MainWindow>) -> Self {
+    pub fn new(
+        enabled: bool,
+        ui: slint::Weak<MainWindow>,
+        starter: PreviewRuntimeStarter,
+    ) -> Self {
         Self {
-            state: Arc::new(Mutex::new(PreviewState::new(enabled))),
-            controller: Arc::new(Mutex::new(None)),
-            ui,
+            shared: Arc::new(PreviewShared {
+                state: Mutex::new(PreviewState::new(enabled)),
+                controller: Mutex::new(None),
+                runtime: Mutex::new(None),
+                starter,
+                ui,
+            }),
         }
     }
 
-    pub fn attach_controller(&self, controller: PreviewController) {
-        *lock_controller(&self.controller) = Some(controller);
-        lock_state(&self.state).worker_ready = true;
+    fn controller(&self) -> Option<PreviewController> {
+        lock_controller(&self.shared.controller).clone()
     }
 
-    pub fn worker_failed(&self, message: String) {
-        let projection = {
-            let mut state = lock_state(&self.state);
-            state.worker_ready = false;
-            state.loading = false;
-            state.has_frame = false;
-            state.status = format!("Preview decoder unavailable: {message}");
-            state.projection()
-        };
-        self.schedule_projection(projection);
+    /// Starts the hover-preview decoder worker on first demand.
+    fn ensure_runtime(&self) -> Result<PreviewController, String> {
+        if let Some(controller) = self.controller() {
+            return Ok(controller);
+        }
+        let mut runtime_slot = self
+            .shared
+            .runtime
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let weak: Weak<PreviewShared> = Arc::downgrade(&self.shared);
+        let sink: PreviewEventSink = Arc::new(move |event| {
+            if let Some(shared) = weak.upgrade() {
+                shared.handle_event(event);
+            }
+        });
+        let runtime = (self.shared.starter)(sink).map_err(|error| error.to_string())?;
+        let controller = runtime.controller();
+        *runtime_slot = Some(runtime);
+        *lock_controller(&self.shared.controller) = Some(controller.clone());
+        drop(runtime_slot);
+        lock_state(&self.shared.state).worker_ready = true;
+        tracing::info!(worker = "mpv-preview", "hover preview decoder started on demand");
+        Ok(controller)
+    }
+
+    /// Stops and joins the hover-preview decoder worker, returning its memory.
+    fn release_runtime(&self) {
+        let runtime = self
+            .shared
+            .runtime
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        *lock_controller(&self.shared.controller) = None;
+        if let Some(runtime) = runtime {
+            if let Err(error) = runtime.shutdown() {
+                tracing::debug!(%error, "hover preview worker did not stop cleanly");
+            }
+        }
+        lock_state(&self.shared.state).worker_ready = false;
+    }
+
+    /// Releases the decoder worker and its buffers (used on app shutdown).
+    pub fn shutdown(&self) {
+        self.release_runtime();
     }
 
     pub fn is_enabled(&self) -> bool {
-        lock_state(&self.state).enabled
+        lock_state(&self.shared.state).enabled
     }
 
     pub fn active_id(&self) -> Option<String> {
-        lock_state(&self.state).active_id.clone()
+        lock_state(&self.shared.state).active_id.clone()
     }
 
     /// Opens a session for the hovered item and projects its metadata.
@@ -65,8 +127,15 @@ impl PreviewPlayer {
     /// Runs on the UI thread, so the popup's text is populated in the same
     /// frame the popup becomes visible even when no trailer can be decoded.
     pub fn begin(&self, ui: &MainWindow, trailer: &TrailerPreview) {
+        let enabled = lock_state(&self.shared.state).enabled;
+        let mut decoder_error = None;
+        if enabled && trailer.stream_url.is_some() && self.controller().is_none() {
+            if let Err(error) = self.ensure_runtime() {
+                decoder_error = Some(error);
+            }
+        }
         let (source, projection) = {
-            let mut state = lock_state(&self.state);
+            let mut state = lock_state(&self.shared.state);
             state.generation = state.generation.wrapping_add(1);
             state.active_id = Some(trailer.meta_id.clone());
             state.has_frame = false;
@@ -76,6 +145,8 @@ impl PreviewPlayer {
                 "Hover previews are off.".to_owned()
             } else if trailer.stream_url.is_none() {
                 "No trailer available for this title.".to_owned()
+            } else if let Some(error) = decoder_error.as_ref() {
+                format!("Preview decoder unavailable: {error}")
             } else if !state.worker_ready {
                 "The preview decoder is unavailable.".to_owned()
             } else {
@@ -103,10 +174,10 @@ impl PreviewPlayer {
         }
     }
 
-    /// Ends the session and releases the decoder.
+    /// Ends the session, stops playback and releases the preview decoder.
     pub fn dismiss(&self) {
         let projection = {
-            let mut state = lock_state(&self.state);
+            let mut state = lock_state(&self.shared.state);
             state.generation = state.generation.wrapping_add(1);
             state.active_id = None;
             state.loading = false;
@@ -117,13 +188,14 @@ impl PreviewPlayer {
         if let Some(controller) = self.controller() {
             log_worker_command(controller.stop());
         }
+        self.release_runtime();
         self.schedule_projection_with_clear(projection);
     }
 
     /// Flips the mute state and returns the new value.
     pub fn toggle_muted(&self) -> bool {
         let (muted, projection) = {
-            let mut state = lock_state(&self.state);
+            let mut state = lock_state(&self.shared.state);
             state.muted = !state.muted;
             (state.muted, state.projection())
         };
@@ -134,7 +206,17 @@ impl PreviewPlayer {
         muted
     }
 
-    pub fn handle_event(&self, event: PreviewEvent) {
+    fn schedule_projection(&self, projection: UiProjection) {
+        dispatch_projection(&self.shared, projection, false);
+    }
+
+    fn schedule_projection_with_clear(&self, projection: UiProjection) {
+        dispatch_projection(&self.shared, projection, true);
+    }
+}
+
+impl PreviewShared {
+    fn handle_event(self: &Arc<Self>, event: PreviewEvent) {
         match event {
             PreviewEvent::WorkerReady => {
                 tracing::info!(worker = "mpv-preview", "hover preview worker ready");
@@ -146,7 +228,7 @@ impl PreviewPlayer {
                 }) else {
                     return;
                 };
-                self.schedule_projection(projection);
+                dispatch_projection(self, projection, false);
             }
             PreviewEvent::Playing {
                 generation,
@@ -163,7 +245,7 @@ impl PreviewPlayer {
                 }) else {
                     return;
                 };
-                self.schedule_projection_with_clear(projection);
+                dispatch_projection(self, projection, true);
             }
             PreviewEvent::Finished { generation } => {
                 let Some(projection) = self.update_if_current(generation, |state| {
@@ -171,7 +253,7 @@ impl PreviewPlayer {
                 }) else {
                     return;
                 };
-                self.schedule_projection(projection);
+                dispatch_projection(self, projection, false);
             }
             PreviewEvent::Shutdown => {
                 tracing::info!(worker = "mpv-preview", "hover preview worker stopped");
@@ -179,7 +261,7 @@ impl PreviewPlayer {
         }
     }
 
-    fn handle_frame(&self, frame: PreviewFrame) {
+    fn handle_frame(self: &Arc<Self>, frame: PreviewFrame) {
         let Some(projection) = self.update_if_current(frame.generation, |state| {
             state.loading = false;
             state.has_frame = true;
@@ -187,9 +269,9 @@ impl PreviewPlayer {
             return;
         };
         let ui = self.ui.clone();
-        let state = self.state.clone();
+        let shared = self.clone();
         let _ = slint::invoke_from_event_loop(move || {
-            if lock_state(&state).generation != frame.generation {
+            if lock_state(&shared.state).generation != frame.generation {
                 return;
             }
             let Some(ui) = ui.upgrade() else {
@@ -218,35 +300,23 @@ impl PreviewPlayer {
         mutate(&mut state);
         Some(state.projection())
     }
+}
 
-    fn controller(&self) -> Option<PreviewController> {
-        lock_controller(&self.controller).clone()
-    }
-
-    fn schedule_projection(&self, projection: UiProjection) {
-        self.dispatch_projection(projection, false);
-    }
-
-    fn schedule_projection_with_clear(&self, projection: UiProjection) {
-        self.dispatch_projection(projection, true);
-    }
-
-    fn dispatch_projection(&self, projection: UiProjection, clear_image: bool) {
-        let ui = self.ui.clone();
-        let state = self.state.clone();
-        let _ = slint::invoke_from_event_loop(move || {
-            if lock_state(&state).generation != projection.generation {
-                return;
-            }
-            let Some(ui) = ui.upgrade() else {
-                return;
-            };
-            if clear_image {
-                ui.set_hover_preview_frame(slint::Image::default());
-            }
-            apply_projection(&ui, &projection);
-        });
-    }
+fn dispatch_projection(shared: &Arc<PreviewShared>, projection: UiProjection, clear_image: bool) {
+    let ui = shared.ui.clone();
+    let shared = shared.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if lock_state(&shared.state).generation != projection.generation {
+            return;
+        }
+        let Some(ui) = ui.upgrade() else {
+            return;
+        };
+        if clear_image {
+            ui.set_hover_preview_frame(slint::Image::default());
+        }
+        apply_projection(&ui, &projection);
+    });
 }
 
 struct PreviewState {

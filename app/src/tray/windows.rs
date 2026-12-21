@@ -13,7 +13,8 @@
 
 use std::cell::{Cell, RefCell};
 use std::mem::size_of;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use slint::winit_030::{WinitWindowAccessor, winit};
 use slint::{ComponentHandle, SharedString, Weak};
@@ -51,28 +52,89 @@ const NIN_KEYSELECT: u32 = WM_USER + 1;
 const EDGE_MARGIN: i32 = 8;
 /// The icon resource embedded by `build.rs` through `winres`.
 const ICON_RESOURCE: &str = "MAINICON";
-const WINDOW_CLASS: &str = "StremioTrayHost";
+const WINDOW_CLASS: &str = "RustyStreamsTrayHost";
 
 thread_local! {
     /// The popup, reachable from the `WNDPROC` that has no user context.
+    /// Created lazily on the first click of the notification-area icon: a
+    /// Slint window brings its own Skia/OpenGL render surface, so allocating
+    /// it for a popup most sessions never open would waste a large amount of
+    /// idle GPU/driver memory.
     static PANEL: RefCell<Option<TrayPanel>> = const { RefCell::new(None) };
+    /// Callbacks for the popup, stored until the panel is first created.
+    static ACTIONS: RefCell<Option<TrayActions>> = const { RefCell::new(None) };
+    /// Handle used to register the lazily created panel with its `TrayView`.
+    static ACTIVE_VIEW: RefCell<Option<TrayView>> = const { RefCell::new(None) };
     /// Slint's own window procedure, retained while we subclass the popup so it
     /// dismisses itself when it loses focus.
     static PREVIOUS_PANEL_WNDPROC: Cell<WNDPROC> = const { Cell::new(None) };
-    /// Kept so the icon can be re-created when Explorer restarts.
+    /// Retained so the icon can be re-created when Explorer restarts.
     static TRAY_ICON: Cell<Option<HICON>> = const { Cell::new(None) };
 }
 
 pub(super) struct Tray {
-    panel: TrayPanel,
     host: HWND,
+    view: TrayView,
 }
 
+struct TrayViewShared {
+    panel: RwLock<Option<Weak<TrayPanel>>>,
+    update_state: AtomicI32,
+    update_version: Mutex<SharedString>,
+    update_can_install: AtomicBool,
+    update_installing: AtomicBool,
+}
+
+/// Cheap, clonable handle for pushing updater state into the tray panel. The
+/// values are cached so a panel created later starts with the latest state.
 #[derive(Clone)]
-pub(super) struct TrayView(Weak<TrayPanel>);
+pub(super) struct TrayView(Arc<TrayViewShared>);
 
 pub(super) fn create(actions: TrayActions) -> anyhow::Result<Tray> {
-    let panel = TrayPanel::new()?;
+    // Store the popup callbacks, but do NOT construct the Slint popup window
+    // here; it is created on first use by `ensure_panel`.
+    ACTIONS.with(|slot| *slot.borrow_mut() = Some(actions));
+    let view = TrayView(Arc::new(TrayViewShared {
+        panel: RwLock::new(None),
+        update_state: AtomicI32::new(0),
+        update_version: Mutex::new(SharedString::from(env!("CARGO_PKG_VERSION"))),
+        update_can_install: AtomicBool::new(false),
+        update_installing: AtomicBool::new(false),
+    }));
+    ACTIVE_VIEW.with(|slot| *slot.borrow_mut() = Some(view.clone()));
+
+    // SAFETY: called on the event-loop thread; the host window outlives the icon
+    // because `Tray::drop` removes the icon before destroying the window.
+    let host = unsafe { create_host_window() }?;
+    let icon = unsafe { load_tray_icon() };
+    TRAY_ICON.with(|slot| slot.set(icon));
+    if let Err(error) = unsafe { add_notification_icon(host, icon) } {
+        unsafe { destroy_host_window(host) };
+        ACTIONS.with(|slot| slot.borrow_mut().take());
+        ACTIVE_VIEW.with(|slot| slot.borrow_mut().take());
+        return Err(error);
+    }
+    tracing::info!("notification-area icon created (popup panel is created on demand)");
+    Ok(Tray { host, view })
+}
+
+/// Creates the tray popup window on first use. Must run on the UI thread.
+fn ensure_panel() -> Option<TrayPanel> {
+    if let Some(panel) =
+        PANEL.with(|slot| slot.borrow().as_ref().map(ComponentHandle::clone_strong))
+    {
+        return Some(panel);
+    }
+    let Some(actions) = ACTIONS.with(|slot| slot.borrow_mut().take()) else {
+        return None;
+    };
+    let panel = match TrayPanel::new() {
+        Ok(panel) => panel,
+        Err(error) => {
+            tracing::warn!(%error, "could not create the tray popup window");
+            return None;
+        }
+    };
     panel.set_version(env!("CARGO_PKG_VERSION").into());
     panel.set_update_version(env!("CARGO_PKG_VERSION").into());
 
@@ -93,23 +155,17 @@ pub(super) fn create(actions: TrayActions) -> anyhow::Result<Tray> {
     panel.on_quit(dismissing(quit));
     panel.on_dismiss(hide_panel);
 
-    // SAFETY: called on the event-loop thread; the host window outlives the icon
-    // because `Tray::drop` removes the icon before destroying the window.
-    let host = unsafe { create_host_window() }?;
-    let icon = unsafe { load_tray_icon() };
-    TRAY_ICON.with(|slot| slot.set(icon));
-    if let Err(error) = unsafe { add_notification_icon(host, icon) } {
-        unsafe { destroy_host_window(host) };
-        return Err(error);
+    if let Some(view) = ACTIVE_VIEW.with(|slot| slot.borrow().clone()) {
+        view.attach(&panel);
     }
-
     PANEL.with(|slot| *slot.borrow_mut() = Some(panel.clone_strong()));
-    Ok(Tray { panel, host })
+    tracing::info!("tray popup window created on demand");
+    Some(panel)
 }
 
 impl Tray {
     pub(super) fn view(&self) -> TrayView {
-        TrayView(self.panel.as_weak())
+        self.view.clone()
     }
 }
 
@@ -121,30 +177,66 @@ impl Drop for Tray {
         }
         TRAY_ICON.with(|slot| slot.set(None));
         PANEL.with(|slot| *slot.borrow_mut() = None);
+        ACTIONS.with(|slot| *slot.borrow_mut() = None);
+        ACTIVE_VIEW.with(|slot| *slot.borrow_mut() = None);
     }
 }
 
 impl TrayView {
+    fn attach(&self, panel: &TrayPanel) {
+        if let Ok(mut slot) = self.0.panel.write() {
+            *slot = Some(panel.as_weak());
+        }
+        self.apply_to(panel);
+    }
+
+    fn panel(&self) -> Option<TrayPanel> {
+        self.0.panel.read().ok()?.as_ref()?.upgrade()
+    }
+
+    fn apply_to(&self, panel: &TrayPanel) {
+        panel.set_update_state(self.0.update_state.load(Ordering::Relaxed));
+        let version = self
+            .0
+            .update_version
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        panel.set_update_version(version);
+        panel.set_update_can_install(self.0.update_can_install.load(Ordering::Relaxed));
+        panel.set_update_installing(self.0.update_installing.load(Ordering::Relaxed));
+    }
+
     pub(super) fn set_update_state(&self, state: i32) {
-        if let Some(panel) = self.0.upgrade() {
+        self.0.update_state.store(state, Ordering::Relaxed);
+        if let Some(panel) = self.panel() {
             panel.set_update_state(state);
         }
     }
 
     pub(super) fn set_update_version(&self, version: SharedString) {
-        if let Some(panel) = self.0.upgrade() {
+        *self
+            .0
+            .update_version
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = version.clone();
+        if let Some(panel) = self.panel() {
             panel.set_update_version(version);
         }
     }
 
     pub(super) fn set_update_can_install(&self, can_install: bool) {
-        if let Some(panel) = self.0.upgrade() {
+        self.0
+            .update_can_install
+            .store(can_install, Ordering::Relaxed);
+        if let Some(panel) = self.panel() {
             panel.set_update_can_install(can_install);
         }
     }
 
     pub(super) fn set_update_installing(&self, installing: bool) {
-        if let Some(panel) = self.0.upgrade() {
+        self.0.update_installing.store(installing, Ordering::Relaxed);
+        if let Some(panel) = self.panel() {
             panel.set_update_installing(installing);
         }
     }
@@ -245,7 +337,7 @@ unsafe fn notification_icon_data(host: HWND, icon: Option<HICON>) -> NOTIFYICOND
         hIcon: icon.unwrap_or_default(),
         ..Default::default()
     };
-    let tip = wide("Stremio");
+    let tip = wide("RustyStreams");
     data.szTip[..tip.len()].copy_from_slice(&tip);
     data
 }
@@ -353,10 +445,8 @@ fn panel_hwnd(window: &winit::window::Window) -> Option<usize> {
 }
 
 fn show_panel() {
-    // Cloning out of the thread-local first keeps the borrow from spanning the
-    // Slint calls below, which can re-enter this module.
-    let Some(panel) = PANEL.with(|slot| slot.borrow().as_ref().map(ComponentHandle::clone_strong))
-    else {
+    // First click of the notification-area icon creates the popup window.
+    let Some(panel) = ensure_panel() else {
         return;
     };
 

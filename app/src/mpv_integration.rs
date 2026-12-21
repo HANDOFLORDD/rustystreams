@@ -12,10 +12,9 @@ use std::{
 
 use anyhow::{Context, anyhow};
 use playback_mpv::{
-    EndReason, HdrMode, OmniphonyAudioSettings, PlaybackCommand, PlaybackController, PlaybackEvent,
-    PlaybackRuntime, PlaybackState, PlayerConfig, PreviewConfig, PreviewRuntime, RenderContext,
-    RenderOutcome, RenderSource, SpatialAudioMode, ThumbnailConfig, ThumbnailRuntime,
-    ThumbnailSource,
+    EndReason, HdrMode, OmniphonyAudioSettings, PlaybackCommand, PlaybackEvent, PlaybackRuntime,
+    PlaybackState, PlayerConfig, PreviewConfig, PreviewRuntime, RenderContext, RenderOutcome,
+    RenderSource, SpatialAudioMode, ThumbnailConfig, ThumbnailRuntime, ThumbnailSource,
 };
 use slint::{
     BorrowedOpenGLTextureBuilder, BorrowedOpenGLTextureOrigin, ComponentHandle, ModelRc,
@@ -50,6 +49,183 @@ const PLAYER_DEVICE: &str = "libmpv";
 
 type SharedPlaybackState = Arc<RwLock<Arc<PlaybackState>>>;
 type SharedShaderCoordinator = Arc<Mutex<crate::shaders::ShaderCoordinator>>;
+type EngineEventSink = Arc<dyn Fn(PlaybackEvent) + Send + Sync>;
+
+/// Upper bound on cosmetic commands retained while the playback engine is
+/// still stopped (subtitle style, shader preset, spatial audio, ...).
+const PENDING_COMMAND_LIMIT: usize = 64;
+
+struct LazyPlaybackState {
+    runtime: Option<PlaybackRuntime>,
+    controller: Option<playback_mpv::PlaybackController>,
+    render_source: Option<RenderSource>,
+    pending: Vec<PlaybackCommand>,
+    omniphony_decoder_available: bool,
+}
+
+struct LazyPlayback {
+    config: PlayerConfig,
+    event_sink: EngineEventSink,
+    state: Mutex<LazyPlaybackState>,
+}
+
+/// Handle to the main libmpv playback engine.
+///
+/// Exposes the same `send(PlaybackCommand)` surface as
+/// [`playback_mpv::PlaybackController`], but the libmpv instance itself is
+/// created lazily on the first command that actually needs a player (`Load`,
+/// seeking, frame capture, ...). Cosmetic commands issued during startup are
+/// queued and replayed once the engine starts, so simply opening the app
+/// allocates no libmpv instance at all.
+#[derive(Clone)]
+pub struct PlaybackController {
+    engine: Arc<LazyPlayback>,
+}
+
+fn command_starts_playback_engine(command: &PlaybackCommand) -> bool {
+    matches!(
+        command,
+        PlaybackCommand::Load { .. }
+            | PlaybackCommand::SeekAbsolute(_)
+            | PlaybackCommand::SeekRelative(_)
+            | PlaybackCommand::SetPaused(_)
+            | PlaybackCommand::TogglePaused
+            | PlaybackCommand::CaptureFrame { .. }
+    )
+}
+
+impl LazyPlayback {
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, LazyPlaybackState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn start_engine(&self, state: &mut LazyPlaybackState) -> Result<(), playback_mpv::MpvError> {
+        if state.runtime.is_some() {
+            return Ok(());
+        }
+        tracing::info!(
+            hardware_decoding = self.config.hardware_decoding,
+            "starting libmpv playback engine on demand"
+        );
+        let sink = self.event_sink.clone();
+        match PlaybackRuntime::start(self.config.clone(), move |event| sink(event)) {
+            Ok(runtime) => {
+                state.controller = Some(runtime.controller());
+                state.render_source = Some(runtime.render_source());
+                state.omniphony_decoder_available = runtime.omniphony_decoder_available();
+                state.runtime = Some(runtime);
+                tracing::info!("libmpv playback engine started");
+                Ok(())
+            }
+            Err(error) => {
+                tracing::error!(%error, "could not start the libmpv playback engine");
+                Err(error)
+            }
+        }
+    }
+}
+
+impl PlaybackController {
+    fn lazy(config: PlayerConfig, event_sink: impl Fn(PlaybackEvent) + Send + Sync + 'static) -> Self {
+        Self {
+            engine: Arc::new(LazyPlayback {
+                config,
+                event_sink: Arc::new(event_sink),
+                state: Mutex::new(LazyPlaybackState {
+                    runtime: None,
+                    controller: None,
+                    render_source: None,
+                    pending: Vec::new(),
+                    omniphony_decoder_available: false,
+                }),
+            }),
+        }
+    }
+
+    pub fn send(&self, command: PlaybackCommand) -> Result<(), playback_mpv::MpvError> {
+        let mut state = self.engine.lock_state();
+        if let Some(controller) = state.controller.as_ref() {
+            return controller.send(command);
+        }
+        match command {
+            PlaybackCommand::Shutdown => Ok(()),
+            PlaybackCommand::Stop => {
+                state.pending.clear();
+                Ok(())
+            }
+            command if command_starts_playback_engine(&command) => {
+                self.engine.start_engine(&mut state)?;
+                let Some(controller) = state.controller.clone() else {
+                    return Err(playback_mpv::MpvError::ActorPanicked);
+                };
+                let pending = std::mem::take(&mut state.pending);
+                for queued in pending {
+                    let _ = controller.send(queued);
+                }
+                controller.send(command)
+            }
+            command => {
+                if state.pending.len() >= PENDING_COMMAND_LIMIT {
+                    state.pending.remove(0);
+                }
+                state.pending.push(command);
+                Ok(())
+            }
+        }
+    }
+
+    /// Ensures the engine is running and hands out a render source for the
+    /// GUI thread's MPV render context.
+    pub fn ensure_render_source(&self) -> Result<RenderSource, playback_mpv::MpvError> {
+        let mut state = self.engine.lock_state();
+        if state.render_source.is_none() {
+            self.engine.start_engine(&mut state)?;
+        }
+        state
+            .render_source
+            .clone()
+            .ok_or(playback_mpv::MpvError::ActorPanicked)
+    }
+
+    pub fn omniphony_decoder_available(&self) -> bool {
+        self.engine.lock_state().omniphony_decoder_available
+    }
+
+    /// Tears down the libmpv instance (and joins its actor thread) while
+    /// keeping this handle reusable for a later on-demand restart. Must only be
+    /// called after the GUI render context has been dropped.
+    pub fn park(&self) {
+        let runtime = {
+            let mut state = self.engine.lock_state();
+            state.controller = None;
+            state.render_source = None;
+            state.pending.clear();
+            state.runtime.take()
+        };
+        if let Some(runtime) = runtime {
+            tracing::info!("releasing idle libmpv playback engine");
+            if let Err(error) = runtime.shutdown() {
+                tracing::warn!(%error, "libmpv playback engine did not shut down cleanly");
+            }
+        }
+    }
+
+    fn shutdown_engine(&self) -> Result<(), playback_mpv::MpvError> {
+        let runtime = {
+            let mut state = self.engine.lock_state();
+            state.controller = None;
+            state.render_source = None;
+            state.pending.clear();
+            state.runtime.take()
+        };
+        if let Some(runtime) = runtime {
+            runtime.shutdown()?;
+        }
+        Ok(())
+    }
+}
 
 fn dispatch_shader_update(
     controller: &PlaybackController,
@@ -943,7 +1119,7 @@ struct StatisticsPoll {
 #[derive(Clone)]
 pub struct NativePlaybackBridge {
     controller: PlaybackController,
-    omniphony_decoder_available: bool,
+    local_server: crate::stream_server_host::LocalServerHost,
     core: Arc<Runtime<DesktopEnv, AppModel>>,
     state: SharedPlaybackState,
     session: Arc<Mutex<SessionState>>,
@@ -960,9 +1136,6 @@ pub struct NativePlaybackBridge {
 }
 
 pub struct NativePlayback {
-    runtime: PlaybackRuntime,
-    thumbnail_runtime: Option<ThumbnailRuntime>,
-    preview_runtime: Option<PreviewRuntime>,
     bridge: NativePlaybackBridge,
     event_task: tokio::task::JoinHandle<()>,
 }
@@ -1015,6 +1188,7 @@ impl NativePlayback {
         media_session: Arc<crate::media_session::MediaSession>,
         runtime_handle: tokio::runtime::Handle,
         prepared_files: PreparedPlaybackFiles,
+        local_server: crate::stream_server_host::LocalServerHost,
     ) -> anyhow::Result<Self> {
         let state = Arc::new(RwLock::new(Arc::new(PlaybackState::default())));
         let session = Arc::new(Mutex::new(SessionState::default()));
@@ -1034,55 +1208,43 @@ impl NativePlayback {
             "initializing native MPV playback"
         );
         let app_config = crate::config::load_config();
+        // Secondary decoders are never created at startup: each starter is
+        // invoked only when the user first hovers the timeline or a catalog
+        // card, and the runtime is released again when the player closes or
+        // the hover session ends.
+        let thumbnail_starter: crate::thumbnail_preview::ThumbnailRuntimeStarter = {
+            let config = ThumbnailConfig {
+                hardware_decoding,
+                ..ThumbnailConfig::default()
+            };
+            Arc::new(
+                move |sink: crate::thumbnail_preview::ThumbnailEventSink| {
+                    let sink = sink.clone();
+                    ThumbnailRuntime::start(config.clone(), move |event| sink(event))
+                },
+            )
+        };
         let thumbnails = crate::thumbnail_preview::ThumbnailPreview::new(
             app_config.thumbnail_previews_enabled,
             ui.as_weak(),
+            thumbnail_starter,
         );
-        let thumbnail_events = thumbnails.clone();
-        let thumbnail_runtime = match ThumbnailRuntime::start(
-            ThumbnailConfig {
+        let preview_starter: crate::preview_player::PreviewRuntimeStarter = {
+            let config = PreviewConfig {
                 hardware_decoding,
-                ..ThumbnailConfig::default()
-            },
-            move |event| {
-                thumbnail_events.handle_event(event);
-            },
-        ) {
-            Ok(runtime) => {
-                thumbnails.attach_controller(runtime.controller());
-                Some(runtime)
-            }
-            Err(error) => {
-                tracing::warn!(%error, "timeline thumbnail decoder could not be initialized");
-                thumbnails.worker_failed(error.to_string());
-                None
-            }
+                ytdl_path: resolve_ytdl_path(),
+                ..PreviewConfig::default()
+            };
+            Arc::new(move |sink: crate::preview_player::PreviewEventSink| {
+                let sink = sink.clone();
+                PreviewRuntime::start(config.clone(), move |event| sink(event))
+            })
         };
         let previews = crate::preview_player::PreviewPlayer::new(
             app_config.hover_trailer_previews_enabled,
             ui.as_weak(),
+            preview_starter,
         );
-        let preview_events = previews.clone();
-        let preview_runtime = match PreviewRuntime::start(
-            PreviewConfig {
-                hardware_decoding,
-                ytdl_path: resolve_ytdl_path(),
-                ..PreviewConfig::default()
-            },
-            move |event| {
-                preview_events.handle_event(event);
-            },
-        ) {
-            Ok(runtime) => {
-                previews.attach_controller(runtime.controller());
-                Some(runtime)
-            }
-            Err(error) => {
-                tracing::warn!(%error, "hover trailer preview decoder could not be initialized");
-                previews.worker_failed(error.to_string());
-                None
-            }
-        };
         let desired_shader_preset =
             crate::shaders::preset_from_config(app_config.active_shader_preset);
         let shader_coordinator = Arc::new(Mutex::new(
@@ -1101,7 +1263,9 @@ impl NativePlayback {
         let omniphony_config_path = config_dir.join("omniphony").join("config.yaml");
         let event_inbox = Arc::new(PlaybackEventInbox::default());
         let runtime_event_inbox = event_inbox.clone();
-        let runtime = PlaybackRuntime::start(
+        // No libmpv instance is created here: the engine starts on the first
+        // real playback command and is parked again when the player closes.
+        let controller = PlaybackController::lazy(
             PlayerConfig {
                 config_dir: Some(config_dir),
                 hardware_decoding,
@@ -1112,10 +1276,7 @@ impl NativePlayback {
             move |event| {
                 runtime_event_inbox.push(event);
             },
-        )
-        .context("could not initialize the MPV playback engine")?;
-        let omniphony_decoder_available = runtime.omniphony_decoder_available();
-        let controller = runtime.controller();
+        );
         controller_slot
             .set(controller.clone())
             .map_err(|_| anyhow!("MPV controller was initialized twice"))?;
@@ -1171,10 +1332,9 @@ impl NativePlayback {
         }
         install_renderer(
             ui,
-            runtime.render_source(),
+            controller.clone(),
             state.clone(),
             session.clone(),
-            controller.clone(),
             shader_coordinator.clone(),
         )?;
 
@@ -1214,7 +1374,7 @@ impl NativePlayback {
 
         let bridge = NativePlaybackBridge {
             controller,
-            omniphony_decoder_available,
+            local_server,
             core: core.clone(),
             state,
             session,
@@ -1231,9 +1391,6 @@ impl NativePlayback {
         };
         bridge.install_callbacks(ui, core, navigation);
         Ok(Self {
-            runtime,
-            thumbnail_runtime,
-            preview_runtime,
             bridge,
             event_task,
         })
@@ -1247,25 +1404,26 @@ impl NativePlayback {
         self.bridge.cancel_statistics_poll();
         self.bridge.cancel_background_tasks();
         let _ = self.bridge.discord_rpc.disconnect();
-        let thumbnail_result = self
-            .thumbnail_runtime
-            .map(ThumbnailRuntime::shutdown)
-            .transpose();
-        let preview_result = self
-            .preview_runtime
-            .map(PreviewRuntime::shutdown)
-            .transpose();
-        let result = self.runtime.shutdown().map_err(Into::into);
+        self.bridge.thumbnails.shutdown();
+        self.bridge.previews.shutdown();
+        let result = self
+            .bridge
+            .controller
+            .shutdown_engine()
+            .map_err(Into::into);
         self.event_task.abort();
-        thumbnail_result.context("thumbnail worker did not shut down cleanly")?;
-        preview_result.context("hover preview worker did not shut down cleanly")?;
         result
     }
 }
 
 impl NativePlaybackBridge {
     pub fn omniphony_decoder_available(&self) -> bool {
-        self.omniphony_decoder_available
+        self.controller.omniphony_decoder_available()
+    }
+
+    /// Handle to the lazily started embedded stream-server.
+    pub fn local_server(&self) -> crate::stream_server_host::LocalServerHost {
+        self.local_server.clone()
     }
 
     /// Handle onto the hover trailer preview engine for UI callback wiring.
@@ -1368,6 +1526,87 @@ impl NativePlaybackBridge {
             url,
             start_at: None,
         }));
+    }
+
+    /// Starts the embedded stream-server for a stream that needs a local URL,
+    /// then re-synchronizes the player so the pending `Load` is retried.
+    fn request_local_server_start(
+        &self,
+        ui: &slint::Weak<MainWindow>,
+        navigation: &NavigationController,
+    ) {
+        if !self.local_server.is_enabled() {
+            show_player_error(
+                ui,
+                "This stream needs the local torrent engine, which is disabled in Settings (Direct HTTP(S) only)."
+                    .to_owned(),
+            );
+            return;
+        }
+        if !self.local_server.try_begin_start() {
+            return;
+        }
+        tracing::info!("local torrent engine required for this stream; starting it on demand");
+        {
+            let ui_weak = ui.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = ui_weak.upgrade() {
+                    ui.set_player_loading(true);
+                    ui.set_player_status_message("Starting the local torrent engine…".into());
+                }
+            });
+        }
+        let host = self.local_server.clone();
+        let bridge = self.clone();
+        let core = self.core.clone();
+        let ui_weak = ui.clone();
+        let navigation = navigation.clone();
+        self.runtime_handle.spawn(async move {
+            let result = host.ensure_started().await;
+            host.finish_start();
+            match result {
+                Ok(url) => {
+                    tracing::info!(%url, "local torrent engine is ready for playback");
+                    core.dispatch(RuntimeAction {
+                        field: Some(AppModelField::StreamingServer),
+                        action: Action::StreamingServer(ActionStreamingServer::Reload),
+                    });
+                    {
+                        let ui_weak = ui_weak.clone();
+                        let url = url.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = ui_weak.upgrade() {
+                                ui.set_server_url(url.into());
+                                ui.set_server_status("Online".into());
+                            }
+                        });
+                    }
+                    let Ok(model) = core.model() else {
+                        return;
+                    };
+                    let player = model.player.clone();
+                    let streams = model.ctx.streams.clone();
+                    let addon_names = model
+                        .ctx
+                        .profile
+                        .addons
+                        .iter()
+                        .map(|addon| {
+                            (addon.transport_url.to_string(), addon.manifest.name.clone())
+                        })
+                        .collect::<Vec<_>>();
+                    drop(model);
+                    bridge.sync_player(&player, &streams, &addon_names, &ui_weak, &navigation);
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "could not start the local torrent engine");
+                    show_player_error(
+                        &ui_weak,
+                        format!("Could not start the local torrent engine: {error}"),
+                    );
+                }
+            }
+        });
     }
 
     #[cfg_attr(feature = "profiling", hotpath::measure)]
@@ -1546,6 +1785,14 @@ impl NativePlaybackBridge {
             );
             return;
         };
+
+        // Direct HTTP(S) streams go straight to libmpv. Only URLs served by
+        // the embedded stream-server (torrents, archives, proxied sources)
+        // need it, and it is started lazily at this exact point.
+        if self.local_server.is_local_url(&url) && !self.local_server.is_running() {
+            self.request_local_server_start(ui, navigation);
+            return;
+        }
 
         let resume_at = resume_time(player);
         let pending_load = {
@@ -4240,16 +4487,15 @@ fn apply_state_to_ui(
 
 fn install_renderer(
     ui: &MainWindow,
-    source: RenderSource,
+    engine: PlaybackController,
     playback_state: SharedPlaybackState,
     session: Arc<Mutex<SessionState>>,
-    controller: PlaybackController,
     shader_coordinator: SharedShaderCoordinator,
 ) -> anyhow::Result<()> {
     tracing::info!(
         backend = "winit",
         renderer = "skia-opengl",
-        "installing MPV renderer"
+        "installing lazy MPV renderer"
     );
     let window_weak = ui.as_weak();
     let mut context: Option<RenderContext> = None;
@@ -4257,119 +4503,45 @@ fn install_renderer(
     let mut render_target_ready = false;
     let mut initial_surface_logged = false;
     let mut last_reported_load = None;
-    let mut last_player_visible = None;
-    let mut context_initialization_attempted = false;
+    let mut last_player_visible: Option<bool> = None;
     let mut missing_context_logged = false;
+    let mut engine_error_logged = false;
     let mut allocated_size: Option<(i32, i32)> = None;
     let mut pending_size: Option<(i32, i32)> = None;
     let mut pending_size_since = Instant::now();
     ui.window()
         .set_rendering_notifier(move |state, graphics_api| {
             let is_rendering_setup = matches!(&state, slint::RenderingState::RenderingSetup);
-            let is_after_rendering = matches!(&state, slint::RenderingState::AfterRendering);
 
             if is_rendering_setup {
                 tracing::info!(?graphics_api, "Slint rendering setup started");
-                context_initialization_attempted = false;
             }
-
-            // Slint's GL context is live once the notifier runs, so this is the
-            // safe point to warm the driver on a background thread without
-            // blocking the UI thread's own context creation. Creating the MPV
-            // context below waits on `gpu_prewarm::is_ready()`.
-            if !prewarm_spawned {
-                prewarm_spawned = true;
-                let redraw_weak = window_weak.clone();
-                crate::gpu_prewarm::spawn(move || {
-                    let redraw_weak = redraw_weak.clone();
-                    let _ = slint::invoke_from_event_loop(move || {
-                        if let Some(ui) = redraw_weak.upgrade() {
-                            ui.window().request_redraw();
-                        }
-                    });
-                });
-            }
-
-            // Fast startup deliberately installs MPV after the first window is
-            // visible. In that case Slint's one-shot RenderingSetup notification
-            // has already occurred, but its OpenGL context is equally current in
-            // AfterRendering. Initialize there once, then request a new frame so
-            // MPV draws in BeforeRendering and Slint composites the texture in
-            // that same frame.
-            if context.is_none()
-                && !context_initialization_attempted
-                && (is_rendering_setup || is_after_rendering)
-                && crate::gpu_prewarm::is_ready()
             {
-                context_initialization_attempted = true;
-                if !is_rendering_setup {
-                    tracing::info!(
-                        ?graphics_api,
-                        "initializing deferred MPV render context after Slint rendering"
-                    );
-                }
-                if let Some(ui) = window_weak.upgrade() {
-                    match create_render_context(&source, &window_weak, graphics_api) {
-                        Ok(mut render_context) => {
-                            let diagnostics = render_context.open_gl_diagnostics();
-                            let capability = match diagnostics.video_shader_support() {
-                                playback_mpv::VideoShaderSupport::Supported => {
-                                    crate::shaders::ShaderContextCapability::Supported
-                                }
-                                playback_mpv::VideoShaderSupport::Unsupported(reason) => {
-                                    crate::shaders::ShaderContextCapability::Unsupported(reason)
-                                }
-                            };
-                            let shader_update = {
-                                let mut coordinator = lock_shader_coordinator(&shader_coordinator);
-                                coordinator.set_context_capability(capability)
-                            };
-                            tracing::info!(
-                                backend = "winit",
-                                renderer = "skia-opengl",
-                                profile = ?diagnostics.profile,
-                                context_profile = ?diagnostics.context_profile,
-                                gl_major = diagnostics.major,
-                                gl_minor = diagnostics.minor,
-                                shader_support = ?diagnostics.video_shader_support(),
-                                desired_preset = ?lock_shader_coordinator(&shader_coordinator)
-                                    .desired_preset(),
-                                effective_preset = ?shader_update.projection.active_preset,
-                                "validated shared OpenGL shader capability"
-                            );
-                            dispatch_shader_update(&controller, &window_weak, shader_update);
-                            match ensure_render_target(&ui, &mut render_context) {
-                                Ok(ready) => render_target_ready = ready,
-                                Err(error) => tracing::error!(
-                                    %error,
-                                    "MPV video render target creation failed"
-                                ),
-                            }
-                            let size = ui.window().size();
-                            allocated_size = Some((
-                                i32::try_from(size.width).unwrap_or(i32::MAX),
-                                i32::try_from(size.height).unwrap_or(i32::MAX),
-                            ));
-                            pending_size = allocated_size;
-                            pending_size_since = Instant::now();
-                            context = Some(render_context);
-                            missing_context_logged = false;
-                            tracing::info!("MPV OpenGL render context created");
-                            if !is_rendering_setup {
-                                ui.window().request_redraw();
-                            }
-                        }
-                        Err(error) => {
-                            tracing::error!(%error, "could not create MPV render context")
-                        }
-                    }
-                } else {
-                    context_initialization_attempted = false;
+                use std::sync::atomic::{AtomicU8, Ordering as AtomicOrdering};
+                static SEEN: AtomicU8 = AtomicU8::new(0);
+                let bit = match state {
+                    slint::RenderingState::RenderingSetup => 1u8,
+                    slint::RenderingState::BeforeRendering => 2,
+                    slint::RenderingState::AfterRendering => 4,
+                    slint::RenderingState::RenderingTeardown => 8,
+                    _ => 0,
+                };
+                if bit != 0 && SEEN.fetch_or(bit, AtomicOrdering::Relaxed) & bit == 0 {
+                    crate::process::trace_memory(match bit {
+                        1 => "notifier_first_setup",
+                        2 => "notifier_first_before_rendering",
+                        4 => "notifier_first_after_rendering",
+                        _ => "notifier_first_teardown",
+                    });
                 }
             }
 
             match state {
-                slint::RenderingState::RenderingSetup => {}
+                slint::RenderingState::RenderingSetup => {
+                    // Nothing to set up until the player is actually opened:
+                    // no OpenGL<->libmpv render context and no 1080p video
+                    // targets exist while the user is only browsing.
+                }
                 slint::RenderingState::BeforeRendering => {
                     let Some(ui) = window_weak.upgrade() else {
                         return;
@@ -4379,122 +4551,240 @@ fn install_renderer(
                         last_player_visible = Some(player_visible);
                         tracing::info!(player_visible, "player render visibility changed");
                     }
-                    if context.is_none() && player_visible && !missing_context_logged {
-                        missing_context_logged = true;
-                        tracing::warn!(
-                            "player is visible but the MPV render context is unavailable"
-                        );
-                    }
+
                     if !player_visible {
-                        if let Some(context) = context.as_mut()
-                            && let Err(error) = context.process_updates(false)
-                        {
-                            tracing::error!(%error, "MPV hidden-frame update processing failed");
+                        if context.take().is_some() {
+                            // The player was closed: dropping the render
+                            // context frees the double-buffered video textures,
+                            // then the idle libmpv engine is parked so its
+                            // decoders and buffers return to the OS.
+                            render_target_ready = false;
+                            allocated_size = None;
+                            pending_size = None;
+                            initial_surface_logged = false;
+                            last_reported_load = None;
+                            missing_context_logged = false;
+                            engine_error_logged = false;
+                            engine.park();
+                            tracing::info!(
+                                "released MPV render targets and parked the playback engine"
+                            );
+                            let redraw_weak = window_weak.clone();
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(ui) = redraw_weak.upgrade() {
+                                    ui.set_player_video_frame(slint::Image::default());
+                                    ui.set_player_has_video_frame(false);
+                                }
+                            });
                         }
                         return;
                     }
 
-                    if let Some(context) = context.as_mut() {
-                        let size = ui.window().size();
-                        let requested_size = (
-                            i32::try_from(size.width).unwrap_or(i32::MAX),
-                            i32::try_from(size.height).unwrap_or(i32::MAX),
-                        );
-                        if pending_size != Some(requested_size) {
-                            pending_size = Some(requested_size);
-                            pending_size_since = Instant::now();
-                        }
-                        let resize_settled =
-                            pending_size_since.elapsed() >= Duration::from_millis(100);
-                        if !context.has_video_textures()
-                            || (allocated_size != Some(requested_size) && resize_settled)
-                        {
-                            match ensure_render_target_size(&ui, context, requested_size) {
-                                Ok(ready) => {
-                                    render_target_ready = ready;
-                                    allocated_size = Some(requested_size);
+                    // First visible player frame: warm the GPU driver once on a
+                    // background thread before creating libmpv's render context
+                    // on the UI thread (cold driver init can stall for seconds).
+                    if !prewarm_spawned {
+                        prewarm_spawned = true;
+                        let redraw_weak = window_weak.clone();
+                        crate::gpu_prewarm::spawn(move || {
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(ui) = redraw_weak.upgrade() {
+                                    ui.window().request_redraw();
                                 }
-                                Err(error) => tracing::error!(
-                                    %error,
-                                    "MPV video render target creation failed"
-                                ),
+                            });
+                        });
+                    }
+
+                    if context.is_none() && crate::gpu_prewarm::is_ready() {
+                        match engine.ensure_render_source() {
+                            Ok(source) => {
+                                match create_render_context(&source, &window_weak, graphics_api) {
+                                    Ok(mut render_context) => {
+                                        let diagnostics =
+                                            render_context.open_gl_diagnostics();
+                                        let capability = match diagnostics
+                                            .video_shader_support()
+                                        {
+                                            playback_mpv::VideoShaderSupport::Supported => {
+                                                crate::shaders::ShaderContextCapability::Supported
+                                            }
+                                            playback_mpv::VideoShaderSupport::Unsupported(
+                                                reason,
+                                            ) => {
+                                                crate::shaders::ShaderContextCapability::Unsupported(
+                                                    reason,
+                                                )
+                                            }
+                                        };
+                                        let shader_update = {
+                                            let mut coordinator =
+                                                lock_shader_coordinator(&shader_coordinator);
+                                            coordinator.set_context_capability(capability)
+                                        };
+                                        tracing::info!(
+                                            backend = "winit",
+                                            renderer = "skia-opengl",
+                                            profile = ?diagnostics.profile,
+                                            context_profile = ?diagnostics.context_profile,
+                                            gl_major = diagnostics.major,
+                                            gl_minor = diagnostics.minor,
+                                            shader_support = ?diagnostics.video_shader_support(),
+                                            desired_preset = ?lock_shader_coordinator(&shader_coordinator)
+                                                .desired_preset(),
+                                            "validated shared OpenGL shader capability"
+                                        );
+                                        dispatch_shader_update(
+                                            &engine,
+                                            &window_weak,
+                                            shader_update,
+                                        );
+                                        match ensure_render_target(&ui, &mut render_context) {
+                                            Ok(ready) => render_target_ready = ready,
+                                            Err(error) => tracing::error!(
+                                                %error,
+                                                "MPV video render target creation failed"
+                                            ),
+                                        }
+                                        let size = ui.window().size();
+                                        allocated_size = Some((
+                                            i32::try_from(size.width).unwrap_or(i32::MAX),
+                                            i32::try_from(size.height).unwrap_or(i32::MAX),
+                                        ));
+                                        pending_size = allocated_size;
+                                        pending_size_since = Instant::now();
+                                        context = Some(render_context);
+                                        missing_context_logged = false;
+                                        tracing::info!(
+                                            "MPV OpenGL render context created for the opened player"
+                                        );
+                                        ui.window().request_redraw();
+                                    }
+                                    Err(error) => {
+                                        tracing::error!(
+                                            %error,
+                                            "could not create MPV render context"
+                                        );
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                if !engine_error_logged {
+                                    engine_error_logged = true;
+                                    tracing::error!(
+                                        %error,
+                                        "could not start the libmpv playback engine for rendering"
+                                    );
+                                    show_player_error(
+                                        &window_weak,
+                                        format!("Could not start video playback: {error}"),
+                                    );
+                                }
                             }
                         }
-                    } else {
-                        render_target_ready = false;
+                    }
+
+                    let Some(context) = context.as_mut() else {
+                        if !missing_context_logged && crate::gpu_prewarm::is_ready() {
+                            missing_context_logged = true;
+                            tracing::warn!(
+                                "player is visible but the MPV render context is unavailable"
+                            );
+                        }
+                        return;
+                    };
+                    let size = ui.window().size();
+                    let requested_size = (
+                        i32::try_from(size.width).unwrap_or(i32::MAX),
+                        i32::try_from(size.height).unwrap_or(i32::MAX),
+                    );
+                    if pending_size != Some(requested_size) {
+                        pending_size = Some(requested_size);
+                        pending_size_since = Instant::now();
+                    }
+                    let resize_settled = pending_size_since.elapsed() >= Duration::from_millis(100);
+                    if !context.has_video_textures()
+                        || (allocated_size != Some(requested_size) && resize_settled)
+                    {
+                        match ensure_render_target_size(&ui, context, requested_size) {
+                            Ok(ready) => {
+                                render_target_ready = ready;
+                                allocated_size = Some(requested_size);
+                            }
+                            Err(error) => tracing::error!(
+                                %error,
+                                "MPV video render target creation failed"
+                            ),
+                        }
                     }
                     if !render_target_ready {
                         return;
                     }
-                    let size = ui.window().size();
-                    if let Some(context) = context.as_mut() {
-                        let render_result = context.render();
-                        if let Some(code) = context.take_gl_error() {
-                            tracing::error!(
-                                code = format_args!("{code:#x}"),
-                                "OpenGL error after MPV render"
-                            );
-                        }
-                        match render_result {
-                            Ok(RenderOutcome::Rendered {
-                                texture,
-                                frame_ready,
-                            }) => {
-                                let image = unsafe {
-                                    BorrowedOpenGLTextureBuilder::new_gl_2d_rgba_texture(
-                                        texture.texture_id(),
-                                        (texture.width(), texture.height()).into(),
-                                    )
-                                }
-                                .origin(BorrowedOpenGLTextureOrigin::TopLeft)
-                                .build();
-                                ui.set_player_video_frame(image);
-                                crate::performance::counters().record_mpv_frame_published();
-
-                                if frame_ready {
-                                    ui.set_player_has_video_frame(true);
-                                }
-
-                                let playable_frame =
-                                    frame_ready && read_state(&playback_state).loaded;
-
-                                if !initial_surface_logged {
-                                    initial_surface_logged = true;
-                                    tracing::info!(
-                                        width = size.width,
-                                        height = size.height,
-                                        texture_id = texture.texture_id().get(),
-                                        "initial MPV video surface submitted to Slint"
-                                    );
-                                }
-                                let load_started_at = playable_frame
-                                    .then(|| lock_session(&session).load_requested_at)
-                                    .flatten();
-                                if load_started_at.is_some()
-                                    && load_started_at != last_reported_load
-                                {
-                                    last_reported_load = load_started_at;
-                                    tracing::info!(
-                                        width = size.width,
-                                        height = size.height,
-                                        texture_id = texture.texture_id().get(),
-                                        load_to_first_frame_ms = load_started_at
-                                            .map(|started_at| started_at.elapsed().as_millis()),
-                                        "first post-load MPV video frame submitted to Slint"
-                                    );
-                                }
+                    let render_result = context.render();
+                    if let Some(code) = context.take_gl_error() {
+                        tracing::error!(
+                            code = format_args!("{code:#x}"),
+                            "OpenGL error after MPV render"
+                        );
+                    }
+                    match render_result {
+                        Ok(RenderOutcome::Rendered {
+                            texture,
+                            frame_ready,
+                        }) => {
+                            let image = unsafe {
+                                BorrowedOpenGLTextureBuilder::new_gl_2d_rgba_texture(
+                                    texture.texture_id(),
+                                    (texture.width(), texture.height()).into(),
+                                )
                             }
-                            Ok(RenderOutcome::NoFrame) => {
-                                tracing::trace!("MPV has no new frame to render");
+                            .origin(BorrowedOpenGLTextureOrigin::TopLeft)
+                            .build();
+                            ui.set_player_video_frame(image);
+                            crate::performance::counters().record_mpv_frame_published();
+
+                            if frame_ready {
+                                ui.set_player_has_video_frame(true);
                             }
-                            Err(error) => {
-                                tracing::error!(
-                                    %error,
+
+                            let playable_frame =
+                                frame_ready && read_state(&playback_state).loaded;
+
+                            if !initial_surface_logged {
+                                initial_surface_logged = true;
+                                tracing::info!(
                                     width = size.width,
                                     height = size.height,
-                                    "MPV frame rendering failed"
+                                    texture_id = texture.texture_id().get(),
+                                    "initial MPV video surface submitted to Slint"
                                 );
                             }
+                            let load_started_at = playable_frame
+                                .then(|| lock_session(&session).load_requested_at)
+                                .flatten();
+                            if load_started_at.is_some()
+                                && load_started_at != last_reported_load
+                            {
+                                last_reported_load = load_started_at;
+                                tracing::info!(
+                                    width = size.width,
+                                    height = size.height,
+                                    texture_id = texture.texture_id().get(),
+                                    load_to_first_frame_ms = load_started_at
+                                        .map(|started_at| started_at.elapsed().as_millis()),
+                                    "first post-load MPV video frame submitted to Slint"
+                                );
+                            }
+                        }
+                        Ok(RenderOutcome::NoFrame) => {
+                            tracing::trace!("MPV has no new frame to render");
+                        }
+                        Err(error) => {
+                            tracing::error!(
+                                %error,
+                                width = size.width,
+                                height = size.height,
+                                "MPV frame rendering failed"
+                            );
                         }
                     }
                 }
@@ -4515,13 +4805,13 @@ fn install_renderer(
                         let mut coordinator = lock_shader_coordinator(&shader_coordinator);
                         coordinator.context_torn_down()
                     };
-                    dispatch_shader_update(&controller, &window_weak, shader_update);
+                    dispatch_shader_update(&engine, &window_weak, shader_update);
                     render_target_ready = false;
                     initial_surface_logged = false;
                     last_reported_load = None;
                     last_player_visible = None;
-                    context_initialization_attempted = false;
                     missing_context_logged = false;
+                    engine_error_logged = false;
                     allocated_size = None;
                     pending_size = None;
                 }

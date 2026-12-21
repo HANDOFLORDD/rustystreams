@@ -35,3 +35,68 @@ pub fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Com
     hide_console_window(&mut command);
     command
 }
+
+/// Returns `(working_set_bytes, private_bytes)` for the current process.
+#[cfg(windows)]
+pub fn current_process_memory() -> Option<(u64, u64)> {
+    #[repr(C)]
+    struct ProcessMemoryCountersEx {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+        private_usage: usize,
+    }
+    #[link(name = "psapi")]
+    unsafe extern "system" {
+        fn GetProcessMemoryInfo(
+            process: *mut core::ffi::c_void,
+            counters: *mut ProcessMemoryCountersEx,
+            cb: u32,
+        ) -> i32;
+    }
+    let mut counters = std::mem::MaybeUninit::<ProcessMemoryCountersEx>::zeroed();
+    // SAFETY: `counters` is a valid, correctly sized PROCESS_MEMORY_COUNTERS_EX
+    // buffer and the pseudo handle (-1) always refers to this process.
+    unsafe {
+        let ptr = counters.as_mut_ptr();
+        (*ptr).cb = std::mem::size_of::<ProcessMemoryCountersEx>() as u32;
+        let current = usize::MAX as *mut core::ffi::c_void;
+        if GetProcessMemoryInfo(current, ptr, (*ptr).cb) == 0 {
+            return None;
+        }
+        let counters = counters.assume_init();
+        Some((
+            counters.working_set_size as u64,
+            counters.private_usage as u64,
+        ))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn current_process_memory() -> Option<(u64, u64)> {
+    None
+}
+
+/// Optional memory checkpoints: set `RUSTYSTREAMS_MEM_TRACE=1` to log the
+/// process working set and private bytes at startup milestones. Zero cost when
+/// the environment variable is unset.
+pub fn trace_memory(checkpoint: &str) {
+    if std::env::var_os("RUSTYSTREAMS_MEM_TRACE").is_none() {
+        return;
+    }
+    if let Some((working_set, private)) = current_process_memory() {
+        tracing::info!(
+            checkpoint,
+            working_set_mb = working_set / (1024 * 1024),
+            private_mb = private / (1024 * 1024),
+            "memory trace"
+        );
+    }
+}
