@@ -104,6 +104,10 @@ export component DetailsPage inherits Rectangle {
     callback toggle-season-watched(int);
     callback manual-episode-selected(int, int);
     callback open-addons;
+    callback import-stremio-addons;
+    in property <bool> import-busy: false;
+    in property <string> import-status: "";
+    in property <bool> import-is-error: false;
     callback share-copy(string);
     callback share-social(string, string);
     callback ranking-mode-changed(string);
@@ -551,6 +555,42 @@ export component DetailsPage inherits Rectangle {
                         hover-outline-color: Theme.accent-hover;
                         clicked => { root.open-addons(); }
                     }
+                }
+
+                HorizontalLayout {
+                    alignment: center;
+                    PillButton {
+                        width: 16 * root.unit;
+                        height: 2.9 * root.unit;
+                        unit: root.unit;
+                        label: root.import-busy
+                            ? @tr("Importing...")
+                            : @tr("Import from Stremio");
+                        show-icon: true;
+                        use-svg-icon: true;
+                        icon-source: @image-url("../assets/images/icons/local-import.svg");
+                        icon-size: 1.15 * root.unit;
+                        label-font-size: 0.92 * root.unit;
+                        outlined: true;
+                        enabled: !root.import-busy;
+                        surface-color: Theme.card-background;
+                        hover-color: Theme.primary-accent.with-alpha(0.14);
+                        foreground-color: Theme.primary-foreground;
+                        hover-foreground-color: Theme.primary-foreground;
+                        outline-color: Theme.card-border;
+                        hover-outline-color: Theme.primary-accent;
+                        clicked => { root.import-stremio-addons(); }
+                    }
+                }
+
+                if (root.import-status != "") : Text {
+                    text: root.import-status;
+                    color: root.import-is-error
+                        ? Theme.warning
+                        : Theme.primary-accent;
+                    font-size: 0.85 * root.unit;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
                 }
 
                 if (root.is-series) : Rectangle {

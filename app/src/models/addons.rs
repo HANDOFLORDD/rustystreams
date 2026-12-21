@@ -258,6 +258,123 @@ pub fn setup(
         }
     });
 
+    // Dismiss Stremio import banner
+    ui.on_dismiss_addons_import_status({
+        let ui_weak = ui_weak.clone();
+        move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_addons_import_status("".into());
+                ui.set_addons_import_is_error(false);
+            }
+        }
+    });
+
+    // 1-Click local import from Stremio Desktop / Stremio Web (zero login, zero secrets logged)
+    ui.on_import_stremio_addons({
+        let runtime = runtime.clone();
+        let ui_weak = ui_weak.clone();
+        move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                if ui.get_addons_import_busy() {
+                    return;
+                }
+                ui.set_addons_import_busy(true);
+                ui.set_addons_import_is_error(false);
+                ui.set_addons_import_status("Scanning local Stremio installation...".into());
+            }
+
+            let rt = runtime.clone();
+            let ui_weak = ui_weak.clone();
+            tokio::spawn(async move {
+                let discovered = tokio::task::spawn_blocking(
+                    crate::stremio_import::discover_local_stremio_addons,
+                )
+                .await
+                .ok()
+                .flatten();
+
+                let Some(discovered) = discovered else {
+                    tracing::info!("no local Stremio addon profiles found");
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = ui_weak.upgrade() {
+                            ui.set_addons_import_busy(false);
+                            ui.set_addons_import_is_error(true);
+                            ui.set_addons_import_status(
+                                "No local Stremio addons found. Open Stremio once or paste a manifest URL."
+                                    .into(),
+                            );
+                        }
+                    });
+                    return;
+                };
+
+                let installed = rt
+                    .model()
+                    .map(|m| m.ctx.profile.addons.clone())
+                    .unwrap_or_default();
+                let (mut to_install, fallback_urls, already_installed) =
+                    crate::stremio_import::filter_new_addons(&installed, &discovered);
+
+                // Resolve any manifest URL whose cached JSON needed a fresh fetch.
+                for url in fallback_urls {
+                    if let Ok(request) = http::Request::get(url.as_str()).body(())
+                        && let Ok(manifest) =
+                            DesktopEnv::fetch::<(), stremio_core::types::addon::Manifest>(request)
+                                .await
+                    {
+                        to_install.push(Descriptor {
+                            manifest,
+                            transport_url: url,
+                            flags: Default::default(),
+                        });
+                    }
+                }
+
+                let mut imported_names = Vec::with_capacity(to_install.len());
+                for descriptor in to_install {
+                    imported_names.push(descriptor.manifest.name.clone());
+                    rt.dispatch(RuntimeAction {
+                        field: None,
+                        action: Action::Ctx(ActionCtx::InstallAddon(descriptor)),
+                    });
+                }
+
+                // If the user triggered import from a Details screen, immediately
+                // refresh streams so newly imported addons populate right away.
+                if !imported_names.is_empty()
+                    && let Ok(model) = rt.model()
+                    && let Some(selected) = model.meta_details.selected.clone()
+                {
+                    drop(model);
+                    rt.dispatch(RuntimeAction {
+                        field: Some(AppModelField::MetaDetails),
+                        action: Action::Load(ActionLoad::MetaDetails(selected)),
+                    });
+                }
+
+                let summary = crate::stremio_import::format_import_summary(
+                    &discovered.source_label,
+                    &imported_names,
+                    already_installed,
+                );
+                tracing::info!(
+                    source = %discovered.source_label,
+                    imported = imported_names.len(),
+                    already_installed,
+                    "completed local Stremio addon import"
+                );
+
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = ui_weak.upgrade() {
+                        ui.set_addons_import_busy(false);
+                        ui.set_addons_import_is_error(false);
+                        ui.set_addons_import_status(summary.into());
+                    }
+                });
+            });
+        }
+    });
+
     // Install addon callback
     ui.on_install_addon({
         let runtime = runtime.clone();

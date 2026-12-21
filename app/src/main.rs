@@ -74,6 +74,7 @@ pub mod secure_settings;
 mod shaders;
 mod shortcuts;
 mod single_instance;
+pub mod stremio_import;
 mod taskbar_media;
 mod theme_studio;
 mod thumbnail_preview;

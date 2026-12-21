@@ -426,6 +426,9 @@ export component MainWindow inherits Window {
     in-out property <string> addons-community-owner-pin: "";
     in-out property <string> addons-search-query: "";
     in-out property <bool> addons-has-next-page: false;
+    in-out property <bool> addons-import-busy: false;
+    in-out property <string> addons-import-status: "";
+    in-out property <bool> addons-import-is-error: false;
     in-out property <length> addons-scroll-y: 0px;
     in property <bool> addon-details-open: false;
     in-out property <AddonItem> addon-details-addon;
@@ -985,6 +988,8 @@ export component MainWindow inherits Window {
     // Addons page callbacks
     callback install-addon(string);
     callback uninstall-addon(string);
+    callback import-stremio-addons();
+    callback dismiss-addons-import-status();
     callback reorder-addon(int, int);
     callback open-addon-details(string);
     callback close-addon-details();
@@ -1818,6 +1823,9 @@ export component MainWindow inherits Window {
                         community-adult-unlocked <=> addons-community-adult-unlocked;
                         community-owner-pin <=> addons-community-owner-pin;
                         has-next-page: addons-has-next-page;
+                        import-busy: addons-import-busy;
+                        import-status: addons-import-status;
+                        import-is-error: addons-import-is-error;
                         scroll-y <=> addons-scroll-y;
                         search-query: addons-search-query;
                         loading: root.debug-preview-enabled && root.debug-preview-page == 3
@@ -1845,6 +1853,8 @@ export component MainWindow inherits Window {
                             && root.debug-preview-state == "add-addon";
                         install-addon(url) => { install-addon(url); }
                         uninstall-addon(url) => { uninstall-addon(url); }
+                        import-stremio-addons => { import-stremio-addons(); }
+                        dismiss-import-status => { dismiss-addons-import-status(); }
                         reorder-addon(from-index, to-index) => {
                             reorder-addon(from-index, to-index);
                         }
@@ -2333,6 +2343,10 @@ export component MainWindow inherits Window {
                 details-manual-episode-selected(season, episode);
             }
             open-addons => { root.tab-changed(3); }
+            import-busy: addons-import-busy;
+            import-status: addons-import-status;
+            import-is-error: addons-import-is-error;
+            import-stremio-addons => { import-stremio-addons(); }
             share-copy(url) => { details-share-copy(url); }
             share-social(platform, url) => { details-share-social(platform, url); }
             ranking-mode-changed(mode) => { details-ranking-mode-changed(mode); }

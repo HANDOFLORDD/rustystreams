@@ -266,8 +266,13 @@ export component AddonsPage inherits Rectangle {
     in-out property <int> community-page: 1;
     in property <bool> loading: false;
     in property <bool> has-next-page: false;
+    in property <bool> import-busy: false;
+    in property <string> import-status: "";
+    in property <bool> import-is-error: false;
     callback install-addon(string);
     callback uninstall-addon(string);
+    callback import-stremio-addons;
+    callback dismiss-import-status;
     callback reorder-addon(int, int);
     callback open-addon-details(string);
     callback close-addon-details;
@@ -455,6 +460,29 @@ export component AddonsPage inherits Rectangle {
                 Rectangle { horizontal-stretch: 1; }
 
                 PillButton {
+                    width: 13.5 * root.unit;
+                    height: 3 * root.unit;
+                    unit: root.unit;
+                    label: root.import-busy
+                        ? @tr("Importing...")
+                        : @tr("Import from Stremio");
+                    show-icon: true;
+                    use-svg-icon: true;
+                    icon-source: @image-url("../assets/images/icons/local-import.svg");
+                    icon-size: 1.2 * root.unit;
+                    label-font-size: 0.95 * root.unit;
+                    outlined: true;
+                    enabled: !root.import-busy;
+                    surface-color: Theme.card-background;
+                    hover-color: Theme.primary-accent.with-alpha(0.14);
+                    foreground-color: Theme.primary-foreground;
+                    hover-foreground-color: Theme.primary-foreground;
+                    outline-color: Theme.primary-accent.with-alpha(0.65);
+                    hover-outline-color: Theme.primary-accent;
+                    clicked => { root.import-stremio-addons(); }
+                }
+
+                PillButton {
                     width: 10.5 * root.unit;
                     height: 3 * root.unit;
                     unit: root.unit;
@@ -488,7 +516,73 @@ export component AddonsPage inherits Rectangle {
             }
         }
 
+        if (root.import-status != "") : Rectangle {
+            height: 3.4 * root.unit;
+            background: transparent;
 
+            Rectangle {
+                x: 1.5 * root.unit;
+                y: 0px;
+                width: max(0px, parent.width - 3 * root.unit);
+                height: 2.9 * root.unit;
+                border-radius: Theme.border-radius;
+                background: root.import-is-error
+                    ? Theme.warning.with-alpha(0.12)
+                    : Theme.primary-accent.with-alpha(0.12);
+                border-width: 1px;
+                border-color: root.import-is-error
+                    ? Theme.warning.with-alpha(0.45)
+                    : Theme.primary-accent.with-alpha(0.45);
+
+                HorizontalLayout {
+                    width: parent.width;
+                    height: parent.height;
+                    padding-left: 1 * root.unit;
+                    padding-right: 0.75 * root.unit;
+                    spacing: 0.75 * root.unit;
+                    alignment: space-between;
+
+                    HorizontalLayout {
+                        spacing: 0.65 * root.unit;
+                        alignment: start;
+
+                        Image {
+                            width: 1.25 * root.unit;
+                            height: 1.25 * root.unit;
+                            y: (parent.height - self.height) / 2;
+                            source: root.import-is-error
+                                ? @image-url("../assets/images/icons/warning.svg")
+                                : @image-url("../assets/images/icons/checkmark.svg");
+                            colorize: root.import-is-error
+                                ? Theme.warning
+                                : Theme.primary-accent;
+                            image-fit: contain;
+                        }
+
+                        Text {
+                            text: root.import-status;
+                            color: Theme.primary-foreground;
+                            font-size: 0.92 * root.unit;
+                            font-weight: 500;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+
+                    IconAction {
+                        width: 2.2 * root.unit;
+                        height: 2.2 * root.unit;
+                        y: (parent.height - self.height) / 2;
+                        unit: root.unit;
+                        icon-source: @image-url("../assets/images/icons/close.svg");
+                        icon-size: 1 * root.unit;
+                        label: @tr("Dismiss");
+                        surface-color: transparent;
+                        clicked => { root.dismiss-import-status(); }
+                    }
+                }
+            }
+        }
 
         if (root.loading || (root.active-filter == "Stremio Addons" && root.community-loading)) : ScrollView {
             vertical-stretch: 1;
