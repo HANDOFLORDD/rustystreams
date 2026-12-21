@@ -26,18 +26,18 @@ component PlayerIconButton inherits IconAction {
     in property <bool> disabled: false;
     in property <string> tooltip: "";
 
-    width: 64px;
-    height: 64px;
+    width: 56px;
+    height: 56px;
     unit: 16px;
-    icon-size: 35px;
-    border-radius: Theme.border-radius;
+    icon-size: 28px;
+    border-radius: 14px;
     enabled: !root.disabled;
     label: root.tooltip;
     surface-color: transparent;
-    hover-color: Theme.overlay-hover;
-    active-color: Theme.overlay-pressed;
+    hover-color: #ffffff18;
+    active-color: Theme.primary-accent.with-alpha(0.18);
     foreground-color: Theme.text-primary;
-    active-foreground-color: Theme.accent;
+    active-foreground-color: Theme.primary-accent;
 }
 
 component TrackItem inherits ButtonSurface {
@@ -93,7 +93,7 @@ component TrackItem inherits ButtonSurface {
         width: 8px;
         height: 8px;
         border-radius: 4px;
-        background: Theme.secondary-accent;
+        background: Theme.primary-accent;
     }
 }
 
@@ -131,27 +131,31 @@ component PlayerSideDrawerButton inherits ButtonSurface {
     in property <bool> drawer-open: false;
 
     width: 120px;
-    height: 200px;
+    height: 184px;
     border-radius: self.height / 2;
     focus-outline-size: 0px;
-    background: Theme.modal-background;
+    border-width: 1px;
+    border-color: root.has-hover ? Theme.primary-accent.with-alpha(0.55) : Theme.card-border;
+    background: root.has-hover ? Theme.card-background.with-alpha(0.95) : Theme.modal-background.with-alpha(0.84);
     drop-shadow-blur: 10px;
     drop-shadow-color: Theme.scrim;
     accessible-name: root.drawer-open
         ? @tr("Close media details")
         : @tr("Open media details");
 
+    animate border-color, background { duration: Theme.motion-fast; }
+
     Image {
-        x: 8px;
+        x: 10px;
         y: (parent.height - self.height) / 2;
-        width: 40px;
-        height: 40px;
+        width: 34px;
+        height: 34px;
         source: root.drawer-open
             ? @image-url("../assets/images/icons/chevron-forward.svg")
             : @image-url("../assets/images/icons/chevron-back.svg");
-        colorize: Theme.primary-foreground;
+        colorize: root.has-hover || root.has-focus ? Theme.primary-accent : Theme.primary-foreground;
         image-fit: contain;
-        opacity: root.has-hover || root.has-focus ? 1 : 0.6;
+        opacity: root.has-hover || root.has-focus ? 1 : 0.72;
 
         animate opacity { duration: Theme.motion-panel; easing: ease-in-out; }
     }
@@ -817,7 +821,7 @@ export component PlayerPage inherits Rectangle {
             Image {
                 width: 100%;
                 height: 100%;
-                source: @image-url("../assets/images/stremio_symbol.png");
+                source: @image-url("../assets/images/rustystreams_symbol.png");
                 image-fit: contain;
                 opacity: 0.2;
             }
@@ -831,7 +835,7 @@ export component PlayerPage inherits Rectangle {
                 Image {
                     width: buffer-mark.width;
                     height: buffer-mark.height;
-                    source: @image-url("../assets/images/stremio_symbol.png");
+                    source: @image-url("../assets/images/rustystreams_symbol.png");
                     image-fit: contain;
                 }
             }
@@ -845,7 +849,7 @@ export component PlayerPage inherits Rectangle {
         y: 0px;
         width: 100%;
         height: 128px;
-        background: @linear-gradient(180deg, Theme.scrim.with-alpha(0.35) 0%, Theme.scrim.with-alpha(0) 100%);
+        background: @linear-gradient(180deg, #000000cc 0%, #0000004d 52%, #00000000 100%);
         z: 150;
 
         PlayerIconButton {
@@ -877,19 +881,19 @@ export component PlayerPage inherits Rectangle {
             }
 
             if (active-shader-preset > 0) : Rectangle {
-                height: 22px;
-                background: Theme.accent.with-alpha(0.9);
+                height: 24px;
+                background: Theme.primary-accent;
                 border-radius: Theme.compact-radius;
                 y: (parent.height - self.height) / 2;
 
                 HorizontalLayout {
-                    padding-left: 8px;
-                    padding-right: 8px;
+                    padding-left: 9px;
+                    padding-right: 9px;
                     alignment: center;
 
                     Text {
                         text: active-shader-preset == 7 ? "FSR" : "4K HDR";
-                        color: Theme.surface-light;
+                        color: Theme.secondary-foreground;
                         font-size: 12px;
                         font-weight: 700;
                         vertical-alignment: center;
@@ -1181,24 +1185,24 @@ export component PlayerPage inherits Rectangle {
         }
     }
 
-    // Official web control-bar geometry: a 10rem fade, a 2.5rem seek row and
-    // a 4rem button row with 2rem page gutters. Explicit anchors keep the
-    // timeline and right-side controls full-width on every Slint renderer.
+    // Clean open edge-to-edge cinema control bar matching Stremio's exact
+    // layout & ergonomics with RustyStreams' Obsidian Forge precision polish.
     if (controls-visible && !pip-active) : Rectangle {
-        y: parent.height - 160px;
+        y: parent.height - 156px;
         width: 100%;
-        height: 160px;
-        background: @linear-gradient(0deg, Theme.scrim.with-alpha(0.35) 0%, Theme.scrim.with-alpha(0.18) 45%, Theme.scrim.with-alpha(0) 100%);
+        height: 156px;
+        background: @linear-gradient(0deg, #000000dc 0%, #00000066 52%, #00000000 100%);
         z: 150;
 
         Text {
             x: 32px;
             y: 48px;
             width: 88px;
-            height: 40px;
+            height: 36px;
             text: elapsed-time-str;
             color: Theme.primary-foreground;
-            font-size: 17px;
+            font-size: 14px;
+            font-weight: 500;
             horizontal-alignment: center;
             vertical-alignment: center;
         }
@@ -1207,7 +1211,7 @@ export component PlayerPage inherits Rectangle {
             x: 120px;
             y: 48px;
             width: max(40px, parent.width - 240px);
-            height: 40px;
+            height: 36px;
             unit: 16px;
             minimum: 0;
             maximum: 1;
@@ -1215,16 +1219,16 @@ export component PlayerPage inherits Rectangle {
             value: progress;
             buffered: buffered-percent / 100;
             track-inset: 10px;
-            track-size: 6px;
-            thumb-size: 19px;
-            hover-thumb-size: 23px;
+            track-size: 4px;
+            thumb-size: 14px;
+            hover-thumb-size: 18px;
             track-color: Theme.primary-foreground;
-            track-opacity: 0.3;
-            buffered-color: Theme.primary-foreground.with-alpha(0.5);
-            progress-color: Theme.accent;
-            thumb-color: Theme.accent;
-            thumb-border-width: 4px;
-            thumb-border-color: Theme.primary-accent.with-alpha(0.6);
+            track-opacity: 0.24;
+            buffered-color: Theme.primary-foreground.with-alpha(0.42);
+            progress-color: Theme.primary-accent;
+            thumb-color: Theme.primary-accent;
+            thumb-border-width: 3px;
+            thumb-border-color: Theme.primary-accent.with-alpha(0.38);
             completed(value) => { root.seek(value); }
             hover-position-changed(val) => { root.seek-hover(val); }
             hover-left => { root.seek-leave(); }
@@ -1309,10 +1313,11 @@ export component PlayerPage inherits Rectangle {
             x: parent.width - 120px;
             y: 48px;
             width: 88px;
-            height: 40px;
+            height: 36px;
             text: total-time-str;
-            color: Theme.primary-foreground;
-            font-size: 17px;
+            color: Theme.text-secondary;
+            font-size: 14px;
+            font-weight: 500;
             horizontal-alignment: center;
             vertical-alignment: center;
         }
@@ -1321,8 +1326,8 @@ export component PlayerPage inherits Rectangle {
         HorizontalLayout {
             x: 32px;
             y: 88px;
-            width: (is-series ? 200px : 132px) + (root.width > 900px ? 164px : 0px);
-            height: 64px;
+            width: (is-series ? 180px : 120px) + (root.width > 900px ? 156px : 0px);
+            height: 56px;
             spacing: 4px;
             alignment: start;
 
@@ -1354,31 +1359,33 @@ export component PlayerPage inherits Rectangle {
             }
 
             if (root.width > 900px) : Slider {
-                width: 160px;
-                height: 64px;
+                width: 152px;
+                height: 56px;
                 unit: 16px;
                 minimum: 0;
                 maximum: 2;
                 step: 0.01;
                 value: muted ? 0.0 : volume;
+                audio-boost: true;
                 track-inset: 8px;
-                track-size: 6px;
-                thumb-size: 16px;
+                track-size: 4px;
+                thumb-size: 13px;
+                hover-thumb-size: 15px;
                 track-color: Theme.primary-foreground;
-                track-opacity: 0.2;
+                track-opacity: 0.22;
                 buffered-color: transparent;
                 progress-color: Theme.primary-accent;
-                thumb-color: Theme.primary-accent;
+                thumb-color: Theme.primary-foreground;
                 changed(value) => { change-volume(value); }
             }
         }
 
         // Menus and display controls are independently anchored to the right.
         HorizontalLayout {
-            width: is-series ? 608px : 540px;
+            width: is-series ? 544px : 484px;
             x: parent.width - self.width - 32px;
             y: 88px;
-            height: 64px;
+            height: 56px;
             spacing: 4px;
             alignment: end;
 
@@ -1706,7 +1713,8 @@ export component PlayerPage inherits Rectangle {
         );
         background: Theme.modal-background;
         border-radius: Theme.border-radius;
-        border-width: 0px;
+        border-width: 1px;
+        border-color: Theme.card-border;
         drop-shadow-offset-y: 22px;
         drop-shadow-blur: 43px;
         drop-shadow-color: Theme.background-dark-40;
@@ -1860,7 +1868,8 @@ export component PlayerPage inherits Rectangle {
         focus-content-requested: root.pending-submenu-focus == "streams";
         background: Theme.modal-background;
         border-radius: Theme.border-radius;
-        border-width: 0px;
+        border-width: 1px;
+        border-color: Theme.card-border;
         drop-shadow-offset-y: 22px;
         drop-shadow-blur: 43px;
         drop-shadow-color: Theme.background-dark-40;
@@ -1945,7 +1954,8 @@ export component PlayerPage inherits Rectangle {
         focus-content-requested: root.pending-submenu-focus == "tools";
         background: Theme.modal-background;
         border-radius: Theme.border-radius;
-        border-width: 0px;
+        border-width: 1px;
+        border-color: Theme.card-border;
         drop-shadow-offset-y: 22px;
         drop-shadow-blur: 43px;
         drop-shadow-color: Theme.background-dark-40;

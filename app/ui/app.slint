@@ -1283,7 +1283,7 @@ export component MainWindow inherits Window {
                         height: Theme.horizontal-nav-bar-size;
                         
                         Image {
-                            source: @image-url("assets/images/stremio-logo.svg");
+                            source: @image-url("assets/images/rustystreams-logo.svg");
                             width: 2.5 * root.ui-unit;
                             height: 2.5 * root.ui-unit;
                             x: (parent.width - self.width) / 2;
@@ -1434,6 +1434,8 @@ export component MainWindow inherits Window {
                     height: layout.preferred-height;
                     border-radius: 0.75 * root.ui-unit;
                     background: Theme.modal-background;
+                    border-width: 1px;
+                    border-color: Theme.card-border;
                     clip: true;
                     z: 200;
 

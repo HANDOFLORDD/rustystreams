@@ -7,39 +7,55 @@ component BrandHeader inherits Rectangle {
     in property <length> unit: 16px;
     in property <bool> left-aligned: false;
 
-    height: 13.9 * root.unit;
+    height: 13.4 * root.unit;
     background: transparent;
 
-    Image {
-        x: root.left-aligned ? 0px : (parent.width - self.width) / 2;
-        y: 0px;
-        width: 17.18 * root.unit;
-        height: 5 * root.unit;
-        source: @image-url("../assets/images/logo.png");
-        image-fit: contain;
-        opacity: 0.9;
+    HorizontalLayout {
+        x: 0px;
+        y: 0.4 * root.unit;
+        width: parent.width;
+        height: 4.5 * root.unit;
+        spacing: 0.9 * root.unit;
+        alignment: root.left-aligned ? start : center;
+
+        Image {
+            width: 3.6 * root.unit;
+            height: 3.6 * root.unit;
+            y: (parent.height - self.height) / 2;
+            source: @image-url("../assets/images/app_icon.png");
+            image-fit: contain;
+        }
+
+        Text {
+            text: "RustyStreams";
+            color: #f4f4f6;
+            font-size: 2.45 * root.unit;
+            font-weight: 700;
+            letter-spacing: -0.03 * root.unit;
+            vertical-alignment: center;
+        }
     }
 
     Text {
         x: 0px;
-        y: 8 * root.unit;
+        y: 7.4 * root.unit;
         width: parent.width;
-        height: 3.6 * root.unit;
+        height: 3.4 * root.unit;
         text: @tr("WEBSITE_FREEDOM_TO_STREAM" => "Freedom to Stream");
-        color: #ffffff;
-        font-size: 3 * root.unit;
+        color: #f4f4f6;
+        font-size: 2.6 * root.unit;
         font-weight: 600;
         horizontal-alignment: root.left-aligned ? left : center;
     }
 
     Text {
         x: 0px;
-        y: 12.1 * root.unit;
+        y: 11.2 * root.unit;
         width: parent.width;
         height: 1.8 * root.unit;
         text: @tr("All the video content you enjoy in one place");
-        color: #ffffff99;
-        font-size: 1.5 * root.unit;
+        color: #f4f4f699;
+        font-size: 1.3 * root.unit;
         font-weight: 400;
         horizontal-alignment: root.left-aligned ? left : center;
     }
@@ -68,9 +84,9 @@ component FormSection inherits VerticalLayout {
         unit: root.unit;
         height: 3.2 * root.unit;
         border-radius: 0.75 * root.unit;
-        surface-color: #ffffff14;
-        focus-color: #ffffff40;
-        text-color: #ffffff;
+        surface-color: #101014d9;
+        focus-color: Theme.primary-accent;
+        text-color: #f4f4f6;
         text <=> root.email;
         placeholder-text: @tr("EMAIL" => "Email");
         accepted => { password-input.focus-input(); }
@@ -81,9 +97,9 @@ component FormSection inherits VerticalLayout {
         unit: root.unit;
         height: 3.2 * root.unit;
         border-radius: 0.75 * root.unit;
-        surface-color: #ffffff14;
-        focus-color: #ffffff40;
-        text-color: #ffffff;
+        surface-color: #101014d9;
+        focus-color: Theme.primary-accent;
+        text-color: #f4f4f6;
         text <=> root.password;
         placeholder-text: @tr("Password");
         input-type: InputType.password;
@@ -99,9 +115,9 @@ component FormSection inherits VerticalLayout {
         unit: root.unit;
         height: 3.2 * root.unit;
         border-radius: 0.75 * root.unit;
-        surface-color: #ffffff14;
-        focus-color: #ffffff40;
-        text-color: #ffffff;
+        surface-color: #101014d9;
+        focus-color: Theme.primary-accent;
+        text-color: #f4f4f6;
         text <=> root.confirm-password;
         placeholder-text: @tr("Confirm password");
         input-type: InputType.password;
@@ -172,12 +188,13 @@ component FormSection inherits VerticalLayout {
         height: 4 * root.unit;
         label: root.register-mode ? @tr("Sign up") : @tr("Log in");
         enabled: !root.loading;
-        outlined: true;
-        surface-color: transparent;
-        hover-color: #ffffff;
-        foreground-color: #ffffff;
-        hover-foreground-color: #0c0b11;
-        outline-color: #ffffff40;
+        primary: true;
+        surface-color: Theme.primary-accent;
+        hover-color: Theme.accent-hover;
+        foreground-color: Theme.secondary-foreground;
+        hover-foreground-color: Theme.secondary-foreground;
+        outline-color: Theme.primary-accent;
+        hover-outline-color: Theme.accent-hover;
         clicked => { root.submit(); }
     }
 }
@@ -237,11 +254,11 @@ component OptionsSection inherits VerticalLayout {
         label: root.register-mode ? @tr("Log in") : @tr("Sign up with email");
         enabled: !root.loading;
         outlined: true;
-        surface-color: transparent;
-        hover-color: #ffffff;
-        foreground-color: #ffffff;
-        hover-foreground-color: #0c0b11;
-        outline-color: #ffffff40;
+        surface-color: #10101499;
+        hover-color: #f4f4f6;
+        foreground-color: #f4f4f6;
+        hover-foreground-color: Theme.secondary-foreground;
+        outline-color: #ffffff2e;
         clicked => { root.toggle-mode(); }
     }
 
@@ -251,11 +268,11 @@ component OptionsSection inherits VerticalLayout {
         label: @tr("Guest login");
         enabled: !root.loading;
         outlined: true;
-        surface-color: transparent;
-        hover-color: #ffffff;
-        foreground-color: #ffffff;
-        hover-foreground-color: #0c0b11;
-        outline-color: #ffffff40;
+        surface-color: #10101499;
+        hover-color: #f4f4f6;
+        foreground-color: #f4f4f6;
+        hover-foreground-color: Theme.secondary-foreground;
+        outline-color: #ffffff2e;
         clicked => { root.guest-login(); }
     }
 }

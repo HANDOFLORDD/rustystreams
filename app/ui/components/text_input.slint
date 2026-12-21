@@ -80,8 +80,8 @@ export component NativeTextField inherits Rectangle {
 
     height: 3.5 * root.unit;
     border-radius: Theme.border-radius;
-    border-width: field.has-focus ? Theme.focus-outline-size : 0px;
-    border-color: root.focus-color;
+    border-width: field.has-focus ? Theme.focus-outline-size : 1px;
+    border-color: field.has-focus ? root.focus-color : Theme.card-border;
     background: root.surface-color;
     opacity: root.enabled ? 1 : 0.5;
 
@@ -116,8 +116,8 @@ export component SearchBar inherits Rectangle {
 
     height: 3 * root.unit;
     border-radius: root.height / 2;
-    border-width: Theme.focus-outline-size;
-    border-color: root.has-focus ? Theme.primary-foreground : transparent;
+    border-width: root.has-focus ? Theme.focus-outline-size : 1px;
+    border-color: root.has-focus ? Theme.primary-accent : Theme.card-border;
     background: Theme.overlay-color;
 
     TouchArea {
@@ -172,7 +172,11 @@ export component SearchField inherits Rectangle {
 
     height: 3.25 * root.unit;
     border-radius: root.height / 2;
+    border-width: root.has-focus ? 1.5px : 1px;
+    border-color: root.has-focus ? Theme.primary-accent : Theme.card-border;
     background: root.surface-color;
+
+    animate border-color { duration: Theme.motion-fast; }
 
     focus-area := TouchArea {
         x: 0px;

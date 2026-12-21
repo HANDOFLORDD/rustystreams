@@ -166,15 +166,15 @@ export component MediaCard inherits Rectangle {
         }
     }
 
-    // CSS box-shadow equivalent: hollow 0.2rem stroke outline around the poster.
+    // Signature RustyStreams hover/focus rim around the poster.
     if (root.highlighted) : Rectangle {
-        x: root.unit - 0.2 * root.unit;
-        y: root.unit - 0.2 * root.unit;
-        width: root.poster-width + 0.4 * root.unit;
-        height: root.poster-height + 0.4 * root.unit;
-        border-radius: Theme.border-radius + 0.2 * root.unit;
-        border-width: 0.2 * root.unit;
-        border-color: Theme.primary-foreground;
+        x: root.unit - 2px;
+        y: root.unit - 2px;
+        width: root.poster-width + 4px;
+        height: root.poster-height + 4px;
+        border-radius: Theme.border-radius + 2px;
+        border-width: 2px;
+        border-color: Theme.primary-accent;
         background: transparent;
     }
 
@@ -183,7 +183,9 @@ export component MediaCard inherits Rectangle {
         y: root.unit;
         width: root.poster-width;
         height: root.poster-height;
-        background: Theme.overlay-color;
+        background: Theme.card-background;
+        border-width: 1px;
+        border-color: Theme.card-border;
         border-radius: Theme.border-radius;
         clip: true;
 
@@ -209,9 +211,9 @@ export component MediaCard inherits Rectangle {
             width: parent.width;
             height: parent.height;
             image-fit: cover;
-            opacity: 0.9;
+            opacity: 1.0;
             transform-origin: { x: self.width / 2, y: self.height / 2 };
-            transform-scale: root.highlighted && root.enable-hover-scale ? 105% : 100%;
+            transform-scale: root.highlighted && root.enable-hover-scale ? 104% : 100%;
             // Render-only scaling keeps the repeated card geometry stable.
             animate transform-scale { duration: Theme.motion-fast; easing: ease-out; }
         }

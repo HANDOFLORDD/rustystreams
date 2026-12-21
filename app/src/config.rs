@@ -108,46 +108,46 @@ impl Default for ThemeConfig {
         Self {
             active_preset_idx: 0,
             font_family: "Plus Jakarta Sans".to_string(),
-            background: "#0c0b11".to_string(),
-            secondary_background: "#1a173e".to_string(),
-            sidebar_background: "#0f0d2099".to_string(),
-            modal_background: "#0f0d20".to_string(),
-            drawer_background: "#00000066".to_string(),
-            control_background: "#ffffff0d".to_string(),
-            overlay: "#ffffff0d".to_string(),
-            overlay_hover: "#ffffff14".to_string(),
-            overlay_pressed: "#ffffff20".to_string(),
+            background: "#050507".to_string(),
+            secondary_background: "#0b0a0e".to_string(),
+            sidebar_background: "#08080be6".to_string(),
+            modal_background: "#101014".to_string(),
+            drawer_background: "#08080be6".to_string(),
+            control_background: "#ffffff0e".to_string(),
+            overlay: "#ffffff0e".to_string(),
+            overlay_hover: "#ffffff16".to_string(),
+            overlay_pressed: "#ffffff24".to_string(),
             divider: "#ffffff14".to_string(),
-            scrim: "#00000066".to_string(),
-            accent: "#7b5bf5".to_string(),
-            accent_hover: "#9275f7".to_string(),
-            success: "#22b365".to_string(),
-            warning: "#f6c700".to_string(),
-            info: "#1245a6".to_string(),
-            danger: "#dc2626".to_string(),
-            focus: "#ffffffe6".to_string(),
-            title_bar: "#15122b".to_string(),
-            card_background: "#151320".to_string(),
-            card_border: "#201e2f".to_string(),
-            text_primary: "#ffffffe6".to_string(),
-            text_secondary: "#ffffff99".to_string(),
-            text_muted: "#ffffff66".to_string(),
-            skeleton_base: "#1a1828".to_string(),
-            skeleton_shimmer: "#2a2838".to_string(),
+            scrim: "#00000099".to_string(),
+            accent: "#f97316".to_string(),
+            accent_hover: "#fb923c".to_string(),
+            success: "#22c55e".to_string(),
+            warning: "#f59e0b".to_string(),
+            info: "#38bdf8".to_string(),
+            danger: "#ef4444".to_string(),
+            focus: "#f97316".to_string(),
+            title_bar: "#08080b".to_string(),
+            card_background: "#101014".to_string(),
+            card_border: "#1f1f26".to_string(),
+            text_primary: "#f4f4f6".to_string(),
+            text_secondary: "#f4f4f6a6".to_string(),
+            text_muted: "#f4f4f66b".to_string(),
+            skeleton_base: "#14141a".to_string(),
+            skeleton_shimmer: "#22222c".to_string(),
             saved_colors: [
-                "#10b981", "#3b82f6", "#6366f1", "#8b5cf6", "#d946ef", "#f43f5e", "#ef4444",
-                "#f97316", "#7b5bf5",
+                "#f97316", "#fb923c", "#ffffff", "#22c55e", "#38bdf8", "#f59e0b", "#ef4444",
+                "#a855f7", "#7b5bf5",
             ]
             .iter()
             .map(|hex| hex.to_string())
             .collect(),
             saved_gradients: vec![
+                saved_gradient(145.0, "#050507", "#0b0a0e"),
+                saved_gradient(135.0, "#f97316", "#431407"),
+                saved_gradient(145.0, "#000000", "#0a0a0c"),
                 saved_gradient(135.0, "#7b5bf5", "#1a173e"),
                 saved_gradient(135.0, "#3b82f6", "#1c2541"),
                 saved_gradient(135.0, "#10b981", "#047857"),
-                saved_gradient(135.0, "#f43f5e", "#881337"),
-                saved_gradient(135.0, "#a855f7", "#121212"),
-                saved_gradient(135.0, "#f97316", "#431407"),
             ],
         }
     }
@@ -156,7 +156,7 @@ impl Default for ThemeConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            config_version: 3,
+            config_version: 4,
             server_url: "http://127.0.0.1:11470".to_string(),
             active_tab: 0,
             auto_launch_player: true,
@@ -219,6 +219,19 @@ impl AppConfig {
                 self.hover_trailer_preview_delay_ms = DEFAULT_HOVER_PREVIEW_DELAY_MS;
             }
             self.config_version = 3;
+        }
+        if self.config_version < 4 {
+            // Upgrade an untouched legacy Stremio-purple default palette to
+            // RustyStreams' Obsidian Forge default while preserving any
+            // user-customized palette.
+            let legacy_purple_default = self.theme.background.eq_ignore_ascii_case("#0c0b11")
+                && self.theme.secondary_background.eq_ignore_ascii_case("#1a173e")
+                && self.theme.accent.eq_ignore_ascii_case("#7b5bf5")
+                && self.theme.card_background.eq_ignore_ascii_case("#151320");
+            if legacy_purple_default {
+                self.theme = ThemeConfig::default();
+            }
+            self.config_version = 4;
         }
         self.config_version != original_version
     }
@@ -370,10 +383,11 @@ mod tests {
         let mut config = legacy_config();
 
         assert!(config.migrate());
-        assert_eq!(config.config_version, 3);
-        assert_eq!(config.theme.background, "#0c0b11");
-        assert_eq!(config.theme.secondary_background, "#1a173e");
-        assert_eq!(config.theme.success, "#22b365");
+        assert_eq!(config.config_version, 4);
+        assert_eq!(config.theme.background, "#050507");
+        assert_eq!(config.theme.secondary_background, "#0b0a0e");
+        assert_eq!(config.theme.accent, "#f97316");
+        assert_eq!(config.theme.success, "#22c55e");
     }
 
     #[test]
@@ -382,7 +396,7 @@ mod tests {
         config.theme.accent = "#ff3366".to_string();
 
         assert!(config.migrate());
-        assert_eq!(config.config_version, 3);
+        assert_eq!(config.config_version, 4);
         assert_eq!(config.theme.background, "#08070d");
         assert_eq!(config.theme.accent, "#ff3366");
     }
@@ -398,7 +412,7 @@ mod tests {
         };
 
         assert!(config.migrate());
-        assert_eq!(config.config_version, 3);
+        assert_eq!(config.config_version, 4);
         assert_eq!(
             config.hover_trailer_preview_delay_ms,
             DEFAULT_HOVER_PREVIEW_DELAY_MS
@@ -443,8 +457,8 @@ mod tests {
 
         assert_eq!(config.theme.background, "#111111");
         assert_eq!(config.theme.accent, "#abcdef");
-        assert_eq!(config.theme.drawer_background, "#00000066");
-        assert_eq!(config.theme.text_muted, "#ffffff66");
+        assert_eq!(config.theme.drawer_background, "#08080be6");
+        assert_eq!(config.theme.text_muted, "#f4f4f66b");
     }
 
     #[test]

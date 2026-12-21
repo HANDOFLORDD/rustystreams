@@ -433,23 +433,38 @@ fn apply_theme(ui: &MainWindow, config: &config::AppConfig) {
     set_color!(&config.theme.secondary_background, set_secondary_background);
     set_color!(&config.theme.sidebar_background, set_sidebar_background);
     set_color!(&config.theme.modal_background, set_modal_background);
+    set_color!(&config.theme.modal_background, set_modal_color);
     set_color!(&config.theme.drawer_background, set_drawer_background);
     set_color!(&config.theme.control_background, set_control_background);
     set_color!(&config.theme.overlay, set_overlay);
+    set_color!(&config.theme.overlay, set_overlay_color);
     set_color!(&config.theme.overlay_hover, set_overlay_hover);
     set_color!(&config.theme.overlay_pressed, set_overlay_pressed);
     set_color!(&config.theme.divider, set_divider);
     set_color!(&config.theme.scrim, set_scrim);
-    set_color!(&config.theme.accent, set_accent);
+    if let Some(accent) = config::parse_color(&config.theme.accent) {
+        theme.set_primary_accent(accent);
+        theme.set_accent(accent);
+        theme.set_outer_glow_color(slint::Color::from_argb_u8(
+            0x44,
+            accent.red(),
+            accent.green(),
+            accent.blue(),
+        ));
+    }
     set_color!(&config.theme.accent_hover, set_accent_hover);
+    set_color!(&config.theme.success, set_secondary_accent);
     set_color!(&config.theme.success, set_success);
+    set_color!(&config.theme.warning, set_tertiary_accent);
     set_color!(&config.theme.warning, set_warning);
+    set_color!(&config.theme.info, set_quaternary_accent);
     set_color!(&config.theme.info, set_info);
     set_color!(&config.theme.danger, set_danger);
     set_color!(&config.theme.focus, set_focus);
     set_color!(&config.theme.title_bar, set_title_bar);
     set_color!(&config.theme.card_background, set_card_background);
     set_color!(&config.theme.card_border, set_card_border);
+    set_color!(&config.theme.text_primary, set_primary_foreground);
     set_color!(&config.theme.text_primary, set_text_primary);
     set_color!(&config.theme.text_secondary, set_text_secondary);
     set_color!(&config.theme.text_muted, set_text_muted);

@@ -107,15 +107,15 @@ export global ColorUtils {
     // side, and the host is where they get persisted anyway. The values below
     // are the fallback shown when nothing has been loaded yet.
     in-out property <[color]> saved-colors: [
-        #10b981, #3b82f6, #6366f1, #8b5cf6, #d946ef, #f43f5e, #ef4444, #f97316, #7b5bf5,
+        #f97316, #fb923c, #ffffff, #22c55e, #38bdf8, #f59e0b, #ef4444, #a855f7, #7b5bf5,
     ];
     in-out property <[SavedGradient]> saved-gradients: [
+        { angle: 145deg, start: #050507, end: #0b0a0e },
+        { angle: 135deg, start: #f97316, end: #431407 },
+        { angle: 145deg, start: #000000, end: #0a0a0c },
         { angle: 135deg, start: #7b5bf5, end: #1a173e },
         { angle: 135deg, start: #3b82f6, end: #1c2541 },
         { angle: 135deg, start: #10b981, end: #047857 },
-        { angle: 135deg, start: #f43f5e, end: #881337 },
-        { angle: 135deg, start: #a855f7, end: #121212 },
-        { angle: 135deg, start: #f97316, end: #431407 },
     ];
 
     callback save-color(color);

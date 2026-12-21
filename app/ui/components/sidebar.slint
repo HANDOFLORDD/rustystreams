@@ -16,9 +16,21 @@ export component NavTabButton inherits Rectangle {
     width: root.item-size;
     height: root.selected || button.has-hover ? root.item-size : 3.8 * root.unit;
     border-radius: Theme.border-radius;
-    background: button.has-hover ? Theme.overlay-color : transparent;
+    background: root.selected
+        ? Theme.primary-accent.with-alpha(0.14)
+        : (button.has-hover ? Theme.overlay-color : transparent);
 
     animate background, height { duration: Theme.motion-fast; }
+
+    // Signature RustyStreams left active rail pill.
+    if (root.selected) : Rectangle {
+        x: 0px;
+        y: (parent.height - self.height) / 2;
+        width: 3px;
+        height: 1.9 * root.unit;
+        border-radius: 1.5px;
+        background: Theme.primary-accent;
+    }
 
     button := ButtonSurface {
         width: parent.width;
@@ -88,6 +100,14 @@ export component Sidebar inherits Rectangle {
 
     width: Theme.vertical-nav-bar-size;
     background: transparent;
+
+    Rectangle {
+        x: parent.width - 1px;
+        y: 0px;
+        width: 1px;
+        height: parent.height;
+        background: Theme.divider;
+    }
 
     VerticalLayout {
         width: parent.width;

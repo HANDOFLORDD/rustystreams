@@ -46,8 +46,8 @@ fn apply_windows_caption(window: &winit::window::Window) -> bool {
         return false;
     };
 
-    const CAPTION_COLOR: u32 = colorref(0x15, 0x12, 0x2b);
-    const TEXT_COLOR: u32 = colorref(0xff, 0xff, 0xff);
+    const CAPTION_COLOR: u32 = colorref(0x08, 0x08, 0x0b);
+    const TEXT_COLOR: u32 = colorref(0xf4, 0xf4, 0xf6);
     let hwnd = window_handle.hwnd.get() as *mut c_void;
 
     // SAFETY: `hwnd` comes from the live winit window and both attributes point

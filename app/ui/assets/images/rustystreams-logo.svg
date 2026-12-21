@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <linearGradient id="rs-tile" x1="16" y1="8" x2="112" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1A1A22"/>
+      <stop offset="100%" stop-color="#09090D"/>
+    </linearGradient>
+    <linearGradient id="rs-rim" x1="12" y1="12" x2="116" y2="116" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.22"/>
+      <stop offset="50%" stop-color="#FFFFFF" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#F97316" stop-opacity="0.20"/>
+    </linearGradient>
+    <linearGradient id="rs-bar" x1="34" y1="24" x2="98" y2="96" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FDBA74"/>
+      <stop offset="45%" stop-color="#F97316"/>
+      <stop offset="100%" stop-color="#C2410C"/>
+    </linearGradient>
+  </defs>
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#rs-tile)" stroke="url(#rs-rim)" stroke-width="2.5"/>
+  <!-- Three converging kinetic Rust-orange stream bars forming a clean forward play chevron -->
+  <path d="M36 27 C57 31 79 42 96 55 C76 50 56 46 36 44 Z" fill="url(#rs-bar)"/>
+  <path d="M36 55.5 L98 64 L36 72.5 Z" fill="url(#rs-bar)"/>
+  <path d="M36 101 C57 97 79 86 96 73 C76 78 56 82 36 84 Z" fill="url(#rs-bar)"/>
+</svg>

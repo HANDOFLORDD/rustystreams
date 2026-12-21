@@ -10,45 +10,45 @@ export global Theme {
     in-out property <string> font-family: "Plus Jakarta Sans";
     in-out property <int> active-preset-idx: 0;
 
-    // Official application palette.
-    in-out property <color> background: #0c0b11;
-    in-out property <color> secondary-background: #1a173e;
-    in-out property <color> primary-foreground: #ffffffe6;
-    in-out property <color> secondary-foreground: #0c0b11;
-    in-out property <color> primary-accent: #7b5bf5;
-    in-out property <color> secondary-accent: #22b365;
-    in-out property <color> tertiary-accent: #f6c700;
-    in-out property <color> quaternary-accent: #1245a6;
-    in-out property <color> overlay-color: #ffffff0d;
-    in-out property <color> modal-color: #0f0d20;
-    in-out property <color> placeholder-color: #60606080;
+    // RustyStreams Obsidian Forge default palette (true OLED carbon + molten Rust-orange).
+    in-out property <color> background: #050507;
+    in-out property <color> secondary-background: #0b0a0e;
+    in-out property <color> primary-foreground: #f4f4f6;
+    in-out property <color> secondary-foreground: #09090b;
+    in-out property <color> primary-accent: #f97316;
+    in-out property <color> secondary-accent: #22c55e;
+    in-out property <color> tertiary-accent: #f59e0b;
+    in-out property <color> quaternary-accent: #38bdf8;
+    in-out property <color> overlay-color: #ffffff0e;
+    in-out property <color> modal-color: #101014;
+    in-out property <color> placeholder-color: #64687380;
 
-    // Values used directly by official reusable components.
-    in-out property <color> surface-light: #ffffff;
+    // Values used directly by reusable components.
+    in-out property <color> surface-light: #f4f4f6;
     in-out property <color> surface-light-30: #ffffff4d;
-    in-out property <color> surface-light-90: #ffffffe6;
-    in-out property <color> background-dark-20: #00000033;
-    in-out property <color> background-dark-40: #00000066;
-    in-out property <color> secondary-variant-light: #8fafff;
-    in-out property <color> secondary-variant-light-90: #8fafffe6;
-    in-out property <color> primary-light: #8152a3;
+    in-out property <color> surface-light-90: #f4f4f6e6;
+    in-out property <color> background-dark-20: #00000040;
+    in-out property <color> background-dark-40: #00000080;
+    in-out property <color> secondary-variant-light: #fdba74;
+    in-out property <color> secondary-variant-light-90: #fdba74e6;
+    in-out property <color> primary-light: #ea580c;
 
     in-out property <brush> main-gradient: @linear-gradient(
-        41deg,
+        145deg,
         Theme.background 0%,
         Theme.secondary-background 100%
     );
-    in-out property <color> sidebar-background: Theme.modal-color.with-alpha(0.6);
+    in-out property <color> sidebar-background: #08080be6;
     in-out property <color> modal-background: Theme.modal-color;
-    in-out property <color> drawer-background: Theme.background-dark-40;
+    in-out property <color> drawer-background: #08080be6;
     in-out property <color> control-background: Theme.overlay-color;
     in-out property <color> overlay: Theme.overlay-color;
-    in-out property <color> overlay-hover: #ffffff14;
-    in-out property <color> overlay-pressed: #ffffff20;
+    in-out property <color> overlay-hover: #ffffff16;
+    in-out property <color> overlay-pressed: #ffffff24;
     in-out property <color> divider: #ffffff14;
-    in-out property <color> scrim: Theme.background-dark-40;
+    in-out property <color> scrim: #00000099;
     in-out property <color> accent: Theme.primary-accent;
-    in-out property <color> accent-hover: #9275f7;
+    in-out property <color> accent-hover: #fb923c;
     in-out property <color> info: Theme.quaternary-accent;
     in-out property <color> facebook: #1877f1;
     in-out property <color> x-social: #000000;
@@ -59,19 +59,19 @@ export global Theme {
     in-out property <color> letterboxd: #00e054;
     in-out property <color> anilist: #02a9ff;
     in-out property <color> kitsu: #fd755c;
-    in-out property <color> card-background: #151320;
-    in-out property <color> card-border: #201e2f;
+    in-out property <color> card-background: #101014;
+    in-out property <color> card-border: #1f1f26;
     in-out property <color> text-primary: Theme.primary-foreground;
-    in-out property <color> text-secondary: #ffffff99;
-    in-out property <color> text-muted: #ffffff66;
+    in-out property <color> text-secondary: #f4f4f6a6;
+    in-out property <color> text-muted: #f4f4f66b;
     
-    in-out property <color> danger: #dc2626;
+    in-out property <color> danger: #ef4444;
     in-out property <color> success: Theme.secondary-accent;
-    in-out property <color> warning: #ffa500;
-    in-out property <color> focus: Theme.surface-light;
-    in-out property <color> title-bar: #15122b;
+    in-out property <color> warning: #f59e0b;
+    in-out property <color> focus: Theme.primary-accent;
+    in-out property <color> title-bar: #08080b;
 
-    // Official geometry. rem based values follow root-font-size; focus and
+    // Geometry. rem based values follow root-font-size; focus and
     // scrollbar widths intentionally remain device independent pixel values.
     in-out property <length> border-radius: 0.75 * Theme.root-font-size;
     in-out property <length> compact-radius: 0.5 * Theme.root-font-size;
@@ -82,18 +82,17 @@ export global Theme {
     in-out property <float> landscape-shape-ratio: 0.5625;
     in-out property <float> poster-shape-ratio: 1.464;
 
-    // Shared timing values from the official component styles.
+    // Shared timing values.
     in-out property <duration> motion-fast: 100ms;
     in-out property <duration> motion-control: 200ms;
     in-out property <duration> motion-panel: 300ms;
     in-out property <duration> motion-fade-in: 350ms;
     in-out property <duration> long-press-threshold: 400ms;
 
-    in-out property <length> outer-glow-blur: 15px;
-    in-out property <color> outer-glow-color: #7b5bf55e;
+    in-out property <length> outer-glow-blur: 14px;
+    in-out property <color> outer-glow-color: #f9731644;
 
-    // stremio-web placeholders are static 10% foreground surfaces. Keeping
-    // this semantic token separate preserves runtime theme customization.
-    in-out property <color> skeleton-base: #ffffff1a;
-    in-out property <color> skeleton-shimmer: #ffffff26;
+    // Placeholders stay crisp on OLED surfaces.
+    in-out property <color> skeleton-base: #14141a;
+    in-out property <color> skeleton-shimmer: #22222c;
 }

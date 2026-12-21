@@ -37,9 +37,20 @@ Windows process model, and an on-demand local torrent engine.
   error dialog instead of aborting silently.
 - **TheIntroDB v4** — skip-intro/recap/credits/preview timestamps use the v4
   `/media` endpoint and fail quietly when unavailable.
+- **Obsidian Forge & True Zero OLED UI** — ships with an original forged
+  Rust-orange & pitch-black Obsidian OLED default theme (`Obsidian Forge`), a
+  pure `#000000` monochrome `True Zero OLED` preset, classic Stremio/editor
+  presets in Theme Studio, and a refined floating obsidian player HUD.
+- **Dynamic `libmpv-2.dll` loading** — `rustystreams.exe` has zero static
+  `libmpv-2.dll` imports; the library is loaded dynamically only when playback
+  starts and unloaded when the player parks (~61 MB idle Working Set / ~233 MB
+  Private commit, down 92% WS / 69% Private from upstream v1.0.6).
+- **Opt-in tray icon** — disabled by default so closing the window exits
+  cleanly without cluttering the Windows system tray (re-enable anytime under
+  Settings → Interface).
 - **Windows SMTC** — album art, title, play/pause, seek, and timeline sync via
-  `souvlaki` (System Media Transport Controls) so external media controllers
-  such as Onyx Notch stay in sync.
+  `souvlaki` (System Media Transport Controls) so Windows media flyouts and
+  external controllers stay in sync.
 
 ## Repository layout
 

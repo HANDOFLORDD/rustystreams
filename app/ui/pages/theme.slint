@@ -704,7 +704,9 @@ export component ThemePage inherits Rectangle {
     private property <bool> sec-system: true;
 
     private property <[ThemePreset]> presets: [
-        { name: "Stremio Official (Purple)", accent: #7b5bf5, background: #0c0b11, secondary: #1a173e, card: #151320, border: #201e2f, text: #ffffffe6 },
+        { name: "Obsidian Forge (Default)", accent: #f97316, background: #050507, secondary: #0b0a0e, card: #101014, border: #1f1f26, text: #f4f4f6 },
+        { name: "True Zero OLED", accent: #ffffff, background: #000000, secondary: #050506, card: #0a0a0c, border: #1d1d22, text: #fafafa },
+        { name: "Stremio Classic (Purple)", accent: #7b5bf5, background: #0c0b11, secondary: #1a173e, card: #151320, border: #201e2f, text: #ffffffe6 },
         { name: "Dracula Dark", accent: #bd93f9, background: #282a36, secondary: #44475a, card: #21222c, border: #6272a4, text: #f8f8f2 },
         { name: "Nordic Frost (Nord)", accent: #88c0d0, background: #2e3440, secondary: #3b4252, card: #434c5e, border: #4c566a, text: #eceff4 },
         { name: "Catppuccin Mocha", accent: #cba6f7, background: #1e1e2e, secondary: #181825, card: #313244, border: #45475a, text: #cdd6f4 },
@@ -717,11 +719,12 @@ export component ThemePage inherits Rectangle {
         { name: "Sunset Crimson", accent: #f43f5e, background: #4c0519, secondary: #881337, card: #9f1239, border: #be123c, text: #ffffff },
         { name: "Snow Light Mode", accent: #6366f1, background: #f8fafc, secondary: #e2e8f0, card: #ffffff, border: #cbd5e1, text: #0f172a },
         { name: "Cream & Coral Warm", accent: #f97316, background: #fafaf9, secondary: #f5f5f4, card: #ffffff, border: #e7e5e4, text: #1c1917 },
-        { name: "OLED Pitch Black", accent: #a855f7, background: #000000, secondary: #121212, card: #181818, border: #282828, text: #ffffff },
     ];
 
     private property <[string]> preset-names: [
-        "Stremio Official (Purple)",
+        "Obsidian Forge (Default)",
+        "True Zero OLED",
+        "Stremio Classic (Purple)",
         "Dracula Dark",
         "Nordic Frost (Nord)",
         "Catppuccin Mocha",
@@ -733,8 +736,7 @@ export component ThemePage inherits Rectangle {
         "Emerald Cyber",
         "Sunset Crimson",
         "Snow Light Mode",
-        "Cream & Coral Warm",
-        "OLED Pitch Black"
+        "Cream & Coral Warm"
     ];
 
     callback close-page;
@@ -804,20 +806,21 @@ export component ThemePage inherits Rectangle {
     }
 
     public function select-preset-by-name(name: string) {
-        if (name == "Stremio Official (Purple)") { root.selected-preset-idx = 0; root.apply-theme(#7b5bf5, #0c0b11, #1a173e, #151320, #201e2f, #ffffffe6); }
-        else if (name == "Dracula Dark") { root.selected-preset-idx = 1; root.apply-theme(#bd93f9, #282a36, #44475a, #21222c, #6272a4, #f8f8f2); }
-        else if (name == "Nordic Frost (Nord)") { root.selected-preset-idx = 2; root.apply-theme(#88c0d0, #2e3440, #3b4252, #434c5e, #4c566a, #eceff4); }
-        else if (name == "Catppuccin Mocha") { root.selected-preset-idx = 3; root.apply-theme(#cba6f7, #1e1e2e, #181825, #313244, #45475a, #cdd6f4); }
-        else if (name == "Tokyo Night") { root.selected-preset-idx = 4; root.apply-theme(#7aa2f7, #1a1b26, #24283b, #1f2335, #414868, #c0caf5); }
-        else if (name == "Cyberpunk Neon") { root.selected-preset-idx = 5; root.apply-theme(#ff007f, #0d0221, #02010a, #190a38, #2b0b57, #00f5d4); }
-        else if (name == "Rose Pine Moon") { root.selected-preset-idx = 6; root.apply-theme(#ea9a97, #232136, #2a273f, #393552, #44415a, #e0def4); }
-        else if (name == "Gruvbox Dark") { root.selected-preset-idx = 7; root.apply-theme(#fe8019, #1d2021, #282828, #3c3836, #504945, #ebdbb2); }
-        else if (name == "Midnight Blue Studio") { root.selected-preset-idx = 8; root.apply-theme(#3b82f6, #0b132b, #1c2541, #111b36, #1e294b, #ffffff); }
-        else if (name == "Emerald Cyber") { root.selected-preset-idx = 9; root.apply-theme(#10b981, #064e3b, #047857, #065f46, #059669, #ffffff); }
-        else if (name == "Sunset Crimson") { root.selected-preset-idx = 10; root.apply-theme(#f43f5e, #4c0519, #881337, #9f1239, #be123c, #ffffff); }
-        else if (name == "Snow Light Mode") { root.selected-preset-idx = 11; root.apply-theme(#6366f1, #f8fafc, #e2e8f0, #ffffff, #cbd5e1, #0f172a); }
-        else if (name == "Cream & Coral Warm") { root.selected-preset-idx = 12; root.apply-theme(#f97316, #fafaf9, #f5f5f4, #ffffff, #e7e5e4, #1c1917); }
-        else if (name == "OLED Pitch Black") { root.selected-preset-idx = 13; root.apply-theme(#a855f7, #000000, #121212, #181818, #282828, #ffffff); }
+        if (name == "Obsidian Forge (Default)") { root.selected-preset-idx = 0; root.apply-theme(#f97316, #050507, #0b0a0e, #101014, #1f1f26, #f4f4f6); }
+        else if (name == "True Zero OLED") { root.selected-preset-idx = 1; root.apply-theme(#ffffff, #000000, #050506, #0a0a0c, #1d1d22, #fafafa); }
+        else if (name == "Stremio Classic (Purple)") { root.selected-preset-idx = 2; root.apply-theme(#7b5bf5, #0c0b11, #1a173e, #151320, #201e2f, #ffffffe6); }
+        else if (name == "Dracula Dark") { root.selected-preset-idx = 3; root.apply-theme(#bd93f9, #282a36, #44475a, #21222c, #6272a4, #f8f8f2); }
+        else if (name == "Nordic Frost (Nord)") { root.selected-preset-idx = 4; root.apply-theme(#88c0d0, #2e3440, #3b4252, #434c5e, #4c566a, #eceff4); }
+        else if (name == "Catppuccin Mocha") { root.selected-preset-idx = 5; root.apply-theme(#cba6f7, #1e1e2e, #181825, #313244, #45475a, #cdd6f4); }
+        else if (name == "Tokyo Night") { root.selected-preset-idx = 6; root.apply-theme(#7aa2f7, #1a1b26, #24283b, #1f2335, #414868, #c0caf5); }
+        else if (name == "Cyberpunk Neon") { root.selected-preset-idx = 7; root.apply-theme(#ff007f, #0d0221, #02010a, #190a38, #2b0b57, #00f5d4); }
+        else if (name == "Rose Pine Moon") { root.selected-preset-idx = 8; root.apply-theme(#ea9a97, #232136, #2a273f, #393552, #44415a, #e0def4); }
+        else if (name == "Gruvbox Dark") { root.selected-preset-idx = 9; root.apply-theme(#fe8019, #1d2021, #282828, #3c3836, #504945, #ebdbb2); }
+        else if (name == "Midnight Blue Studio") { root.selected-preset-idx = 10; root.apply-theme(#3b82f6, #0b132b, #1c2541, #111b36, #1e294b, #ffffff); }
+        else if (name == "Emerald Cyber") { root.selected-preset-idx = 11; root.apply-theme(#10b981, #064e3b, #047857, #065f46, #059669, #ffffff); }
+        else if (name == "Sunset Crimson") { root.selected-preset-idx = 12; root.apply-theme(#f43f5e, #4c0519, #881337, #9f1239, #be123c, #ffffff); }
+        else if (name == "Snow Light Mode") { root.selected-preset-idx = 13; root.apply-theme(#6366f1, #f8fafc, #e2e8f0, #ffffff, #cbd5e1, #0f172a); }
+        else if (name == "Cream & Coral Warm") { root.selected-preset-idx = 14; root.apply-theme(#f97316, #fafaf9, #f5f5f4, #ffffff, #e7e5e4, #1c1917); }
     }
 
     width: 100%;
@@ -876,7 +879,7 @@ export component ThemePage inherits Rectangle {
                         outlined: true;
                         clicked => {
                             root.selected-preset-idx = 0;
-                            root.apply-theme(#7b5bf5, #0c0b11, #1a173e, #151320, #201e2f, #ffffffe6);
+                            root.apply-theme(#f97316, #050507, #0b0a0e, #101014, #1f1f26, #f4f4f6);
                             root.reset-theme();
                         }
                     }
