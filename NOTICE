@@ -1,0 +1,105 @@
+RustyStreams
+============
+
+RustyStreams is a Windows-first, low-memory desktop media client derived from
+stremio-native. It speaks the standard Stremio Addon Protocol and keeps Stremio
+account login/sync compatibility, while living entirely in its own
+`%LOCALAPPDATA%\RustyStreams` data directory and `rustystreams.exe` process.
+
+This project is free software licensed under the GNU General Public License
+version 3 (GPL-3.0-only). The full license text is in `LICENSE` in the
+repository root and is kept unmodified from upstream.
+
+Upstream attribution
+--------------------
+
+RustyStreams is a modified version of the following upstream projects. All
+original copyright notices and license files are retained.
+
+1. stremio-native
+   - Source:  https://github.com/stremio-native/stremio-native
+   - Version: v1.0.6 (upstream commit 936ee48)
+   - Author:  perpetus <perpetus.github@gmail.com> and contributors
+   - License: GPL-3.0-only (see `LICENSE`)
+   - What was reused: the workspace structure, the `app` Slint desktop client,
+     `playback-mpv` libmpv integration, `core-env`, `credential-store`,
+     `debrid`, `media-integrations`, `server-connector`, `stream-ranking`, the
+     vendored Slint forks (`vendor/i-slint-core`,
+     `vendor/i-slint-renderer-skia`), `vendor/stremio-translations`, and the
+     application icon/font assets under `app/assets` and `app/ui/assets`.
+
+2. stremio-core
+   - Source:  https://github.com/Stremio/stremio-core
+     (pinned fork: https://github.com/perpetus/stremio-core, revision 4562b37be8ea788801e12c608a6aa3e43c646123)
+   - Authors: Stremio and contributors; fork maintained by perpetus
+   - License: GPL-3.0
+   - What was reused: the core data models, addon protocol types, and runtime
+     used as a Cargo dependency. No source files were copied into this tree.
+
+3. stream-server
+   - Source:  https://github.com/stremio-native/stream-server
+     (vendored under `vendor/stream-server`, upstream commit f585ab6eda9b1411034548c131bb0dc30c6f5f9e)
+   - Author:  perpetus and contributors
+   - License: MIT (see `vendor/stream-server/LICENSE`)
+   - What was reused: the embedded torrent/streaming server crate (`server`,
+     `enginefs`, `bindings/*`, `settings-gui`), vendored so RustyStreams can
+     apply Windows process-spawning fixes and load it on demand.
+
+4. ThumbFast (design reference only)
+   - Source:  https://github.com/po5/thumbfast
+   - License: MPL-2.0 (see `licenses/thumbfast/LICENSE` and `licenses/thumbfast/NOTICE.md`)
+   - The native Rust timeline thumbnail implementation in `playback-mpv` is
+     informed by ThumbFast's worker/coalescing design. The ThumbFast script is
+     not shipped or executed.
+
+Changes made by RustyStreams relative to stremio-native
+-------------------------------------------------------
+
+In accordance with GPL-3.0 section 5(a), the RustyStreams distribution is a
+modified version of the upstream work. Principal modifications:
+
+- Rebranding to "RustyStreams" (`rustystreams.exe`, AppUserModelID
+  `com.rustystreams.desktop`, data root `%LOCALAPPDATA%\RustyStreams`, log
+  `rustystreams.log`, credential-vault service `RustyStreams`). Stremio addon
+  protocol, account sync, and `stremio:` / `magnet:` deep-link handling remain
+  compatible.
+- Lazy, on-demand initialization of the libmpv playback engine, the thumbnail
+  and hover-preview decoders, the Skia/OpenGL MPV render context and its
+  double-buffered video textures, and the embedded stream-server (libtorrent).
+  Direct HTTP(S) streams never start the torrent engine.
+- Bounded decoded-image caches with size-classed poster/backdrop decoding, and
+  eviction of detail backdrops when leaving the details page.
+- Windows `CREATE_NO_WINDOW` creation flags on every console subprocess in the
+  app and the vendored stream-server (ffmpeg, ffprobe, curl, yt-dlp, helpers).
+- Bounded application shutdown with hard timeouts for the stream server,
+  playback engine, crash-monitor cleanup, and runtime tasks.
+- Graceful startup error handling (log file + native message box instead of
+  silent aborts), and TheIntroDB API v4 support.
+- Removal of upstream GitHub update/changelog feeds that would replace or
+  misattribute the binary; RustyStreams uses its own placeholder repository
+  identifiers.
+
+Third-party components
+----------------------
+
+RustyStreams links or bundles third-party software whose licenses remain in
+force; see the respective crate/package metadata and the license files shipped
+with them:
+
+- Slint UI toolkit and Skia renderer (GPL-3.0 / Slint Royalty-free 2.0;
+  see `vendor/i-slint-core/LICENSES`, `vendor/i-slint-renderer-skia`)
+- libmpv / mpv (GPL-2.0-or-later or LGPL-2.1-or-later depending on build;
+  runtime licenses are downloaded and deployed beside the executable as
+  `licenses/mpv/LICENSE.GPL` and `licenses/mpv/LICENSE.LGPL`)
+- FFmpeg / ffprobe, yt-dlp, curl (run as external tools when needed)
+- libtorrent-rasterbar (BSD-3-Clause), Boost (BSL-1.0), OpenSSL (Apache-2.0)
+- Rust crates listed in `Cargo.lock` and `vendor/stream-server/Cargo.lock`
+- Fonts and icon assets under `app/ui/assets` (their original licenses apply)
+
+Trademarks
+----------
+
+"Stremio" is a trademark of its respective owner. RustyStreams is an
+independent fork and is not affiliated with or endorsed by Stremio or by the
+stremio-native maintainers. Compatibility references to Stremio are descriptive
+only.

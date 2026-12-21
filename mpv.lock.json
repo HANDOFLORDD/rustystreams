@@ -2,10 +2,10 @@
   "schemaVersion": 3,
   "channel": "git",
   "linkage": "dynamic",
-  "release": "20260610",
+  "release": "20261210",
   "mpv": {
-    "version": "v0.41.0-744-g304426c39",
-    "revision": "304426c390901436fb1d4a63efbd582ae80c88f4",
+    "version": "v0.42.0-269-gafd386480",
+    "revision": "afd386480c27e8556e9fdef503a9ca82ab754d4f",
     "repository": "https://github.com/mpv-player/mpv"
   },
   "clientApi": {
@@ -15,19 +15,19 @@
   "distribution": {
     "provider": "shinchiro/mpv-winbuild-cmake",
     "repository": "https://github.com/shinchiro/mpv-winbuild-cmake",
-    "release": "20260610",
-    "asset": "mpv-dev-x86_64-v3-20260610-git-304426c.7z",
-    "url": "https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20260610/mpv-dev-x86_64-v3-20260610-git-304426c.7z",
-    "sha256": "d4b3d6df9fdb33d5591c4ece7d0cc24d2f7822b298f6a1528595e0ccff7424a6"
+    "release": "20261210",
+    "asset": "mpv-dev-x86_64-v3-20261210-git-afd386480c.7z",
+    "url": "https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261210/mpv-dev-x86_64-v3-20261210-git-afd386480c.7z",
+    "sha256": "457fbf56802c446617d5d888068ce38908f614182756a1321e849f0ef4d1e7f3"
   },
   "headers": {
     "client.h": {
       "file": "include/mpv/client.h",
-      "sha256": "1acf99ee77c8c2a6f1d1993bd81bbc8a91d27fb5924e80171670e6139a4bd353"
+      "sha256": "ba4e134b75ad48ccda90c56292b04a5222b815795682bfb946300ab6edbbb12a"
     },
     "render.h": {
       "file": "include/mpv/render.h",
-      "sha256": "192691941602052f00df0587f126246c48785a1cf21de68d22a92ea1908d1c55"
+      "sha256": "56952833d52fd6e8ac699c06b34ae87a219e4f80e592cafbd18422734ccbd51e"
     },
     "render_gl.h": {
       "file": "include/mpv/render_gl.h",
@@ -40,11 +40,11 @@
   },
   "licenses": {
     "LICENSE.GPL": {
-      "url": "https://raw.githubusercontent.com/mpv-player/mpv/304426c390901436fb1d4a63efbd582ae80c88f4/LICENSE.GPL",
+      "url": "https://raw.githubusercontent.com/mpv-player/mpv/afd386480c27e8556e9fdef503a9ca82ab754d4f/LICENSE.GPL",
       "sha256": "edaef632cbb643e4e7a221717a6c441a4c1a7c918e6e4d56debc3d8739b233f6"
     },
     "LICENSE.LGPL": {
-      "url": "https://raw.githubusercontent.com/mpv-player/mpv/304426c390901436fb1d4a63efbd582ae80c88f4/LICENSE.LGPL",
+      "url": "https://raw.githubusercontent.com/mpv-player/mpv/afd386480c27e8556e9fdef503a9ca82ab754d4f/LICENSE.LGPL",
       "sha256": "72b672113d642cbb8ef5dcc76938db801983c56e50b1400ab930f1a64d6dc8d9"
     }
   },
@@ -57,7 +57,7 @@
       "linkName": "mpv",
       "runtimeLibrary": {
         "file": "bin/libmpv-2.dll",
-        "sha256": "ade5cac46cfc397a3d5cd356a968cda7acf0debffb705a16509dafdf93029f5e"
+        "sha256": "8679935fa6652c4f32edad39217c66b47c46e6bf9486154d3fc9db5cb721a43d"
       },
       "importLibrary": {
         "file": "lib/mpv.lib",
@@ -73,5 +73,5 @@
       }
     }
   },
-  "verifiedAt": "2026-07-17"
+  "verifiedAt": "2026-12-21"
 }
