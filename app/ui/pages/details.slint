@@ -15,6 +15,12 @@ export struct StreamLink {
     id: string,
     name: string,
     description: string,
+    quality-badge: string,
+    hdr-badge: string,
+    cache-badge: string,
+    is-cached: bool,
+    title-line: string,
+    meta-line: string,
     provider: string,
     thumbnail-url: string,
     thumbnail: image,
@@ -105,9 +111,13 @@ export component DetailsPage inherits Rectangle {
     callback manual-episode-selected(int, int);
     callback open-addons;
     callback import-stremio-addons;
+    callback rating-requested(string, bool);
+    in property <bool> liked: false;
+    in property <bool> loved: false;
     in property <bool> import-busy: false;
     in property <string> import-status: "";
     in property <bool> import-is-error: false;
+    private property <bool> import-confirm-open: false;
     callback share-copy(string);
     callback share-social(string, string);
     callback ranking-mode-changed(string);
@@ -131,7 +141,7 @@ export component DetailsPage inherits Rectangle {
     callback close;
 
     in property <length> unit: Theme.root-font-size;
-    property <length> drawer-width: 30 * root.unit;
+    property <length> drawer-width: min(34 * root.unit, root.width * 0.36);
     in-out property <bool> stream-filter-open: false;
     in-out property <bool> ranking-filter-open: false;
     private property <int> first-season: root.available-seasons.length > 0
@@ -226,8 +236,8 @@ export component DetailsPage inherits Rectangle {
         MetaPreview {
             x: 4 * root.unit;
             y: 5.5 * root.unit;
-            width: parent.width - 8 * root.unit;
-            height: parent.height - 7.5 * root.unit;
+            width: min(parent.width - 7 * root.unit, 44 * root.unit);
+            height: parent.height - (root.enrichment-summary != "" ? 8.5 : 7.5) * root.unit;
             unit: root.unit;
             name: root.item-title;
             logo: root.logo;
@@ -248,20 +258,23 @@ export component DetailsPage inherits Rectangle {
             in-library: root.is-in-library;
             watched: root.is-watched;
             show-ratings: true;
+            liked: root.liked;
+            loved: root.loved;
             show-share: true;
             trailer-requested => { root.play-trailer(root.trailer-selection-id); }
             library-requested(_in-library) => { root.toggle-library(); }
             watched-requested(_watched) => { root.toggle-watched(); }
+            rating-requested(kind, active) => { root.rating-requested(kind, active); }
             share-requested => { root.share-modal-open = true; }
         }
     }
 
     if (!root.loading && root.enrichment-summary != "") : ButtonSurface {
         x: 4 * root.unit;
-        y: parent.height - 3.5 * root.unit;
-        width: parent.width - root.drawer-width - 8 * root.unit;
-        height: 2.5 * root.unit;
-        border-radius: 1.25 * root.unit;
+        y: parent.height - 2.6 * root.unit;
+        width: min(parent.width - root.drawer-width - 7 * root.unit, 44 * root.unit);
+        height: 2.0 * root.unit;
+        border-radius: 1.0 * root.unit;
         background: self.has-hover ? Theme.overlay-hover : Theme.overlay-color;
         accessible-name: root.enrichment-summary;
         clicked => {
@@ -322,7 +335,11 @@ export component DetailsPage inherits Rectangle {
                         value: root.active-stream-provider;
                         options: root.stream-providers;
                         open: root.stream-filter-open;
-                        toggle => { root.stream-filter-open = !root.stream-filter-open; }
+                        toggle => {
+                            root.stream-filter-open = true;
+                            root.ranking-filter-open = false;
+                        }
+                        closed => { root.stream-filter-open = false; }
                         selected(provider) => {
                             root.active-stream-provider = provider;
                             root.stream-filter-open = false;
@@ -339,7 +356,11 @@ export component DetailsPage inherits Rectangle {
                         value: root.ranking-mode;
                         options: ["Smart", "Quality", "Smallest", "Seeders", "Original"];
                         open: root.ranking-filter-open;
-                        toggle => { root.ranking-filter-open = !root.ranking-filter-open; }
+                        toggle => {
+                            root.ranking-filter-open = true;
+                            root.stream-filter-open = false;
+                        }
+                        closed => { root.ranking-filter-open = false; }
                         selected(mode) => {
                             root.ranking-mode = mode;
                             root.ranking-filter-open = false;
@@ -579,7 +600,7 @@ export component DetailsPage inherits Rectangle {
                         hover-foreground-color: Theme.primary-foreground;
                         outline-color: Theme.card-border;
                         hover-outline-color: Theme.primary-accent;
-                        clicked => { root.import-stremio-addons(); }
+                        clicked => { root.import-confirm-open = true; }
                     }
                 }
 
@@ -659,9 +680,7 @@ export component DetailsPage inherits Rectangle {
                         root.active-stream-provider == "All"
                             || stream.provider == root.active-stream-provider;
                     width: parent.width;
-                    // The additional 0.1rem preserves the web row gap while
-                    // allowing ListView to virtualize off-screen streams.
-                    height: self.matches-provider ? 5.8 * root.unit : 0px;
+                    height: self.matches-provider ? 6.95 * root.unit : 0px;
                     clip: true;
                     background: transparent;
 
@@ -670,11 +689,19 @@ export component DetailsPage inherits Rectangle {
                         x: 0px;
                         y: 0px;
                         width: parent.width;
-                        height: 5.6 * root.unit;
+                        height: 6.4 * root.unit;
                         unit: root.unit;
                         name: stream.name;
                         description: stream.description;
-                        score-label: root.ranking-mode == "Original" ? "" : (stream.score >= 0 ? "+" + stream.score : "" + stream.score);
+                        quality-badge: stream.quality-badge;
+                        hdr-badge: stream.hdr-badge;
+                        cache-badge: stream.cache-badge;
+                        is-cached: stream.is-cached;
+                        title-line: stream.title-line;
+                        meta-line: stream.meta-line;
+                        score-label: root.ranking-mode == "Smart"
+                            ? (stream.score >= 0 ? "+" + stream.score : "" + stream.score)
+                            : "";
                         score-details: stream.score-summary;
                         filtered: stream.filtered;
                         thumbnail: stream.thumbnail;
@@ -834,12 +861,102 @@ export component DetailsPage inherits Rectangle {
         close-requested => { root.share-modal-open = false; }
 
         SharePrompt {
-            x: (parent.width - self.width) / 2;
-            y: (parent.height - self.height) / 2;
+            width: parent.width;
             unit: root.unit;
             url: root.share-url;
             copy-requested(url) => { root.share-copy(url); }
             share-requested(platform, url) => { root.share-social(platform, url); }
+        }
+    }
+
+    ModalDialog {
+        width: 100%;
+        height: 100%;
+        z: 2100;
+        unit: root.unit;
+        open: root.import-confirm-open;
+        title: @tr("Import addons from Stremio");
+        dialog-width: 34 * root.unit;
+        dialog-height: 18 * root.unit;
+        close-requested => { root.import-confirm-open = false; }
+
+        VerticalLayout {
+            width: parent.width;
+            spacing: 1.15 * root.unit;
+
+            Rectangle {
+                border-radius: Theme.border-radius;
+                background: Theme.primary-accent.with-alpha(0.10);
+                border-width: 1px;
+                border-color: Theme.primary-accent.with-alpha(0.35);
+
+                HorizontalLayout {
+                    padding: 0.9 * root.unit;
+                    spacing: 0.75 * root.unit;
+
+                    Rectangle {
+                        width: 1.5 * root.unit;
+                        background: transparent;
+
+                        Image {
+                            y: (parent.height - self.height) / 2;
+                            width: 1.4 * root.unit;
+                            height: 1.4 * root.unit;
+                            source: @image-url("../assets/images/icons/warning.svg");
+                            colorize: Theme.primary-accent;
+                            image-fit: contain;
+                        }
+                    }
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: @tr("Keep Stremio open (or open it once first) so your latest addons and Real-Debrid configs are synced to local storage.");
+                        color: Theme.primary-foreground;
+                        font-size: 0.92 * root.unit;
+                        wrap: word-wrap;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            Text {
+                text: @tr("RustyStreams reads your local addons 100% offline. No Stremio login, email, or account token is ever copied.");
+                color: Theme.text-secondary;
+                font-size: 0.88 * root.unit;
+                wrap: word-wrap;
+            }
+
+            HorizontalLayout {
+                alignment: end;
+                spacing: 0.75 * root.unit;
+
+                PillButton {
+                    width: 8.5 * root.unit;
+                    height: 2.9 * root.unit;
+                    unit: root.unit;
+                    label: @tr("Cancel");
+                    outlined: true;
+                    clicked => { root.import-confirm-open = false; }
+                }
+
+                PillButton {
+                    width: 11 * root.unit;
+                    height: 2.9 * root.unit;
+                    unit: root.unit;
+                    label: @tr("Apply & Import");
+                    primary: true;
+                    surface-color: Theme.primary-accent;
+                    hover-color: Theme.accent-hover;
+                    foreground-color: Theme.secondary-foreground;
+                    hover-foreground-color: Theme.secondary-foreground;
+                    outline-color: Theme.primary-accent;
+                    hover-outline-color: Theme.accent-hover;
+                    clicked => {
+                        root.import-confirm-open = false;
+                        root.import-stremio-addons();
+                    }
+                }
+            }
         }
     }
 

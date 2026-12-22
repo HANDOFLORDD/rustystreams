@@ -4,15 +4,17 @@ use core_env::DesktopEnv;
 use slint::ComponentHandle;
 use std::{
     borrow::Cow,
-    sync::{Arc, Mutex, OnceLock},
+    collections::HashMap,
+    sync::{Arc, Mutex, OnceLock, RwLock},
 };
+use serde::{Deserialize, Serialize};
 use stremio_core::{
     models::{
         common::Loadable,
         meta_details::{MetaDetails, Selected as DetailsSelected},
     },
     runtime::{
-        Runtime, RuntimeAction,
+        Env, Runtime, RuntimeAction,
         msg::{Action, ActionCtx, ActionLoad, ActionMetaDetails},
     },
     types::{
@@ -20,6 +22,57 @@ use stremio_core::{
         resource::{MetaItem, Video},
     },
 };
+
+const LOCAL_REACTIONS_STORAGE_KEY: &str = "local_reactions_v1";
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+struct LocalReaction {
+    #[serde(default)]
+    liked: bool,
+    #[serde(default)]
+    loved: bool,
+}
+
+static LOCAL_REACTIONS: OnceLock<RwLock<HashMap<String, LocalReaction>>> = OnceLock::new();
+static SHARE_CLIPBOARD: OnceLock<Mutex<Option<arboard::Clipboard>>> = OnceLock::new();
+
+fn local_reactions_store() -> &'static RwLock<HashMap<String, LocalReaction>> {
+    LOCAL_REACTIONS.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+pub async fn hydrate_local_reactions() {
+    let loaded = DesktopEnv::get_storage::<HashMap<String, LocalReaction>>(
+        LOCAL_REACTIONS_STORAGE_KEY,
+    )
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or_default();
+    let mut guard = local_reactions_store()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = loaded;
+}
+
+fn reaction_for(meta_id: &str) -> LocalReaction {
+    local_reactions_store()
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(meta_id)
+        .copied()
+        .unwrap_or_default()
+}
+
+fn build_neutral_share_url(media_type: &str, media_id: &str) -> String {
+    let trimmed = media_id.trim();
+    if trimmed.starts_with("tt") && trimmed.len() >= 7 && trimmed[2..].chars().all(|c| c.is_ascii_digit()) {
+        return format!("https://www.imdb.com/title/{trimmed}/");
+    }
+    let encoded_type: String =
+        url::form_urlencoded::byte_serialize(media_type.as_bytes()).collect();
+    let encoded_id: String = url::form_urlencoded::byte_serialize(trimmed.as_bytes()).collect();
+    format!("https://www.imdb.com/find/?q={encoded_id}&s={encoded_type}")
+}
 
 // Thread-safe caches to track season/episode indexes locally
 static ACTIVE_SEASON: OnceLock<Mutex<i32>> = OnceLock::new();
@@ -503,27 +556,164 @@ pub fn setup(
         }
     });
 
-    ui.on_details_share_copy(|share_url| {
-        if let Err(error) = arboard::Clipboard::new()
-            .and_then(|mut clipboard| clipboard.set_text(share_url.to_string()))
-        {
-            tracing::warn!(%error, "failed to copy details share link");
+    ui.on_details_rating_requested({
+        let runtime = runtime.clone();
+        let ui_weak = ui_weak.clone();
+        move |kind, active| {
+            let meta_id = runtime.model().ok().and_then(|model| {
+                model
+                    .meta_details
+                    .selected
+                    .as_ref()
+                    .map(|selected| selected.meta_path.id.clone())
+            });
+            let Some(meta_id) = meta_id else {
+                return;
+            };
+
+            let (liked, loved, snapshot) = {
+                let mut guard = local_reactions_store()
+                    .write()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let entry = guard.entry(meta_id.clone()).or_default();
+                match kind.as_str() {
+                    "like" => {
+                        entry.liked = active;
+                        if active {
+                            entry.loved = false;
+                        }
+                    }
+                    "love" => {
+                        entry.loved = active;
+                        if active {
+                            entry.liked = false;
+                        }
+                    }
+                    _ => return,
+                }
+                let (liked, loved) = (entry.liked, entry.loved);
+                if !liked && !loved {
+                    guard.remove(&meta_id);
+                }
+                (liked, loved, guard.clone())
+            };
+
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_detail_liked(liked);
+                ui.set_detail_loved(loved);
+            }
+
+            tokio::spawn(async move {
+                if let Err(error) =
+                    DesktopEnv::set_storage(LOCAL_REACTIONS_STORAGE_KEY, Some(&snapshot)).await
+                {
+                    tracing::warn!(%error, "failed to persist local like/love reactions");
+                }
+            });
         }
     });
 
-    ui.on_details_share_social(|platform, share_url| {
-        let base = match platform.as_str() {
-            "facebook" => "https://www.facebook.com/sharer/sharer.php",
-            "x" => "https://twitter.com/intent/tweet",
-            "reddit" => "https://www.reddit.com/submit",
-            _ => return,
-        };
-        let Ok(mut url) = url::Url::parse(base) else {
-            return;
-        };
-        url.query_pairs_mut().append_pair("url", share_url.as_str());
-        if let Err(error) = open::that(url.as_str()) {
-            tracing::warn!(%error, %platform, "failed to open details share URL");
+    ui.on_details_share_copy({
+        let runtime = runtime.clone();
+        move |share_url| {
+            let mut text = share_url.trim().to_owned();
+            if text.is_empty()
+                && let Ok(model) = runtime.model()
+                && let Some(selected) = model.meta_details.selected.as_ref()
+            {
+                text = build_neutral_share_url(
+                    &selected.meta_path.r#type,
+                    &selected.meta_path.id,
+                );
+            }
+            if text.is_empty() {
+                return;
+            }
+            let clipboard_cell = SHARE_CLIPBOARD.get_or_init(|| Mutex::new(None));
+            let mut guard = clipboard_cell
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.is_none() {
+                *guard = arboard::Clipboard::new().ok();
+            }
+            let copied = guard
+                .as_mut()
+                .map(|clip| clip.set_text(text.clone()))
+                .unwrap_or_else(|| {
+                    arboard::Clipboard::new().and_then(|mut clip| clip.set_text(text))
+                });
+            if let Err(error) = copied {
+                *guard = None;
+                tracing::warn!(%error, "failed to copy details share link");
+            }
+        }
+    });
+
+    ui.on_details_share_social({
+        let runtime = runtime.clone();
+        move |platform, share_url| {
+            let (mut target_url, title) = (share_url.trim().to_owned(), {
+                runtime
+                    .model()
+                    .ok()
+                    .and_then(|model| {
+                        let id = model.meta_details.selected.as_ref()?.meta_path.id.as_str();
+                        model.meta_details.meta_items.iter().find_map(|res| {
+                            if let Some(Loadable::Ready(item)) = &res.content
+                                && item.preview.id == id
+                            {
+                                return Some(item.preview.name.clone());
+                            }
+                            None
+                        })
+                    })
+                    .unwrap_or_default()
+            });
+            if target_url.is_empty()
+                && let Ok(model) = runtime.model()
+                && let Some(selected) = model.meta_details.selected.as_ref()
+            {
+                target_url = build_neutral_share_url(
+                    &selected.meta_path.r#type,
+                    &selected.meta_path.id,
+                );
+            }
+            if target_url.is_empty() {
+                return;
+            }
+            let base = match platform.as_str() {
+                "facebook" => "https://www.facebook.com/sharer/sharer.php",
+                "x" => "https://twitter.com/intent/tweet",
+                "reddit" => "https://www.reddit.com/submit",
+                _ => return,
+            };
+            let Ok(mut url) = url::Url::parse(base) else {
+                return;
+            };
+            {
+                let mut pairs = url.query_pairs_mut();
+                match platform.as_str() {
+                    "facebook" => {
+                        pairs.append_pair("u", &target_url);
+                    }
+                    "x" => {
+                        pairs.append_pair("url", &target_url);
+                        if !title.is_empty() {
+                            pairs.append_pair("text", &title);
+                        }
+                    }
+                    "reddit" => {
+                        pairs.append_pair("url", &target_url);
+                        if !title.is_empty() {
+                            pairs.append_pair("title", &title);
+                        }
+                    }
+                    _ => return,
+                }
+            }
+            if let Err(error) = open::that(url.as_str()) {
+                tracing::warn!(%error, %platform, "failed to open details share URL");
+            }
         }
     });
 }
@@ -825,13 +1015,12 @@ pub fn sync(
         return;
     };
     if let Some(selected) = meta_details.selected.as_ref() {
-        let encoded_type: String =
-            url::form_urlencoded::byte_serialize(selected.meta_path.r#type.as_bytes()).collect();
-        let encoded_id: String =
-            url::form_urlencoded::byte_serialize(selected.meta_path.id.as_bytes()).collect();
         ui.set_detail_share_url(
-            format!("https://web.stremio.com/#/detail/{encoded_type}/{encoded_id}").into(),
+            build_neutral_share_url(&selected.meta_path.r#type, &selected.meta_path.id).into(),
         );
+        let reaction = reaction_for(&selected.meta_path.id);
+        ui.set_detail_liked(reaction.liked);
+        ui.set_detail_loved(reaction.loved);
     }
     let Some(presentation) = navigation.details_presentation(selected_id) else {
         tracing::debug!(%selected_id, "discarding metadata for an inactive route");

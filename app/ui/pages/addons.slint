@@ -303,6 +303,7 @@ export component AddonsPage inherits Rectangle {
     in-out property <string> search-query: "";
     in-out property <length> scroll-y: 0px;
     private property <bool> share-modal-open: false;
+    private property <bool> import-confirm-open: false;
     private property <string> share-url: "";
     private property <string> share-title: "";
     private property <bool> pagination-latched: false;
@@ -479,7 +480,7 @@ export component AddonsPage inherits Rectangle {
                     hover-foreground-color: Theme.primary-foreground;
                     outline-color: Theme.primary-accent.with-alpha(0.65);
                     hover-outline-color: Theme.primary-accent;
-                    clicked => { root.import-stremio-addons(); }
+                    clicked => { root.import-confirm-open = true; }
                 }
 
                 PillButton {
@@ -1012,6 +1013,94 @@ export component AddonsPage inherits Rectangle {
             url: root.share-url;
             share-requested(platform, url) => { root.share-social(platform, url); }
             copy-requested(url) => { root.share-addon(url); }
+        }
+    }
+
+    ModalDialog {
+        open: root.import-confirm-open;
+        unit: root.unit;
+        title: @tr("Import addons from Stremio");
+        dialog-width: 34 * root.unit;
+        dialog-height: 18 * root.unit;
+        close-requested => { root.import-confirm-open = false; }
+
+        VerticalLayout {
+            width: parent.width;
+            spacing: 1.15 * root.unit;
+
+            Rectangle {
+                border-radius: Theme.border-radius;
+                background: Theme.primary-accent.with-alpha(0.10);
+                border-width: 1px;
+                border-color: Theme.primary-accent.with-alpha(0.35);
+
+                HorizontalLayout {
+                    padding: 0.9 * root.unit;
+                    spacing: 0.75 * root.unit;
+
+                    Rectangle {
+                        width: 1.5 * root.unit;
+                        background: transparent;
+
+                        Image {
+                            y: (parent.height - self.height) / 2;
+                            width: 1.4 * root.unit;
+                            height: 1.4 * root.unit;
+                            source: @image-url("../assets/images/icons/warning.svg");
+                            colorize: Theme.primary-accent;
+                            image-fit: contain;
+                        }
+                    }
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: @tr("Keep Stremio open (or open it once first) so your latest addons and Real-Debrid configs are saved to local storage.");
+                        color: Theme.primary-foreground;
+                        font-size: 0.92 * root.unit;
+                        wrap: word-wrap;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            Text {
+                text: @tr("RustyStreams extracts your addons 100% locally. No Stremio login, email, or account token is ever copied.");
+                color: Theme.text-secondary;
+                font-size: 0.88 * root.unit;
+                wrap: word-wrap;
+            }
+
+            HorizontalLayout {
+                alignment: end;
+                spacing: 0.75 * root.unit;
+
+                PillButton {
+                    width: 8.5 * root.unit;
+                    height: 2.9 * root.unit;
+                    unit: root.unit;
+                    label: @tr("Cancel");
+                    outlined: true;
+                    clicked => { root.import-confirm-open = false; }
+                }
+
+                PillButton {
+                    width: 11 * root.unit;
+                    height: 2.9 * root.unit;
+                    unit: root.unit;
+                    label: @tr("Apply & Import");
+                    primary: true;
+                    surface-color: Theme.primary-accent;
+                    hover-color: Theme.accent-hover;
+                    foreground-color: Theme.secondary-foreground;
+                    hover-foreground-color: Theme.secondary-foreground;
+                    outline-color: Theme.primary-accent;
+                    hover-outline-color: Theme.accent-hover;
+                    clicked => {
+                        root.import-confirm-open = false;
+                        root.import-stremio-addons();
+                    }
+                }
+            }
         }
     }
 }

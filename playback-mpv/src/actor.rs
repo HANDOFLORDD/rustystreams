@@ -439,16 +439,37 @@ fn needs_ytdl(url: &str) -> bool {
     HOSTS.iter().any(|host| trimmed.starts_with(host))
 }
 
+/// Remote HTTP(S) URLs outside localhost benefit strongly from libmpv's demuxer
+/// cache (instant seeking & zero stutter on Debrid / CDN streams), while the
+/// in-process `127.0.0.1` torrent server manages its own ring cache.
+fn is_remote_http_stream(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    let Some(rest) = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    let host = rest.split(['/', ':', '?']).next().unwrap_or_default();
+    !matches!(host, "" | "localhost" | "127.0.0.1" | "[::1]" | "::1")
+}
+
 /// Per-file `loadfile` options, or [`None`] when the defaults already suffice.
 fn load_file_options(url: &str, start_at: Option<f64>) -> Option<String> {
     let mut options = Vec::new();
-    if needs_ytdl(url) {
+    if needs_ytdl(url) || is_remote_http_stream(url) {
         options.push("cache=yes".to_owned());
     }
     if let Some(start_at) = start_at.filter(|time| time.is_finite() && *time > 0.0) {
         options.push(format!("start={start_at:.3}"));
     }
     (!options.is_empty()).then(|| options.join(","))
+}
+
+fn set_best_effort_option(client: &MpvClient, name: &str, value: &str) {
+    if let Err(error) = client.set_option(name, value) {
+        tracing::debug!(option = name, value, %error, "skipping unsupported libmpv option");
+    }
 }
 
 /// Formats an explicit extractor path as an MPV `script-opts` entry.
@@ -536,14 +557,45 @@ impl PlaybackRuntime {
         client.set_option("cache", "no")?;
         client.set_option("cache-pause", "yes")?;
         client.set_option("cache-pause-initial", "no")?;
-        client.set_option("cache-pause-wait", "0.5")?;
-        client.set_option("cache-secs", "60")?;
-        client.set_option("demuxer-max-bytes", "300000000")?;
+        client.set_option("cache-pause-wait", "0.25")?;
+        client.set_option("cache-secs", "25")?;
+        client.set_option("demuxer-max-bytes", "167772160")?;
+        set_best_effort_option(&client, "demuxer-max-back-bytes", "52428800");
+        set_best_effort_option(&client, "demuxer-readahead-secs", "20");
+        set_best_effort_option(&client, "network-timeout", "15");
+        set_best_effort_option(&client, "force-seekable", "yes");
+        set_best_effort_option(&client, "demuxer-lavf-o", "fflags=+fastseek");
+        set_best_effort_option(
+            &client,
+            "stream-lavf-o",
+            "reconnect=1,reconnect_streamed=1,reconnect_delay_max=2,multiple_requests=1",
+        );
+        // High-precision video scaling, seeking & color accuracy
+        set_best_effort_option(&client, "scale", "spline36");
+        set_best_effort_option(&client, "cscale", "spline36");
+        set_best_effort_option(&client, "dscale", "mitchell");
+        set_best_effort_option(&client, "correct-downscaling", "yes");
+        set_best_effort_option(&client, "linear-downscaling", "yes");
+        set_best_effort_option(&client, "sigmoid-upscaling", "yes");
+        set_best_effort_option(&client, "dither-depth", "auto");
+        set_best_effort_option(&client, "hr-seek", "yes");
+        set_best_effort_option(&client, "hr-seek-framedrop", "yes");
+        set_best_effort_option(&client, "gamut-mapping-mode", "perceptual");
         client.set_option("vd-lavc-threads", "0")?;
         client.set_option("ad-lavc-threads", "0")?;
+        // Flagship low-latency audio engine (200% boost headroom, clean surround
+        // downmix, and continuous silent stream to prevent Bluetooth/WASAPI pops on seek)
+        #[cfg(target_os = "windows")]
+        set_best_effort_option(&client, "ao", "wasapi");
         client.set_option("audio-fallback-to-null", "yes")?;
-        client.set_option("audio-client-name", "Stremio")?;
-        client.set_option("title", "Stremio")?;
+        set_best_effort_option(&client, "volume-max", "200");
+        set_best_effort_option(&client, "audio-pitch-correction", "yes");
+        set_best_effort_option(&client, "audio-normalize-downmix", "yes");
+        set_best_effort_option(&client, "ad-lavc-downmix", "yes");
+        set_best_effort_option(&client, "audio-stream-silence", "yes");
+        set_best_effort_option(&client, "gapless-audio", "weak");
+        client.set_option("audio-client-name", "RustyStreams")?;
+        client.set_option("title", "RustyStreams")?;
         // Slint supplies a desktop WGL/OpenGL context on Windows. Direct
         // D3D11 hardware surfaces require ANGLE in libmpv, so use copy-safe
         // decoding and keep decoder-to-texture direct rendering disabled.
@@ -1632,14 +1684,18 @@ fn configure_hdr_mode(client: &MpvClient, mode: HdrMode) -> Result<(), MpvError>
     let (target_hint, tone_mapping, compute_peak) = hdr_properties(mode);
     client
         .set_flag("target-colorspace-hint", target_hint)
-        .and_then(|()| client.set_string("tone-mapping", tone_mapping))
+        .and_then(|()| {
+            client
+                .set_string("tone-mapping", tone_mapping)
+                .or_else(|_| client.set_string("tone-mapping", "auto"))
+        })
         .and_then(|()| client.set_flag("hdr-compute-peak", compute_peak))
 }
 
 fn hdr_properties(mode: HdrMode) -> (bool, &'static str, bool) {
     match mode {
-        HdrMode::Auto | HdrMode::Passthrough => (true, "auto", true),
-        HdrMode::ToneMap => (false, "auto", true),
+        HdrMode::Auto | HdrMode::Passthrough => (true, "bt.2446a", true),
+        HdrMode::ToneMap => (false, "bt.2446a", true),
         HdrMode::Disabled => (false, "clip", false),
     }
 }
@@ -2241,6 +2297,22 @@ mod logic_tests {
 
     #[test]
     fn hdr_properties_should_disable_passthrough_for_tone_mapping() {
-        assert_eq!(hdr_properties(HdrMode::ToneMap), (false, "auto", true));
+        assert_eq!(hdr_properties(HdrMode::ToneMap), (false, "bt.2446a", true));
+    }
+
+    #[test]
+    fn load_file_options_enables_cache_for_remote_https_but_not_localhost() {
+        assert_eq!(
+            super::load_file_options("https://fra1.download.real-debrid.com/d/abc/video.mkv", None),
+            Some("cache=yes".to_owned())
+        );
+        assert_eq!(
+            super::load_file_options("http://127.0.0.1:11470/hash/0", None),
+            None
+        );
+        assert_eq!(
+            super::load_file_options("http://127.0.0.1:11470/hash/0", Some(42.5)),
+            Some("start=42.500".to_owned())
+        );
     }
 }

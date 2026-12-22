@@ -197,6 +197,7 @@ impl LazyPlaybackState {
 struct LazyPlayback {
     config: PlayerConfig,
     event_sink: EngineEventSink,
+    ready_wake: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     state: Mutex<LazyPlaybackState>,
 }
 
@@ -233,11 +234,16 @@ impl LazyPlayback {
     }
 
     /// Starts a background thread that creates the libmpv engine when a
-    /// pending command needs it. Must be called with `state` locked.
+    /// pending command needs it (or when `force` pre-warms it on stream click).
+    /// Must be called with `state` locked.
     fn spawn_start(self: &Arc<Self>, state: &mut LazyPlaybackState) {
+        self.spawn_start_inner(state, false);
+    }
+
+    fn spawn_start_inner(self: &Arc<Self>, state: &mut LazyPlaybackState, force: bool) {
         if state.runtime.is_some()
             || state.start_in_flight_epoch.is_some()
-            || !state.has_starting_command()
+            || (!force && !state.has_starting_command())
         {
             return;
         }
@@ -245,6 +251,7 @@ impl LazyPlayback {
         state.start_in_flight_epoch = Some(epoch);
         tracing::info!(
             hardware_decoding = self.config.hardware_decoding,
+            prewarm = force,
             "starting libmpv playback engine on demand"
         );
         let engine = Arc::clone(self);
@@ -307,6 +314,11 @@ impl LazyPlayback {
                     }
                 }
                 drop(state);
+                // Immediately wake the Slint event loop so `BeforeRendering`
+                // creates the render context on the very next frame (no 25ms poll wait).
+                if let Some(wake) = self.ready_wake.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+                    wake();
+                }
                 tracing::info!(
                     elapsed_ms = started_at.elapsed().as_millis(),
                     "libmpv playback engine started"
@@ -343,6 +355,7 @@ impl PlaybackController {
             engine: Arc::new(LazyPlayback {
                 config,
                 event_sink: Arc::new(event_sink),
+                ready_wake: Mutex::new(None),
                 state: Mutex::new(LazyPlaybackState {
                     runtime: None,
                     controller: None,
@@ -436,11 +449,18 @@ impl PlaybackController {
     }
 
     /// Requests an asynchronous engine start when the player becomes visible
-    /// before any command has asked for the engine. Replays the persistent
-    /// preferences once the engine is ready.
+    /// or right when the user clicks a stream (parallel with Debrid resolution).
     pub fn request_start(&self) {
         let mut state = self.engine.lock_state();
-        LazyPlayback::spawn_start(&self.engine, &mut state);
+        LazyPlayback::spawn_start_inner(&self.engine, &mut state, true);
+    }
+
+    pub fn set_ready_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) {
+        *self
+            .engine
+            .ready_wake
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(wake);
     }
 
     pub fn omniphony_decoder_available(&self) -> bool {
@@ -1736,6 +1756,15 @@ impl NativePlayback {
                 dispatch_shader_update(&download_controller, &download_ui, update);
             });
         }
+        let wake_weak = ui.as_weak();
+        controller.set_ready_wake(Arc::new(move || {
+            let wake_weak = wake_weak.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = wake_weak.upgrade() && ui.get_show_player() {
+                    ui.window().request_redraw();
+                }
+            });
+        }));
         install_renderer(
             ui,
             controller.clone(),
@@ -3376,6 +3405,7 @@ impl NativePlaybackBridge {
             let state = self.state.clone();
             let session = self.session.clone();
             let core = core.clone();
+            let weak = ui.as_weak();
             move || {
                 let state_val = read_state(&state).clone();
                 let mut session_lock = lock_session(&session);
@@ -3383,29 +3413,50 @@ impl NativePlaybackBridge {
                     state_val.time,
                     &session_lock.tidb_segments,
                 )
+                .filter(|segment| {
+                    crate::config::with_config(|config| match segment.segment_type.as_str() {
+                        "intro" => config.tidb_show_intro,
+                        "recap" => config.tidb_show_recap,
+                        "credits" => config.tidb_show_credits,
+                        "preview" => config.tidb_show_preview,
+                        _ => false,
+                    })
+                })
                 .map(|segment| (segment.segment_type.as_str(), segment.end_secs));
 
-                if let Some((segment_type, end_secs)) = active_segment {
+                let target_end = if let Some((segment_type, end_secs)) = active_segment {
                     tracing::info!(%segment_type, end_secs, "skipping TheIntroDB segment");
-                    log_command(controller.send(PlaybackCommand::SeekAbsolute(end_secs)));
-                    session_lock.last_time = end_secs.round().max(0.0) as u64;
-                    dispatch_player(
-                        &core,
-                        ActionPlayer::Seek {
-                            time: end_secs.round().max(0.0) as u64,
-                            duration: state_val.duration.round().max(0.0) as u64,
-                            device: PLAYER_DEVICE.to_owned(),
-                        },
-                    );
+                    Some(end_secs)
                 } else if let Some((chapter_kind, end_secs)) = embedded_chapter_skip(&state_val) {
                     tracing::info!(?chapter_kind, end_secs, "skipping embedded chapter");
-                    log_command(controller.send(PlaybackCommand::SeekAbsolute(end_secs)));
-                    session_lock.last_time = end_secs.round().max(0.0) as u64;
+                    Some(end_secs)
+                } else {
+                    None
+                };
+
+                if let Some(end_secs) = target_end {
+                    let clamped = end_secs.max(0.0);
+                    log_command(controller.send(PlaybackCommand::SeekAbsolute(clamped)));
+                    session_lock.last_time = clamped.round() as u64;
+                    session_lock.last_skip_button_state = Some(SkipButtonState::Hidden);
+                    let duration = state_val.duration;
+                    drop(session_lock);
+
+                    // Immediately sync the seek bar & elapsed label on the UI thread
+                    // so skipping feels instantaneous (zero visual lag or desync).
+                    if let Some(ui) = weak.upgrade() {
+                        ui.set_player_show_skip_button(false);
+                        ui.set_player_elapsed_time_str(format_time(clamped).into());
+                        if duration > 0.0 {
+                            ui.set_player_progress((clamped / duration).clamp(0.0, 1.0) as f32);
+                        }
+                    }
+
                     dispatch_player(
                         &core,
                         ActionPlayer::Seek {
-                            time: end_secs.round().max(0.0) as u64,
-                            duration: state_val.duration.round().max(0.0) as u64,
+                            time: clamped.round() as u64,
+                            duration: duration.round().max(0.0) as u64,
                             device: PLAYER_DEVICE.to_owned(),
                         },
                     );
@@ -3499,6 +3550,20 @@ impl NativePlaybackBridge {
             None
         };
         self.thumbnails.set_enabled(enabled, current_source);
+    }
+
+    /// Pre-warm D3D11 and libmpv in parallel the instant the user clicks a stream,
+    /// overlapping engine initialization with Debrid/URL resolution.
+    pub fn prewarm_for_playback(&self, ui: &MainWindow) {
+        let redraw_weak = ui.as_weak();
+        crate::gpu_prewarm::spawn(move || {
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = redraw_weak.upgrade() && ui.get_show_player() {
+                    ui.window().request_redraw();
+                }
+            });
+        });
+        self.controller.request_start();
     }
 
     /// Preserve same-media playback state across an explicit in-player source
@@ -5038,6 +5103,12 @@ fn install_renderer(
                                     if let Some(ui) = redraw_weak.upgrade() {
                                         ui.set_player_video_frame(slint::Image::default());
                                         ui.set_player_has_video_frame(false);
+                                        ui.set_player_progress(0.0);
+                                        ui.set_player_elapsed_time_str("00:00".into());
+                                        ui.set_player_total_time_str("00:00".into());
+                                        ui.set_player_duration_seconds(0.0);
+                                        ui.set_player_buffered_percent(0.0);
+                                        ui.set_player_show_skip_button(false);
                                     }
                                     i_slint_renderer_skia::purge_gpu_caches();
                                 });

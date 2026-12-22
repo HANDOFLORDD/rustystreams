@@ -797,47 +797,60 @@ export component PlayerPage inherits Rectangle {
 
 
 
-    // Match the web player: buffering is a transparent, pulsing Stremio mark.
-    // The foreground fill follows torrent/cache progress while the faded mark
-    // remains visible behind it. Video is never covered by an opaque scrim.
-    if (!has-video-frame) : Rectangle {
-        width: 100%;
-        height: 100%;
-        background: transparent;
+    // Refined Obsidian Forge cinema loading/buffering ring spinner — compact,
+    // unobtrusive, and smooth at any refresh rate (never an oversized square icon).
+    if ((!has-video-frame && error-message == "") || (has-video-frame && buffering && error-message == "")) : loading-spinner := Rectangle {
+        private property <float> spin-phase: mod(animation-tick() / 1ms, 900) / 900.0;
+        private property <angle> spin-start: self.spin-phase * 360deg;
+        private property <angle> spin-end: self.spin-start + 105deg;
+        private property <length> ring-size: has-video-frame ? 44px : 52px;
+
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: self.ring-size + 16px;
+        height: self.ring-size + 16px;
+        border-radius: self.width / 2;
+        background: #08080bb8;
+        border-width: 1px;
+        border-color: Theme.card-border.with-alpha(0.75);
         z: 20;
 
-        buffer-mark := Rectangle {
-            width: buffer-pulse ? buffer-logo-size * 1.05 : buffer-logo-size;
-            height: buffer-pulse ? buffer-logo-size * 1.05 : buffer-logo-size;
+        // Hairline background track circle
+        Rectangle {
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
+            width: loading-spinner.ring-size - 12px;
+            height: loading-spinner.ring-size - 12px;
+            border-radius: self.width / 2;
             background: transparent;
-            opacity: buffer-pulse ? 1.0 : 0.4;
+            border-width: 2.5px;
+            border-color: Theme.primary-foreground.with-alpha(0.14);
+        }
 
-            animate width { duration: 1s; easing: ease-in-out; }
-            animate height { duration: 1s; easing: ease-in-out; }
-            animate opacity { duration: 1s; easing: ease-in-out; }
+        // Smooth rotating molten-orange arc
+        Path {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: loading-spinner.ring-size - 12px;
+            height: loading-spinner.ring-size - 12px;
+            viewbox-width: 40;
+            viewbox-height: 40;
+            stroke: Theme.primary-accent;
+            stroke-width: 2.75px;
+            stroke-line-cap: round;
+            fill: transparent;
 
-            Image {
-                width: 100%;
-                height: 100%;
-                source: @image-url("../assets/images/rustystreams_symbol.png");
-                image-fit: contain;
-                opacity: 0.2;
+            MoveTo {
+                x: 20 + 18 * cos(loading-spinner.spin-start);
+                y: 20 + 18 * sin(loading-spinner.spin-start);
             }
-
-            Rectangle {
-                width: parent.width * max(0.0, min(100.0, buffer-visual-progress)) / 100.0;
-                height: parent.height;
-                clip: true;
-                background: transparent;
-
-                Image {
-                    width: buffer-mark.width;
-                    height: buffer-mark.height;
-                    source: @image-url("../assets/images/rustystreams_symbol.png");
-                    image-fit: contain;
-                }
+            ArcTo {
+                radius-x: 18;
+                radius-y: 18;
+                x: 20 + 18 * cos(loading-spinner.spin-end);
+                y: 20 + 18 * sin(loading-spinner.spin-end);
+                sweep: true;
+                large-arc: false;
             }
         }
     }
@@ -1148,36 +1161,47 @@ export component PlayerPage inherits Rectangle {
 
     if (show-skip-button) : Rectangle {
         x: parent.width - self.width - 48px;
-        y: parent.height - self.height - (controls-visible ? 230px : 120px);
-        width: 170px;
-        height: 48px;
-        background: touch-area.has-hover ? Theme.card-background.with-alpha(0.95) : Theme.modal-background.with-alpha(0.85);
+        y: parent.height - self.height - (controls-visible ? 220px : 112px);
+        min-width: 152px;
+        height: 44px;
+        background: touch-area.has-hover ? Theme.card-background.with-alpha(0.96) : Theme.modal-background.with-alpha(0.90);
         border-radius: self.height / 2;
         border-width: 1px;
-        border-color: Theme.divider;
+        border-color: touch-area.has-hover ? Theme.primary-accent : Theme.card-border;
         z: 160;
 
         animate y { duration: Theme.motion-panel; easing: ease-out; }
-        animate background { duration: Theme.motion-fast; }
+        animate background, border-color { duration: Theme.motion-fast; }
 
         touch-area := TouchArea {
+            mouse-cursor: pointer;
             clicked => { root.skip-segment(); }
         }
 
         HorizontalLayout {
+            padding-left: 18px;
+            padding-right: 22px;
             alignment: center;
             spacing: 8px;
 
-            Image {
-                source: @image-url("../assets/images/icons/chevron-forward.svg");
-                width: 18px;
-                height: 18px;
-                colorize: Theme.text-primary;
+            Rectangle {
+                width: 16px;
+                background: transparent;
+
+                Image {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    source: @image-url("../assets/images/icons/chevron-forward.svg");
+                    width: 16px;
+                    height: 16px;
+                    colorize: Theme.primary-accent;
+                    image-fit: contain;
+                }
             }
 
             Text {
                 text: root.skip-button-label;
-                color: Theme.text-primary;
+                color: Theme.primary-foreground;
                 font-size: 14px;
                 font-weight: 600;
                 vertical-alignment: center;

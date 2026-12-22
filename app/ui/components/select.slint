@@ -24,7 +24,12 @@ export component SelectField inherits Rectangle {
     height: 2.75 * root.unit;
     border-radius: root.height / 2;
     background: root.surface-color;
-    z: root.open ? 10000 : 0;
+    border-width: 1px;
+    border-color: label-button.has-hover || label-button.has-focus
+        ? Theme.primary-accent.with-alpha(0.65)
+        : Theme.card-border;
+
+    animate border-color { duration: Theme.motion-fast; }
 
     pure function translate-option(val: string) -> string {
         return val == "All" ? @tr("ALL" => "All") :
@@ -89,15 +94,12 @@ export component SelectField inherits Rectangle {
         enabled: root.enabled;
         accessible-name: root.value == "" ? translate-option(root.placeholder) : translate-option(root.value);
         clicked => {
-            root.open = !root.open;
+            // PopupWindow auto-closes on outside clicks (including clicking this button
+            // while open), so whenever this click handler runs the popup is closed and
+            // we must open it cleanly without mutating external one-way `open`/`value` bindings.
+            popup.show();
             root.toggle();
-            if (!root.open) {
-                popup.close();
-                root.closed();
-            } else {
-                popup.show();
-                root.opened();
-            }
+            root.opened();
         }
 
         HorizontalLayout {
@@ -141,17 +143,20 @@ export component SelectField inherits Rectangle {
 
     popup := PopupWindow {
         x: 0px;
-        y: root.height + 2px;
+        y: root.height + 4px;
         width: root.width;
         height: root.options.length == 0
             ? 3 * root.unit
-            : min(root.options.length, 7) * 2.5 * root.unit;
+            : min(root.options.length, 7) * 2.6 * root.unit;
+        close-policy: PopupClosePolicy.close-on-click-outside;
 
         menu := Rectangle {
             width: 100%;
             height: 100%;
             border-radius: Theme.border-radius;
             background: Theme.modal-color;
+            border-width: 1px;
+            border-color: Theme.card-border;
             drop-shadow-blur: Theme.outer-glow-blur;
             drop-shadow-color: Theme.outer-glow-color;
             clip: true;
@@ -179,42 +184,47 @@ export component SelectField inherits Rectangle {
 
                     for option[index] in root.options : option-button := ButtonSurface {
                         horizontal-stretch: 1;
-                        height: 2.5 * root.unit;
+                        height: 2.6 * root.unit;
                         enabled: root.option-enabled.length == 0
                             ? true
                             : (index < root.option-enabled.length ? root.option-enabled[index] : true);
                         accessible-name: translate-option(option);
                         background: self.has-hover || self.has-focus
-                            ? Theme.overlay-color
-                            : transparent;
+                            ? Theme.primary-accent.with-alpha(0.14)
+                            : (option == root.value ? Theme.overlay-color.with-alpha(0.65) : transparent);
                         clicked => {
-                            root.value = option;
-                            root.open = false;
-                            root.selected(option);
                             popup.close();
+                            root.selected(option);
+                            root.closed();
                         }
 
                         HorizontalLayout {
-                            padding-left: root.unit;
-                            padding-right: root.unit;
-                            padding-top: 0.5 * root.unit;
-                            padding-bottom: 0.5 * root.unit;
-                            spacing: root.unit;
+                            padding-left: 1.1 * root.unit;
+                            padding-right: 1.1 * root.unit;
+                            spacing: 0.75 * root.unit;
 
                             Text {
                                 horizontal-stretch: 1;
                                 text: translate-option(option);
-                                color: Theme.primary-foreground;
-                                font-size: root.unit;
+                                color: option == root.value ? Theme.primary-accent : Theme.primary-foreground;
+                                font-size: 0.96 * root.unit;
+                                font-weight: option == root.value ? 650 : 500;
                                 vertical-alignment: center;
                                 overflow: elide;
                             }
 
                             if (option == root.value) : Rectangle {
                                 width: 0.5 * root.unit;
-                                height: 0.5 * root.unit;
-                                border-radius: self.width / 2;
-                                background: Theme.secondary-accent;
+                                background: transparent;
+
+                                Rectangle {
+                                    x: 0px;
+                                    y: (parent.height - self.height) / 2;
+                                    width: 0.5 * root.unit;
+                                    height: 0.5 * root.unit;
+                                    border-radius: self.width / 2;
+                                    background: Theme.primary-accent;
+                                }
                             }
                         }
                     }

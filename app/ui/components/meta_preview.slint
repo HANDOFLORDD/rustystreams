@@ -574,29 +574,21 @@ export component MetaPreview inherits Rectangle {
                 link-selected(value) => { root.link-selected(value); }
             }
 
-            if (!root.compact && root.description != "") : Rectangle {
-                min-height: 6 * root.unit;
-                background: transparent;
+            if (!root.compact && root.description != "") : VerticalLayout {
+                spacing: 0.45 * root.unit;
 
                 Text {
-                    x: 0px;
-                    y: 0px;
-                    width: parent.width;
-                    height: 1.2 * root.unit;
                     text: @tr("SUMMARY" => "Summary");
                     color: Theme.primary-foreground;
-                    opacity: 0.3;
-                    font-size: 0.95 * root.unit;
+                    opacity: 0.4;
+                    font-size: 0.9 * root.unit;
                     font-weight: 700;
                 }
                 Text {
-                    x: 0px;
-                    y: 1.5 * root.unit;
-                    width: parent.width;
-                    min-height: 4.5 * root.unit;
                     text: root.description;
                     color: Theme.primary-foreground;
-                    font-size: root.unit;
+                    opacity: 0.88;
+                    font-size: 0.98 * root.unit;
                     wrap: word-wrap;
                 }
             }

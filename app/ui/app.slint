@@ -417,6 +417,9 @@ export component MainWindow inherits Window {
     in-out property <string> library-active-sort: "Last Watched";
     in-out property <bool> library-authenticated: false;
     in-out property <bool> library-continue-watching-mode: false;
+    in-out property <bool> library-import-busy: false;
+    in-out property <string> library-import-status: "";
+    in-out property <bool> library-import-is-error: false;
     in-out property <[AddonItem]> addons-list: [];
     in-out property <[AddonItem]> addons-community-list: [];
     in-out property <bool> addons-community-available: false;
@@ -618,6 +621,8 @@ export component MainWindow inherits Window {
     in-out property <bool> detail-in-stream-view: false;
     in-out property <string> detail-episode-search-query: "";
     in-out property <string> detail-share-url: "";
+    in-out property <bool> detail-liked: false;
+    in-out property <bool> detail-loved: false;
 
     callback details-episode-search-changed(string);
     callback details-toggle-episode-watched(string);
@@ -626,6 +631,7 @@ export component MainWindow inherits Window {
     callback details-copy-download-link(string);
     callback details-toggle-season-watched(int);
     callback details-manual-episode-selected(int, int);
+    callback details-rating-requested(string, bool);
     callback details-share-copy(string);
     callback details-share-social(string, string);
     callback details-ranking-mode-changed(string);
@@ -984,6 +990,8 @@ export component MainWindow inherits Window {
     callback library-local-add-root(string);
     callback library-local-rescan();
     callback library-local-play(string);
+    callback import-stremio-library();
+    callback dismiss-library-import-status();
 
     // Addons page callbacks
     callback install-addon(string);
@@ -1780,6 +1788,9 @@ export component MainWindow inherits Window {
                         active-sort: library-active-sort;
                         authenticated: library-authenticated;
                         continue-watching-mode: root.library-continue-watching-mode;
+                        import-busy: library-import-busy;
+                        import-status: library-import-status;
+                        import-is-error: library-import-is-error;
                         type-open: root.debug-preview-enabled && root.debug-preview-page == 2
                             && root.debug-preview-state == "type-dropdown";
                         sort-open: root.debug-preview-enabled && root.debug-preview-page == 2
@@ -1805,6 +1816,8 @@ export component MainWindow inherits Window {
                         local-add-root(path) => { library-local-add-root(path); }
                         local-rescan => { library-local-rescan(); }
                         local-play(id) => { library-local-play(id); }
+                        import-stremio-library => { import-stremio-library(); }
+                        dismiss-import-status => { dismiss-library-import-status(); }
                         poster-requested(url) => { request-poster(url); }
                         scroll-y <=> library-scroll-y;
                     }
@@ -2343,6 +2356,9 @@ export component MainWindow inherits Window {
                 details-manual-episode-selected(season, episode);
             }
             open-addons => { root.tab-changed(3); }
+            liked: detail-liked;
+            loved: detail-loved;
+            rating-requested(kind, active) => { details-rating-requested(kind, active); }
             import-busy: addons-import-busy;
             import-status: addons-import-status;
             import-is-error: addons-import-is-error;

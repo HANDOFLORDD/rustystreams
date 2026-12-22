@@ -101,8 +101,14 @@ pub fn setup_ui_callbacks(
                 return;
             };
 
-            if switching_in_player && let Some(bridge) = native_playback_bridge.as_ref() {
-                bridge.prepare_stream_switch();
+            if let Some(bridge) = native_playback_bridge.as_ref() {
+                if switching_in_player {
+                    bridge.prepare_stream_switch();
+                } else if let Some(ui) = ui_weak.upgrade() {
+                    // Kick off D3D11 + libmpv initialization in parallel with
+                    // Debrid unrestriction so first frame arrives in milliseconds.
+                    bridge.prewarm_for_playback(&ui);
+                }
             }
 
             let ui_weak = ui_weak.clone();
@@ -150,6 +156,12 @@ pub fn setup_ui_callbacks(
                         ui.set_player_loading(true);
                         ui.set_player_buffering(false);
                         ui.set_player_buffering_percent(0.0);
+                        ui.set_player_progress(0.0);
+                        ui.set_player_elapsed_time_str("00:00".into());
+                        ui.set_player_total_time_str("00:00".into());
+                        ui.set_player_duration_seconds(0.0);
+                        ui.set_player_buffered_percent(0.0);
+                        ui.set_player_show_skip_button(false);
                         ui.set_player_controls_visible(true);
                         ui.set_player_is_series(is_series);
                         if is_series {

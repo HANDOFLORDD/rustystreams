@@ -47,6 +47,12 @@ pub(crate) fn project_stream_selection_views(
                 id: link.id.into(),
                 name: link.name.into(),
                 description: link.description.into(),
+                quality_badge: link.quality_badge.into(),
+                hdr_badge: link.hdr_badge.into(),
+                cache_badge: link.cache_badge.into(),
+                is_cached: link.is_cached,
+                title_line: link.title_line.into(),
+                meta_line: link.meta_line.into(),
                 provider: link.provider.into(),
                 thumbnail: link
                     .thumbnail
@@ -622,9 +628,17 @@ pub fn start_event_loop(
                             fingerprint.str(&stream.id);
                             fingerprint.str(&stream.name);
                             fingerprint.str(&stream.description);
+                            fingerprint.str(&stream.quality_badge);
+                            fingerprint.str(&stream.hdr_badge);
+                            fingerprint.str(&stream.cache_badge);
+                            fingerprint.bool(stream.is_cached);
+                            fingerprint.str(&stream.title_line);
+                            fingerprint.str(&stream.meta_line);
                             fingerprint.str(&stream.provider);
                             fingerprint.optional_str(stream.thumbnail.as_deref());
                             fingerprint.u64(stream.progress.to_bits().into());
+                            fingerprint.u64(stream.score as u64);
+                            fingerprint.bool(stream.filtered);
                         }
                         fingerprint.finish()
                     });

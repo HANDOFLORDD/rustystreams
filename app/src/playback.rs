@@ -44,6 +44,12 @@ pub struct StreamSelectionView {
     pub id: String,
     pub name: String,
     pub description: String,
+    pub quality_badge: String,
+    pub hdr_badge: String,
+    pub cache_badge: String,
+    pub is_cached: bool,
+    pub title_line: String,
+    pub meta_line: String,
     pub provider: String,
     pub thumbnail: Option<String>,
     pub progress: f32,
@@ -107,10 +113,16 @@ impl PlaybackSelections {
                     .find(|resource| resource.request.path.eq_no_extra(&selected.meta_path))
             })
             .map(|resource| resource.request.clone());
+        let stream_scope = details
+            .selected
+            .as_ref()
+            .and_then(|selected| selected.stream_path.as_ref())
+            .map(|path| format!("{}:{}", path.r#type, path.id))
+            .unwrap_or_default();
         let source_key = meta_request
             .as_ref()
-            .map(|request| format!("{}:{}", request.path.r#type, request.path.id))
-            .unwrap_or_default();
+            .map(|request| format!("{}:{}:{}", request.path.r#type, request.path.id, stream_scope))
+            .unwrap_or(stream_scope);
         let source_changed = {
             let mut current = self
                 .source_key
@@ -189,18 +201,37 @@ impl PlaybackSelections {
                     subtitles_path: Some(subtitles_path),
                 };
 
+                let raw_filename = stream.behavior_hints.filename.as_deref().unwrap_or_default();
+                let raw_binge = stream.behavior_hints.binge_group.as_deref().unwrap_or_default();
+                // Feed the complete un-truncated metadata into `stream-ranking` so
+                // multi-line Torrentio/Comet/MediaFusion details and `behaviorHints.filename`
+                // are never lost before resolution/HDR/debrid/size parsing.
+                let mut full_rank_description = description.clone();
+                if !raw_filename.is_empty() && !full_rank_description.contains(raw_filename) {
+                    if !full_rank_description.is_empty() {
+                        full_rank_description.push('\n');
+                    }
+                    full_rank_description.push_str(raw_filename);
+                }
+                if !raw_binge.is_empty() && !full_rank_description.contains(raw_binge) {
+                    if !full_rank_description.is_empty() {
+                        full_rank_description.push('\n');
+                    }
+                    full_rank_description.push_str(raw_binge);
+                }
+
                 let seeders = stream
                     .behavior_hints
                     .other
                     .get("seeders")
                     .and_then(serde_json::Value::as_u64)
                     .and_then(|seeders| u32::try_from(seeders).ok())
-                    .or_else(|| stream_ranking::parse_seeders_from_text(&description))
+                    .or_else(|| stream_ranking::parse_seeders_from_text(&full_rank_description))
                     .or_else(|| stream_ranking::parse_seeders_from_text(&name));
                 let size_bytes = stream
                     .behavior_hints
                     .video_size
-                    .or_else(|| stream_ranking::parse_size_bytes_from_text(&description))
+                    .or_else(|| stream_ranking::parse_size_bytes_from_text(&full_rank_description))
                     .or_else(|| stream_ranking::parse_size_bytes_from_text(&name));
                 let formatted_description = stream_ranking::format_stream_description(
                     &name,
@@ -208,6 +239,23 @@ impl PlaybackSelections {
                     size_bytes,
                     seeders,
                 );
+                let provider_label = provider_names
+                    .get(resource.request.base.as_str())
+                    .map(|name| (*name).to_owned())
+                    .unwrap_or_else(|| {
+                        resource
+                            .request
+                            .base
+                            .host_str()
+                            .unwrap_or("Addon")
+                            .to_owned()
+                    });
+                let debrid_state = self
+                    .debrid_availability
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .get(&stream_selection_id(resource_index, stream_index))
+                    .copied();
 
                 next_entries.insert(
                     id.clone(),
@@ -220,10 +268,36 @@ impl PlaybackSelections {
                         },
                     },
                 );
+                let rank_input = stream_ranking::RankInput {
+                    id: id.clone(),
+                    name: name.clone(),
+                    description: full_rank_description,
+                    addon: resource.request.base.to_string(),
+                    original_index: rank_inputs.len(),
+                    size_bytes,
+                    seeders,
+                    debrid: debrid_state,
+                };
+                let parsed_for_card = stream_ranking::parse_stream(&rank_input);
+                let card = stream_ranking::build_stream_card_display(
+                    &name,
+                    &description,
+                    &provider_label,
+                    &parsed_for_card,
+                    size_bytes,
+                    seeders,
+                    debrid_state,
+                );
                 views.push(StreamSelectionView {
                     id: id.clone(),
                     name: name.clone(),
                     description: formatted_description.clone(),
+                    quality_badge: card.quality_badge,
+                    hdr_badge: card.hdr_badge,
+                    cache_badge: card.cache_badge,
+                    is_cached: card.is_cached,
+                    title_line: card.title_line,
+                    meta_line: card.meta_line,
                     thumbnail: stream.thumbnail.clone(),
                     progress: stream
                         .behavior_hints
@@ -232,36 +306,12 @@ impl PlaybackSelections {
                         .and_then(serde_json::Value::as_f64)
                         .map(|progress| (progress / 100.0).clamp(0.0, 1.0) as f32)
                         .unwrap_or_default(),
-                    provider: provider_names
-                        .get(resource.request.base.as_str())
-                        .map(|name| (*name).to_owned())
-                        .unwrap_or_else(|| {
-                            resource
-                                .request
-                                .base
-                                .host_str()
-                                .unwrap_or("Addon")
-                                .to_owned()
-                        }),
+                    provider: provider_label,
                     score: 0,
                     score_reasons: Vec::new(),
                     filtered: false,
                 });
-                rank_inputs.push(stream_ranking::RankInput {
-                    id,
-                    name: name.clone(),
-                    description: formatted_description,
-                    addon: resource.request.base.to_string(),
-                    original_index: rank_inputs.len(),
-                    size_bytes,
-                    seeders,
-                    debrid: self
-                        .debrid_availability
-                        .read()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .get(&stream_selection_id(resource_index, stream_index))
-                        .copied(),
-                });
+                rank_inputs.push(rank_input);
             }
         }
 

@@ -26,8 +26,17 @@ component SocialShareButton inherits ButtonSurface {
 export component SharePrompt inherits Rectangle {
     in property <length> unit: Theme.root-font-size;
     in property <string> url: "";
+    private property <bool> copied: false;
     callback share-requested(string, string);
     callback copy-requested(string);
+
+    copied-timer := Timer {
+        interval: 2s;
+        running: root.copied;
+        triggered => {
+            root.copied = false;
+        }
+    }
 
     width: 30 * root.unit;
     height: 8.5 * root.unit;
@@ -91,22 +100,27 @@ export component SharePrompt inherits Rectangle {
         copy-button := ButtonSurface {
             x: parent.width - self.width;
             y: 0px;
-            width: 8 * root.unit;
+            width: 8.5 * root.unit;
             height: parent.height;
             border-top-left-radius: 0px;
             border-bottom-left-radius: 0px;
             border-top-right-radius: Theme.border-radius;
             border-bottom-right-radius: Theme.border-radius;
-            background: self.has-hover ? transparent : Theme.secondary-accent;
-            border-width: self.has-hover || self.has-focus ? Theme.focus-outline-size : 0px;
-            border-color: self.has-hover ? Theme.secondary-accent : Theme.primary-foreground;
-            accessible-name: @tr("Copy to clipboard");
-            clicked => { root.copy-requested(root.url); }
+            background: root.copied
+                ? Theme.success
+                : (self.has-hover ? Theme.accent-hover : Theme.primary-accent);
+            border-width: self.has-focus ? Theme.focus-outline-size : 0px;
+            border-color: Theme.primary-foreground;
+            accessible-name: root.copied ? @tr("Copied") : @tr("Copy to clipboard");
+            clicked => {
+                root.copy-requested(root.url);
+                root.copied = true;
+            }
 
             Rectangle {
                 x: (parent.width - self.width) / 2;
                 y: 0px;
-                width: 5 * root.unit;
+                width: 6.2 * root.unit;
                 height: parent.height;
                 background: transparent;
 
@@ -115,18 +129,21 @@ export component SharePrompt inherits Rectangle {
                     y: (parent.height - self.height) / 2;
                     width: 1.2 * root.unit;
                     height: 1.2 * root.unit;
-                    source: @image-url("../assets/images/icons/link.svg");
-                    colorize: Theme.primary-foreground;
+                    source: root.copied
+                        ? @image-url("../assets/images/icons/checkmark.svg")
+                        : @image-url("../assets/images/icons/link.svg");
+                    colorize: Theme.secondary-foreground;
                     image-fit: contain;
                 }
                 Text {
-                    x: 1.7 * root.unit;
+                    x: 1.65 * root.unit;
                     y: 0px;
                     width: parent.width - self.x;
                     height: parent.height;
-                    text: @tr("COPY" => "Copy");
-                    color: Theme.primary-foreground;
-                    font-size: 1.1 * root.unit;
+                    text: root.copied ? @tr("Copied!") : @tr("COPY" => "Copy");
+                    color: Theme.secondary-foreground;
+                    font-size: 1.0 * root.unit;
+                    font-weight: 700;
                     horizontal-alignment: center;
                     vertical-alignment: center;
                     overflow: elide;

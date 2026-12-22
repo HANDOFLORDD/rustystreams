@@ -310,6 +310,85 @@ pub fn setup(
         }
     });
 
+    ui.on_dismiss_library_import_status({
+        let ui_weak = ui_weak.clone();
+        move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_library_import_status("".into());
+                ui.set_library_import_is_error(false);
+            }
+        }
+    });
+
+    ui.on_import_stremio_library({
+        let runtime = runtime.clone();
+        let ui_weak = ui_weak.clone();
+        move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                if ui.get_library_import_busy() {
+                    return;
+                }
+                ui.set_library_import_busy(true);
+                ui.set_library_import_is_error(false);
+                ui.set_library_import_status("Scanning local Stremio library...".into());
+            }
+
+            let rt = runtime.clone();
+            let ui_weak = ui_weak.clone();
+            tokio::spawn(async move {
+                let discovered = tokio::task::spawn_blocking(
+                    crate::stremio_import::discover_local_stremio_library,
+                )
+                .await
+                .ok()
+                .flatten();
+
+                let Some(discovered) = discovered else {
+                    tracing::info!("no local Stremio library items found");
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = ui_weak.upgrade() {
+                            ui.set_library_import_busy(false);
+                            ui.set_library_import_is_error(true);
+                            ui.set_library_import_status(
+                                "No local Stremio library found. Open Stremio once so your watch history is synced locally."
+                                    .into(),
+                            );
+                        }
+                    });
+                    return;
+                };
+
+                let summary = crate::stremio_import::format_library_import_summary(
+                    &discovered.source_label,
+                    discovered.bookmarked_count,
+                    discovered.in_progress_count,
+                    discovered.total_count,
+                );
+                tracing::info!(
+                    source = %discovered.source_label,
+                    total = discovered.total_count,
+                    bookmarked = discovered.bookmarked_count,
+                    in_progress = discovered.in_progress_count,
+                    "importing local Stremio library"
+                );
+
+                crate::app_model::queue_pending_library_import(discovered.bucket);
+                rt.dispatch(RuntimeAction {
+                    field: None,
+                    action: Action::Ctx(stremio_core::runtime::msg::ActionCtx::SyncLibraryWithAPI),
+                });
+
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = ui_weak.upgrade() {
+                        ui.set_library_import_busy(false);
+                        ui.set_library_import_is_error(false);
+                        ui.set_library_import_status(summary.into());
+                    }
+                });
+            });
+        }
+    });
+
     ui.on_library_play_item({
         let runtime = runtime.clone();
         let ui_weak = ui_weak.clone();

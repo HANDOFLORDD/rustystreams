@@ -2,9 +2,12 @@ use std::{
     env,
     ffi::{CStr, c_char, c_void},
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 
 use libloading::Library;
+
+static CACHED_ORENDER_PROBE: OnceLock<Result<OrenderProbe, String>> = OnceLock::new();
 
 const ORENDER_ABI_MAJOR: u32 = 0;
 
@@ -21,6 +24,12 @@ pub(crate) struct OrenderProbe {
 }
 
 pub(crate) fn probe_orender() -> Result<OrenderProbe, String> {
+    CACHED_ORENDER_PROBE
+        .get_or_init(probe_orender_uncached)
+        .clone()
+}
+
+fn probe_orender_uncached() -> Result<OrenderProbe, String> {
     if let Some(explicit) = env::var_os("ORENDER_LIBRARY").filter(|path| !path.is_empty()) {
         let path = PathBuf::from(explicit);
         return inspect_library(&path).map_err(|error| format!("{}: {error}", path.display()));

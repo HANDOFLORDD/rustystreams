@@ -94,7 +94,7 @@ mod theintrodb;
 mod updater;
 
 // Re-exports/Usage
-pub use app_model::{AppModel, AppModelField};
+pub use app_model::{AppModel, AppModelField, InnerAppModel};
 pub use discord::DiscordRpc;
 pub use navigation::{DetailsPresentation, NavigationController, NavigationIntent, Tab};
 
@@ -641,7 +641,7 @@ async fn finish_startup(
     let (streaming_server, streaming_server_effects) = StreamingServer::new::<DesktopEnv>(&profile);
     let (local_search, local_search_effects) = LocalSearch::new::<DesktopEnv>();
 
-    let model = AppModel {
+    let model = AppModel::from_inner(InnerAppModel {
         ctx: Ctx::new(
             profile,
             library,
@@ -670,7 +670,7 @@ async fn finish_startup(
         installed_addons,
         addon_details: Default::default(),
         streaming_server,
-    };
+    });
 
     let mut all_effects = Vec::new();
     all_effects.extend(continue_watching_preview_effects);
@@ -744,6 +744,7 @@ async fn finish_startup(
     }
 
     let discord_rpc = Arc::new(discord::DiscordRpc::new());
+    models::details::hydrate_local_reactions().await;
     let playback_selections = Arc::new(playback::PlaybackSelections::default());
     if let Ok(Some(mode)) = profiles::setting(&active_profile_id, "stream-ranking-mode").await {
         let ranking_mode = match mode.as_str() {
@@ -1006,6 +1007,7 @@ fn setup_live_profile_switch(
                     tracing::warn!(%error, "could not pause every previous-profile download");
                 }
                 let token = target_core_profile.auth_key().cloned();
+                models::details::hydrate_local_reactions().await;
                 Ok((previous_id, token, true))
             }
             .await;

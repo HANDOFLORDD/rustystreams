@@ -39,10 +39,12 @@ export component ActionsGroup inherits Rectangle {
                 width: (root.compact ? 1.75 : 2) * root.unit;
                 height: (root.compact ? 1.75 : 2) * root.unit;
                 source: action.icon;
-                colorize: Theme.primary-foreground;
-                opacity: action-button.has-hover || action-button.has-focus || action.active ? 1 : 0.7;
+                colorize: action.active
+                    ? (action.id == "love" ? #f43f5e : Theme.primary-accent)
+                    : Theme.primary-foreground;
+                opacity: action-button.has-hover || action-button.has-focus || action.active ? 1 : 0.72;
                 image-fit: contain;
-                animate opacity { duration: Theme.motion-fast; }
+                animate opacity, colorize { duration: Theme.motion-fast; }
             }
         }
     }

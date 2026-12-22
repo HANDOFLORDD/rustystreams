@@ -7,6 +7,12 @@ export component StreamRow inherits Rectangle {
     in property <length> unit: 16px;
     in property <string> name;
     in property <string> description;
+    in property <string> quality-badge: "";
+    in property <string> hdr-badge: "";
+    in property <string> cache-badge: "";
+    in property <bool> is-cached: false;
+    in property <string> title-line: "";
+    in property <string> meta-line: "";
     in property <string> score-label: "";
     in property <string> score-details: "";
     in property <bool> filtered: false;
@@ -17,18 +23,23 @@ export component StreamRow inherits Rectangle {
     callback play;
     callback context-requested(length, length);
 
-    height: 5.6 * root.unit;
+    private property <bool> is-4k: root.quality-badge == "4K" || root.quality-badge == "8K";
+    private property <string> resolved-title: root.title-line != "" ? root.title-line : root.description;
+
+    height: 6.4 * root.unit;
     border-radius: Theme.border-radius;
     border-width: 1px;
     border-color: root.selected || area.has-hover
-        ? Theme.primary-accent.with-alpha(0.65)
-        : Theme.card-border;
-    background: root.selected || area.has-hover ? Theme.overlay-hover : Theme.card-background.with-alpha(0.75);
+        ? Theme.primary-accent.with-alpha(0.75)
+        : (root.is-cached ? Theme.card-border.brighter(0.18) : Theme.card-border);
+    background: root.selected || area.has-hover
+        ? Theme.overlay-hover
+        : Theme.card-background.with-alpha(0.88);
 
     animate border-color, background { duration: Theme.motion-fast; }
 
     accessible-role: button;
-    accessible-label: root.name + " " + root.description + " " + root.score-details;
+    accessible-label: root.quality-badge + " " + root.cache-badge + " " + root.resolved-title + " " + root.meta-line;
     accessible-action-default => { root.play(); }
 
     area := TouchArea {
@@ -42,124 +53,189 @@ export component StreamRow inherits Rectangle {
     }
 
     HorizontalLayout {
-        padding-left: root.unit;
-        padding-right: root.unit;
-        spacing: root.unit;
-        alignment: center;
+        padding-left: 0.85 * root.unit;
+        padding-right: 0.85 * root.unit;
+        spacing: 0.9 * root.unit;
 
-        stream-info := Rectangle {
-            width: 7.5 * root.unit;
-            height: 4.2 * root.unit;
-            border-radius: 0.35 * root.unit;
-            background: Theme.overlay-color;
-            clip: true;
+        // Left badge column (vertically centered inside full-height wrapper)
+        Rectangle {
+            width: 6.4 * root.unit;
+            background: transparent;
 
-            if (root.has-thumbnail) : FallbackImage {
+            stream-info := Rectangle {
+                y: (parent.height - self.height) / 2;
                 width: parent.width;
-                height: parent.height;
-                source: root.thumbnail;
-                contain: false;
+                height: 4.8 * root.unit;
+                border-radius: 0.55 * root.unit;
+                background: root.is-cached
+                    ? Theme.primary-accent.with-alpha(0.12)
+                    : Theme.overlay-color;
+                border-width: 1px;
+                border-color: root.is-cached
+                    ? Theme.primary-accent.with-alpha(0.42)
+                    : Theme.card-border;
+                clip: true;
 
-                Image {
-                    x: (parent.width - self.width) / 2;
-                    y: (parent.height - self.height) / 2;
-                    width: 1.5 * root.unit;
-                    height: 1.5 * root.unit;
-                    source: @image-url("../assets/images/icons/link.svg");
-                    colorize: Theme.text-secondary;
-                    image-fit: contain;
-                }
-            }
-
-            if (!root.has-thumbnail) : Text {
-                x: 0.65 * root.unit;
-                width: parent.width - 1.3 * root.unit;
-                height: parent.height;
-                text: root.name;
-                color: Theme.text-primary;
-                opacity: 0.88;
-                font-size: 0.9 * root.unit;
-                font-weight: 600;
-                overflow: elide;
-                vertical-alignment: center;
-                horizontal-alignment: center;
-            }
-
-            if (root.progress > 0) : Rectangle {
-                y: parent.height - 0.3 * root.unit;
-                width: parent.width;
-                height: 0.3 * root.unit;
-                background: Theme.background.with-alpha(0.7);
-
-                Rectangle {
-                    width: parent.width * root.progress.clamp(0, 1);
+                if (root.has-thumbnail) : FallbackImage {
+                    width: parent.width;
                     height: parent.height;
-                    background: Theme.accent;
+                    source: root.thumbnail;
+                    contain: false;
+
+                    Image {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        width: 1.5 * root.unit;
+                        height: 1.5 * root.unit;
+                        source: @image-url("../assets/images/icons/link.svg");
+                        colorize: Theme.text-secondary;
+                        image-fit: contain;
+                    }
+                }
+
+                if (!root.has-thumbnail && root.quality-badge != "") : VerticalLayout {
+                    width: parent.width;
+                    height: parent.height;
+                    padding-left: 0.35 * root.unit;
+                    padding-right: 0.35 * root.unit;
+                    alignment: center;
+                    spacing: 0.14 * root.unit;
+
+                    Text {
+                        text: root.quality-badge;
+                        color: root.is-4k ? Theme.primary-accent : Theme.primary-foreground;
+                        font-size: 1.05 * root.unit;
+                        font-weight: 800;
+                        horizontal-alignment: center;
+                        overflow: elide;
+                    }
+
+                    if (root.hdr-badge != "") : Text {
+                        text: root.hdr-badge;
+                        color: Theme.primary-foreground;
+                        opacity: 0.82;
+                        font-size: 0.68 * root.unit;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        overflow: elide;
+                    }
+
+                    if (root.cache-badge != "") : Text {
+                        text: root.cache-badge;
+                        color: root.is-cached ? Theme.success : Theme.text-secondary;
+                        font-size: 0.72 * root.unit;
+                        font-weight: root.is-cached ? 700 : 500;
+                        horizontal-alignment: center;
+                        overflow: elide;
+                    }
+                }
+
+                if (!root.has-thumbnail && root.quality-badge == "") : Text {
+                    x: 0.5 * root.unit;
+                    width: parent.width - root.unit;
+                    height: parent.height;
+                    text: root.name;
+                    color: Theme.text-primary;
+                    opacity: 0.9;
+                    font-size: 0.85 * root.unit;
+                    font-weight: 600;
+                    wrap: word-wrap;
+                    overflow: elide;
+                    vertical-alignment: center;
+                    horizontal-alignment: center;
+                }
+
+                if (root.progress > 0) : Rectangle {
+                    y: parent.height - 0.25 * root.unit;
+                    width: parent.width;
+                    height: 0.25 * root.unit;
+                    background: Theme.background.with-alpha(0.75);
+
+                    Rectangle {
+                        width: parent.width * root.progress.clamp(0, 1);
+                        height: parent.height;
+                        background: Theme.primary-accent;
+                    }
                 }
             }
         }
 
+        // Middle structured text stack (never shrinks or reflows on hover)
         VerticalLayout {
             horizontal-stretch: 1;
             alignment: center;
-            spacing: 0.2 * root.unit;
+            spacing: 0.4 * root.unit;
 
             Text {
-                text: root.description;
-                color: Theme.text-primary;
-                opacity: 0.88;
-                font-size: 0.95 * root.unit;
+                height: 2.55 * root.unit;
+                text: root.resolved-title;
+                color: Theme.primary-foreground;
+                opacity: area.has-hover || root.selected ? 1.0 : 0.92;
+                font-size: 0.9 * root.unit;
+                font-weight: 550;
                 wrap: word-wrap;
                 overflow: elide;
-            }
-        }
-
-        if (root.score-label != "") : Rectangle {
-            width: 3.75 * root.unit;
-            height: 1.8 * root.unit;
-            border-radius: self.height / 2;
-            background: root.filtered
-                ? Theme.danger.with-alpha(0.22)
-                : Theme.accent.with-alpha(0.2);
-
-            Text {
-                width: parent.width;
-                height: parent.height;
-                text: root.score-label;
-                color: root.filtered ? Theme.danger : Theme.accent;
-                font-size: 0.78 * root.unit;
-                font-weight: 650;
-                horizontal-alignment: center;
                 vertical-alignment: center;
             }
 
-            TouchArea {
-                mouse-cursor: help;
-                accessible-role: text;
-                accessible-label: root.score-details;
+            if (root.meta-line != "") : Text {
+                height: 1.25 * root.unit;
+                text: root.meta-line;
+                color: Theme.text-secondary;
+                font-size: 0.78 * root.unit;
+                font-weight: 500;
+                overflow: elide;
+                vertical-alignment: center;
             }
         }
 
-        if (root.selected || area.has-hover) : Rectangle {
-            width: 3 * root.unit;
-            height: parent.height;
+        // Right fixed-width indicator (score badge or crisp play icon on hover; zero layout shift)
+        if (root.score-label != "" || root.selected || area.has-hover) : Rectangle {
+            width: 3.1 * root.unit;
             background: transparent;
 
-            play-button := Rectangle {
+            if (root.selected || area.has-hover) : Rectangle {
+                x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
-                width: 3 * root.unit;
-                height: 3 * root.unit;
+                width: 2.5 * root.unit;
+                height: 2.5 * root.unit;
                 border-radius: self.width / 2;
-                background: Theme.success;
+                background: Theme.primary-accent;
 
                 Image {
-                    x: (parent.width - self.width) / 2;
+                    x: (parent.width - self.width) / 2 + 1px;
                     y: (parent.height - self.height) / 2;
-                    width: 1.4 * root.unit;
-                    height: 1.4 * root.unit;
+                    width: 1.15 * root.unit;
+                    height: 1.15 * root.unit;
                     source: @image-url("../assets/images/icons/play.svg");
-                    colorize: Theme.text-primary;
+                    colorize: Theme.secondary-foreground;
                     image-fit: contain;
+                }
+            }
+
+            if (!(root.selected || area.has-hover) && root.score-label != "") : Rectangle {
+                x: 0px;
+                y: (parent.height - self.height) / 2;
+                width: parent.width;
+                height: 1.75 * root.unit;
+                border-radius: self.height / 2;
+                background: root.filtered
+                    ? Theme.danger.with-alpha(0.18)
+                    : Theme.primary-accent.with-alpha(0.14);
+                border-width: 1px;
+                border-color: root.filtered
+                    ? Theme.danger.with-alpha(0.45)
+                    : Theme.primary-accent.with-alpha(0.32);
+
+                Text {
+                    width: parent.width;
+                    height: parent.height;
+                    text: root.score-label;
+                    color: root.filtered ? Theme.danger : Theme.primary-accent;
+                    font-size: 0.74 * root.unit;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
                 }
             }
         }

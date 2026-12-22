@@ -17,7 +17,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use stremio_core::types::addon::Descriptor;
+use stremio_core::types::{
+    addon::Descriptor,
+    library::{LibraryBucket, LibraryItem},
+};
 use url::Url;
 
 const LEVELDB_TABLE_MAGIC: u64 = 0xdb47_7524_8b80_fb57;
@@ -32,6 +35,15 @@ pub struct DiscoveredStremioAddons {
     /// Manifest URLs whose cached manifest JSON failed strict deserialization
     /// and should be fetched over HTTPS as a fallback.
     pub fallback_manifest_urls: Vec<Url>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DiscoveredStremioLibrary {
+    pub source_label: String,
+    pub bucket: LibraryBucket,
+    pub bookmarked_count: usize,
+    pub in_progress_count: usize,
+    pub total_count: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -57,6 +69,95 @@ struct LevelDbEntry {
 pub fn discover_local_stremio_addons() -> Option<DiscoveredStremioAddons> {
     let sources = candidate_sources();
     discover_from_sources(&sources)
+}
+
+/// Discover the freshest local Stremio library (bookmarks, watched episodes,
+/// Continue Watching shows, and exact millisecond playback progress).
+///
+/// Strips Stremio's `uid` to `None` so everything stays 100% local and account-free.
+pub fn discover_local_stremio_library() -> Option<DiscoveredStremioLibrary> {
+    let sources = candidate_sources();
+    discover_library_from_sources(&sources)
+}
+
+fn discover_library_from_sources(sources: &[CandidateSource]) -> Option<DiscoveredStremioLibrary> {
+    let mut best: Option<((usize, usize, Reverse<u8>, u64), DiscoveredStremioLibrary)> = None;
+
+    for source in sources {
+        if !source.leveldb_dir.is_dir() {
+            continue;
+        }
+        let Some((bucket, seq)) =
+            read_latest_library_from_leveldb(&source.leveldb_dir, source.require_stremio_origin)
+        else {
+            continue;
+        };
+
+        let total_count = bucket.items.len();
+        if total_count == 0 {
+            continue;
+        }
+        let bookmarked_count = bucket
+            .items
+            .values()
+            .filter(|item| !item.removed && !item.temp)
+            .count();
+        let in_progress_count = bucket
+            .items
+            .values()
+            .filter(|item| item.state.time_offset > 0 || item.state.times_watched > 0)
+            .count();
+
+        let score = (
+            total_count,
+            bookmarked_count + in_progress_count,
+            Reverse(source.priority),
+            seq,
+        );
+        let candidate = DiscoveredStremioLibrary {
+            source_label: source.label.to_owned(),
+            bucket,
+            bookmarked_count,
+            in_progress_count,
+            total_count,
+        };
+
+        let replace = match &best {
+            None => true,
+            Some((best_score, _)) => score > *best_score,
+        };
+        if replace {
+            best = Some((score, candidate));
+        }
+    }
+
+    best.map(|(_, found)| found)
+}
+
+pub fn format_library_import_summary(
+    source_label: &str,
+    bookmarked_count: usize,
+    in_progress_count: usize,
+    total_count: usize,
+) -> String {
+    if total_count == 0 {
+        return format!("No library items found in {source_label}.");
+    }
+    let mut details = Vec::new();
+    if bookmarked_count > 0 {
+        details.push(format!("{bookmarked_count} bookmarked"));
+    }
+    if in_progress_count > 0 {
+        details.push(format!("{in_progress_count} with watch progress"));
+    }
+    if details.is_empty() {
+        format!("Imported {total_count} library items from {source_label}.")
+    } else {
+        format!(
+            "Imported {total_count} items from {source_label} ({}).",
+            details.join(", ")
+        )
+    }
 }
 
 fn discover_from_sources(sources: &[CandidateSource]) -> Option<DiscoveredStremioAddons> {
@@ -469,6 +570,146 @@ fn read_latest_profile_from_leveldb(
     }
 
     best.map(|(_, parsed, seq, auth_present)| (parsed, seq, auth_present))
+}
+
+fn read_latest_library_from_leveldb(
+    leveldb_dir: &Path,
+    require_stremio_origin: bool,
+) -> Option<(LibraryBucket, u64)> {
+    let read_dir = fs::read_dir(leveldb_dir).ok()?;
+    let mut latest_by_key: HashMap<Vec<u8>, (u64, u64, bool, Vec<u8>)> = HashMap::new();
+
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase());
+        let is_table = matches!(ext.as_deref(), Some("ldb" | "sst"));
+        let is_log = matches!(ext.as_deref(), Some("log"));
+        if !is_table && !is_log {
+            continue;
+        }
+        if let Ok(meta) = fs::metadata(&path)
+            && meta.len() > MAX_LEVELDB_FILE_BYTES
+        {
+            continue;
+        }
+        let file_num = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        let Ok(bytes) = read_file_shared(&path) else {
+            continue;
+        };
+        let entries = if is_table {
+            parse_leveldb_sstable(&bytes)
+        } else {
+            parse_leveldb_log(&bytes)
+        };
+        for item in entries {
+            if !is_stremio_library_key(&item.user_key, require_stremio_origin) {
+                continue;
+            }
+            let rank = (item.seq, file_num);
+            let replace = match latest_by_key.get(&item.user_key) {
+                None => true,
+                Some((prev_seq, prev_file, _, _)) => rank >= (*prev_seq, *prev_file),
+            };
+            if replace {
+                latest_by_key.insert(
+                    item.user_key,
+                    (item.seq, file_num, item.is_put, item.value),
+                );
+            }
+        }
+    }
+
+    let mut merged = LibraryBucket::new(None, Vec::new());
+    let mut max_seq = 0u64;
+
+    for (_key, (seq, _file_num, is_put, raw_val)) in latest_by_key {
+        if !is_put || raw_val.is_empty() {
+            continue;
+        }
+        let Some(json_str) = decode_chromium_storage_value(&raw_val) else {
+            continue;
+        };
+        if let Some(bucket) = parse_library_bucket_json(&json_str)
+            && !bucket.items.is_empty()
+        {
+            max_seq = max_seq.max(seq);
+            merged.merge_bucket(bucket);
+        }
+    }
+
+    // Ensure local zero-account ownership (`uid = None`).
+    merged.uid = None;
+    if merged.items.is_empty() {
+        None
+    } else {
+        Some((merged, max_seq))
+    }
+}
+
+fn is_stremio_library_key(user_key: &[u8], require_stremio_origin: bool) -> bool {
+    let suffixes: &[&[u8]] = &[
+        b"\x01library_recent",
+        b"\x00library_recent",
+        b"library_recent",
+        b"\x01library",
+        b"\x00library",
+        b"library",
+        b"\x00l\x00i\x00b\x00r\x00a\x00r\x00y\x00_\x00r\x00e\x00c\x00e\x00n\x00t",
+        b"\x00l\x00i\x00b\x00r\x00a\x00r\x00y",
+    ];
+    if !suffixes.iter().any(|s| user_key.ends_with(s)) {
+        return false;
+    }
+
+    let key_lower = String::from_utf8_lossy(user_key).to_ascii_lowercase();
+    let has_stremio_origin = key_lower.contains("stremio.com") || key_lower.contains("strem.io");
+
+    if require_stremio_origin {
+        has_stremio_origin
+    } else {
+        has_stremio_origin
+            || key_lower.contains("localhost")
+            || key_lower.contains("127.0.0.1")
+            || user_key == b"library_recent"
+            || user_key == b"library"
+    }
+}
+
+fn parse_library_bucket_json(json_str: &str) -> Option<LibraryBucket> {
+    let trimmed = json_str.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    if let Ok(mut bucket) = serde_json::from_str::<LibraryBucket>(trimmed) {
+        // Strip Stremio cloud uid so the bucket stays 100% local.
+        bucket.uid = None;
+        return Some(bucket);
+    }
+
+    // Resilient per-item fallback if one historical entry has a legacy schema quirk.
+    let root: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+    let items_map = root.get("items")?.as_object()?;
+    let mut parsed_items = Vec::with_capacity(items_map.len());
+    for raw_item in items_map.values() {
+        if let Ok(item) = serde_json::from_value::<LibraryItem>(raw_item.clone()) {
+            parsed_items.push(item);
+        }
+    }
+    if parsed_items.is_empty() {
+        None
+    } else {
+        Some(LibraryBucket::new(None, parsed_items))
+    }
 }
 
 fn read_file_shared(path: &Path) -> io::Result<Vec<u8>> {
@@ -1172,6 +1413,15 @@ mod tests {
             assert!(!found.descriptors.is_empty() || !found.fallback_manifest_urls.is_empty());
         } else {
             println!("no local Stremio installation found");
+        }
+
+        if let Some(lib) = discover_local_stremio_library() {
+            println!(
+                "library source={} total={} bookmarked={} in_progress={}",
+                lib.source_label, lib.total_count, lib.bookmarked_count, lib.in_progress_count
+            );
+            assert!(lib.total_count > 0);
+            assert!(lib.bucket.uid.is_none());
         }
     }
 }

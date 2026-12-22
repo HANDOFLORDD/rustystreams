@@ -32,7 +32,12 @@ export component Slider inherits Rectangle {
     callback hover-position-changed(float);
     callback hover-left();
 
-    private property <float> value-position: root.normalize(root.value);
+    private property <bool> dragging: false;
+    private property <float> drag-value: root.minimum;
+    // Keep external one-way `value:` bindings intact forever: during active pointer
+    // scrubbing we preview `drag-value`, otherwise we render the live bound `value`.
+    private property <float> displayed-value: root.dragging ? root.drag-value : root.value;
+    private property <float> value-position: root.normalize(root.displayed-value);
     private property <float> buffered-position: root.normalize(root.buffered);
     private property <length> track-width: max(1px, root.width - 2 * root.track-inset);
     private property <length> current-thumb-size:
@@ -47,7 +52,7 @@ export component Slider inherits Rectangle {
     accessible-role: slider;
     accessible-enabled: root.enabled;
     accessible-orientation: Orientation.horizontal;
-    accessible-value: root.value;
+    accessible-value: root.displayed-value;
     accessible-value-minimum: root.minimum;
     accessible-value-maximum: root.maximum;
     accessible-value-step: root.step;
@@ -55,10 +60,20 @@ export component Slider inherits Rectangle {
     accessible-action-set-value(candidate) => {
         if (candidate.is-float()) {
             root.set-value(candidate.to-float());
+            root.released(root.drag-value);
+            root.completed(root.drag-value);
         }
     }
-    accessible-action-increment => { root.set-value(root.value + root.step); }
-    accessible-action-decrement => { root.set-value(root.value - root.step); }
+    accessible-action-increment => {
+        root.set-value(root.displayed-value + root.step);
+        root.released(root.drag-value);
+        root.completed(root.drag-value);
+    }
+    accessible-action-decrement => {
+        root.set-value(root.displayed-value - root.step);
+        root.released(root.drag-value);
+        root.completed(root.drag-value);
+    }
 
     pure function normalize(candidate: float) -> float {
         if (root.maximum <= root.minimum) {
@@ -83,8 +98,9 @@ export component Slider inherits Rectangle {
             return;
         }
         let next = max(root.minimum, min(root.maximum, candidate));
-        if (next != root.value) {
-            root.value = next;
+        let prev = root.displayed-value;
+        root.drag-value = next;
+        if (next != prev) {
             root.changed(next);
             root.slid(next);
         }
@@ -187,14 +203,19 @@ export component Slider inherits Rectangle {
             }
             if (event.kind == PointerEventKind.down) {
                 slider-focus.focus();
+                root.dragging = true;
                 root.update-from-pointer();
             } else if (event.kind == PointerEventKind.up) {
                 root.update-from-pointer();
-                root.released(root.value);
-                root.completed(root.value);
+                let committed = root.drag-value;
+                root.dragging = false;
+                root.released(committed);
+                root.completed(committed);
             } else if (event.kind == PointerEventKind.cancel) {
-                root.released(root.value);
-                root.completed(root.value);
+                let committed = root.drag-value;
+                root.dragging = false;
+                root.released(committed);
+                root.completed(committed);
             }
         }
         moved => {
@@ -231,15 +252,19 @@ export component Slider inherits Rectangle {
         enabled: root.enabled;
         key-pressed(event) => {
             if (event.text == Key.RightArrow || event.text == Key.UpArrow) {
-                root.set-value(root.value + root.step);
+                root.dragging = true;
+                root.set-value(root.displayed-value + root.step);
                 return accept;
             } else if (event.text == Key.LeftArrow || event.text == Key.DownArrow) {
-                root.set-value(root.value - root.step);
+                root.dragging = true;
+                root.set-value(root.displayed-value - root.step);
                 return accept;
             } else if (event.text == Key.Home) {
+                root.dragging = true;
                 root.set-value(root.minimum);
                 return accept;
             } else if (event.text == Key.End) {
+                root.dragging = true;
                 root.set-value(root.maximum);
                 return accept;
             }
@@ -249,8 +274,10 @@ export component Slider inherits Rectangle {
             if (event.text == Key.RightArrow || event.text == Key.UpArrow
                 || event.text == Key.LeftArrow || event.text == Key.DownArrow
                 || event.text == Key.Home || event.text == Key.End) {
-                root.released(root.value);
-                root.completed(root.value);
+                let committed = root.drag-value;
+                root.dragging = false;
+                root.released(committed);
+                root.completed(committed);
                 return accept;
             }
             reject
