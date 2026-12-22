@@ -1199,7 +1199,10 @@ pub fn sync(
         let is_series = meta_details
             .selected
             .as_ref()
-            .is_some_and(|selected| selected.meta_path.r#type == "series");
+            .is_some_and(|selected| {
+                selected.meta_path.r#type == "series"
+                    || (selected.meta_path.r#type == "anime" && meta_item.videos.len() > 1)
+            });
 
         // Reset route-local video state for a newly opened details route, even
         // when Core serves the same metadata from cache and emits no event.
@@ -1254,10 +1257,19 @@ pub fn sync(
         }
 
         if id_changed || route_opened {
-            let resumed_season = meta_details
-                .library_item
+            let explicit_video_id = meta_details
+                .selected
                 .as_ref()
-                .and_then(|item| item.state.video_id.as_deref())
+                .and_then(|s| s.stream_path.as_ref())
+                .map(|p| p.id.as_str())
+                .filter(|vid| !vid.is_empty() && *vid != selected_id);
+            let target_video_id = explicit_video_id.or_else(|| {
+                meta_details
+                    .library_item
+                    .as_ref()
+                    .and_then(|item| item.state.video_id.as_deref())
+            });
+            let resumed_season = target_video_id
                 .and_then(|video_id| meta_item.videos.iter().find(|video| video.id == video_id))
                 .and_then(|video| video.series_info.as_ref())
                 .map(|info| info.season as i32);
@@ -1267,12 +1279,20 @@ pub fn sync(
                 })
                 .flatten()
                 .unwrap_or(1);
+            let season_videos = if is_series {
+                series_videos(meta_item, preferred_season)
+            } else {
+                Vec::new()
+            };
+            let target_ep_idx = target_video_id
+                .and_then(|vid| season_videos.iter().position(|video| video.id == vid))
+                .unwrap_or(0);
             *get_active_season()
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = preferred_season;
             *get_active_episode_idx()
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = 0;
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = target_ep_idx;
             if let Ok(mut query) = get_search_query().lock() {
                 query.clear();
             }
@@ -1280,7 +1300,7 @@ pub fn sync(
                 cache.set(None);
             });
             ui.set_detail_episode_search_query("".into());
-            ui.set_detail_in_stream_view(false);
+            ui.set_detail_in_stream_view(is_series && explicit_video_id.is_some());
         }
 
         // Map EpisodeItem list

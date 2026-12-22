@@ -128,7 +128,7 @@ export component AppTray inherits SystemTrayIcon {
         }
         MenuSeparator { }
         MenuItem {
-            title: @tr("Open Stremio");
+            title: @tr("Open RustyStreams");
             activated => { root.open-window(); }
         }
         MenuItem {
@@ -148,7 +148,7 @@ export component AppTray inherits SystemTrayIcon {
                 : (root.update-state == 2
                     ? @tr("Update available") + ": v" + root.update-version
                     : (root.update-state == 3
-                        ? @tr("Stremio is up to date")
+                        ? @tr("RustyStreams is up to date")
                         : (root.update-state == 4
                             ? @tr("Update check failed")
                             : @tr("Current version") + ": v" + root.update-version))));
@@ -1219,11 +1219,19 @@ export component MainWindow inherits Window {
         KeyBinding {
             keys: @keys(Escape);
             enabled: !root.effective-show-player
-                && (root.shortcuts-modal-open || root.gamepad-modal-open);
+                && (root.shortcuts-modal-open
+                    || root.gamepad-modal-open
+                    || root.effective-show-details);
             activated => {
-                root.shortcuts-modal-open = false;
-                root.gamepad-modal-open = false;
-                app-shortcuts.focus();
+                if (root.shortcuts-modal-open || root.gamepad-modal-open) {
+                    root.shortcuts-modal-open = false;
+                    root.gamepad-modal-open = false;
+                    app-shortcuts.focus();
+                } else if (root.detail-in-stream-view) {
+                    root.detail-in-stream-view = false;
+                } else {
+                    root.navigation-back();
+                }
             }
         }
     }
@@ -1323,11 +1331,12 @@ export component MainWindow inherits Window {
                             suggestions: root.search-suggestions;
                             edited(value) => {
                                 global-search-edited(value);
-                                if (root.effective-active-tab == 1
-                                    || root.effective-active-tab == 8
-                                    || root.effective-active-tab == 9
-                                    || root.effective-active-tab == 10
-                                    || root.effective-active-tab == 11) {
+                                if (!root.theme-studio-open
+                                    && (root.effective-active-tab == 1
+                                        || root.effective-active-tab == 8
+                                        || root.effective-active-tab == 9
+                                        || root.effective-active-tab == 10
+                                        || root.effective-active-tab == 11)) {
                                     discover-search-changed(value);
                                 } else if (root.effective-active-tab == 2) {
                                     library-search-changed(value);
@@ -1338,7 +1347,19 @@ export component MainWindow inherits Window {
                                     global-search-submitted(value);
                                 }
                             }
-                            cleared => { global-search-edited(""); }
+                            cleared => {
+                                global-search-edited("");
+                                if (!root.theme-studio-open
+                                    && (root.effective-active-tab == 1
+                                        || root.effective-active-tab == 8
+                                        || root.effective-active-tab == 9
+                                        || root.effective-active-tab == 10
+                                        || root.effective-active-tab == 11)) {
+                                    discover-search-changed("");
+                                } else if (root.effective-active-tab == 2) {
+                                    library-search-changed("");
+                                }
+                            }
                             suggestion-selected(_id, _media-type, title) => {
                                 root.search-query = title;
                                 root.global-search-suggestion-selected(title);
@@ -1349,7 +1370,8 @@ export component MainWindow inherits Window {
                     HorizontalLayout {
                         spacing: 0.5 * root.ui-unit;
                         alignment: center;
-                        padding-top: 0.5 * root.ui-unit;
+                        padding-top: 1 * root.ui-unit;
+                        padding-bottom: 1 * root.ui-unit;
 
                         Rectangle {
                             width: 3.5 * root.ui-unit;
@@ -1357,15 +1379,17 @@ export component MainWindow inherits Window {
                             border-radius: 0.75 * root.ui-unit;
                             background: top-fullscreen.has-hover ? Theme.overlay : transparent;
                             top-fullscreen := TouchArea {
+                                mouse-cursor: pointer;
                                 clicked => { root.player-toggle-fullscreen(); }
                             }
-                             Image {
+                            Image {
                                 source: @image-url("assets/images/icons/maximize.svg");
                                 width: 2 * root.ui-unit;
                                 height: 2 * root.ui-unit;
                                 x: (parent.width - self.width) / 2;
                                 y: (parent.height - self.height) / 2;
-                                opacity: 0.6;
+                                colorize: Theme.primary-foreground;
+                                opacity: top-fullscreen.has-hover ? 0.95 : 0.7;
                                 image-fit: contain;
                             }
                         }
@@ -1377,6 +1401,7 @@ export component MainWindow inherits Window {
                             background: profile-area.has-hover ? Theme.overlay : transparent;
 
                             profile-area := TouchArea {
+                                mouse-cursor: pointer;
                                 clicked => { root.profile-menu-open = !root.profile-menu-open; }
                             }
 
@@ -1564,28 +1589,38 @@ export component MainWindow inherits Window {
 
                     Rectangle { horizontal-stretch: 1; background: transparent; }
                     Text {
-                        text: @tr("UPDATER_TITLE" => "A new version of Stremio is available");
-                        color: Theme.background;
+                        text: @tr("UPDATER_TITLE" => "A new version of RustyStreams is available");
+                        color: Theme.secondary-foreground;
                         font-size: root.ui-unit;
                         font-weight: 700;
                         vertical-alignment: center;
                     }
-                    PillButton {
-                        height: 2.5 * root.ui-unit;
-                        unit: root.ui-unit;
-                        label: @tr("UPDATER_INSTALL_BUTTON" => "Install");
-                        surface-color: Theme.text-primary;
-                        accent-color: Theme.background;
-                        clicked => { root.update-install(); }
+                    VerticalLayout {
+                        alignment: center;
+                        PillButton {
+                            height: 2.5 * root.ui-unit;
+                            unit: root.ui-unit;
+                            label: @tr("UPDATER_INSTALL_BUTTON" => "Install");
+                            surface-color: Theme.secondary-foreground;
+                            hover-color: Theme.secondary-foreground.with-alpha(0.85);
+                            foreground-color: Theme.primary-foreground;
+                            hover-foreground-color: Theme.primary-foreground;
+                            clicked => { root.update-install(); }
+                        }
                     }
                     Rectangle { horizontal-stretch: 1; background: transparent; }
-                    IconAction {
-                        width: 3 * root.ui-unit;
-                        height: 3 * root.ui-unit;
-                        unit: root.ui-unit;
-                        icon-source: @image-url("assets/images/icons/close.svg");
-                        accessible-name: @tr("BUTTON_CLOSE" => "Close");
-                        clicked => { root.updater-banner-dismissed = true; }
+                    VerticalLayout {
+                        alignment: center;
+                        IconAction {
+                            width: 3 * root.ui-unit;
+                            height: 3 * root.ui-unit;
+                            unit: root.ui-unit;
+                            icon-source: @image-url("assets/images/icons/close.svg");
+                            foreground-color: Theme.secondary-foreground;
+                            surface-color: transparent;
+                            accessible-name: @tr("BUTTON_CLOSE" => "Close");
+                            clicked => { root.updater-banner-dismissed = true; }
+                        }
                     }
                 }
             }
@@ -1659,6 +1694,9 @@ export component MainWindow inherits Window {
                         }
                         remove-continue-watching(id) => { remove-continue-watching(id); }
                         see-all-continue-watching() => {
+                            if (root.library-active-type == "Local") {
+                                root.library-active-type = "All";
+                            }
                             root.library-continue-watching-mode = true;
                             board-see-all-continue-watching();
                         }
@@ -1676,11 +1714,12 @@ export component MainWindow inherits Window {
                         hover-preview-dismissed => { root.hover-preview-schedule-dismiss(); }
                     }
 
-                    if (root.effective-active-tab == 1
-                        || root.effective-active-tab == 8
-                        || root.effective-active-tab == 9
-                        || root.effective-active-tab == 10
-                        || root.effective-active-tab == 11) : DiscoverPage {
+                    if (!root.theme-studio-open
+                        && (root.effective-active-tab == 1
+                            || root.effective-active-tab == 8
+                            || root.effective-active-tab == 9
+                            || root.effective-active-tab == 10
+                            || root.effective-active-tab == 11)) : DiscoverPage {
                         width: parent.width;
                         height: parent.height;
                         unit: root.ui-unit;
@@ -1784,8 +1823,8 @@ export component MainWindow inherits Window {
                         loading: root.debug-preview-enabled && root.debug-preview-page == 2
                             ? root.debug-preview-state == "loading"
                             : loading;
-                        active-type: library-active-type;
-                        active-sort: library-active-sort;
+                        active-type <=> library-active-type;
+                        active-sort <=> library-active-sort;
                         authenticated: library-authenticated;
                         continue-watching-mode: root.library-continue-watching-mode;
                         import-busy: library-import-busy;
@@ -1840,7 +1879,7 @@ export component MainWindow inherits Window {
                         import-status: addons-import-status;
                         import-is-error: addons-import-is-error;
                         scroll-y <=> addons-scroll-y;
-                        search-query: addons-search-query;
+                        search-query <=> addons-search-query;
                         loading: root.debug-preview-enabled && root.debug-preview-page == 3
                             ? root.debug-preview-state == "loading"
                             : loading;
@@ -2294,7 +2333,7 @@ export component MainWindow inherits Window {
             anonymous-icon: root.anonymous-icon;
 
             is-in-library: detail-is-in-library;
-            notifications-enabled: detail-notifications-enabled;
+            notifications-enabled <=> detail-notifications-enabled;
             is-watched: detail-is-watched;
             has-trailer: detail-has-trailer;
             trailer-selection-id: detail-trailer-selection-id;
@@ -2322,7 +2361,8 @@ export component MainWindow inherits Window {
                     || root.debug-preview-state == "series-stream-loading"
                     || root.debug-preview-state == "series-no-streams")
                 : detail-in-stream-view;
-            episode-search-query: detail-episode-search-query;
+            in-stream-view-changed(v) => { detail-in-stream-view = v; }
+            episode-search-query <=> detail-episode-search-query;
             share-url: detail-share-url;
 
             icon-play: root.icon-play;
@@ -2421,15 +2461,15 @@ export component MainWindow inherits Window {
             audio-tracks: player-audio-tracks;
             audio-track-languages: player-audio-track-languages;
             audio-track-labels: player-audio-track-labels;
-            active-subtitle-idx: player-active-subtitle-idx;
-            active-secondary-subtitle-idx: player-active-secondary-subtitle-idx;
-            active-audio-idx: player-active-audio-idx;
-            subtitle-delay-seconds: player-subtitle-delay-seconds;
-            subtitle-size-percent: player-subtitle-size-percent;
-            subtitle-offset-percent: player-subtitle-offset-percent;
-            secondary-subtitle-size-percent: player-secondary-subtitle-size-percent;
-            secondary-subtitle-offset-percent: player-secondary-subtitle-offset-percent;
-            audio-delay-seconds: player-audio-delay-seconds;
+            active-subtitle-idx <=> player-active-subtitle-idx;
+            active-secondary-subtitle-idx <=> player-active-secondary-subtitle-idx;
+            active-audio-idx <=> player-active-audio-idx;
+            subtitle-delay-seconds <=> player-subtitle-delay-seconds;
+            subtitle-size-percent <=> player-subtitle-size-percent;
+            subtitle-offset-percent <=> player-subtitle-offset-percent;
+            secondary-subtitle-size-percent <=> player-secondary-subtitle-size-percent;
+            secondary-subtitle-offset-percent <=> player-secondary-subtitle-offset-percent;
+            audio-delay-seconds <=> player-audio-delay-seconds;
             is-series: root.debug-preview-enabled && root.debug-preview-page == 8
                 ? true : player-is-series;
             available-seasons: player-seasons;
@@ -2448,14 +2488,14 @@ export component MainWindow inherits Window {
             active-season-watched: root.player-active-season-watched;
             next-episode-poster: root.player-next-episode-poster;
             next-popup-duration-seconds: root.settings-next-video-popup-duration.to-float();
-            playback-speed: player-playback-speed;
-            video-scale-mode: player-video-scale-mode;
+            playback-speed <=> player-playback-speed;
+            video-scale-mode <=> player-video-scale-mode;
             error-message: root.debug-preview-enabled && root.debug-preview-page == 8
                 ? (root.debug-preview-state == "player-error"
                     ? "The stream stopped unexpectedly. Select another stream and try again."
                     : "")
                 : player-error;
-            status-message: player-status-message;
+            status-message <=> player-status-message;
             last-capture-path: player-last-capture-path;
             ab-loop-a: player-ab-loop-a;
             ab-loop-b: player-ab-loop-b;
@@ -2836,7 +2876,7 @@ export component MainWindow inherits Window {
             z: 2000;
             unit: root.ui-unit;
             open: root.update-dialog-open;
-            title: @tr("UPDATER_TITLE" => "A new version of Stremio is available");
+            title: @tr("UPDATER_TITLE" => "A new version of RustyStreams is available");
             dialog-width: 42 * root.ui-unit;
             dialog-height: 34 * root.ui-unit;
             actions: [
@@ -2880,7 +2920,7 @@ export component MainWindow inherits Window {
                 spacing: root.ui-unit;
 
                 Text {
-                    text: @tr("Stremio v{} is ready to install", root.update-dialog-version);
+                    text: @tr("RustyStreams v{} is ready to install", root.update-dialog-version);
                     color: Theme.text-primary;
                     font-size: 1.15 * root.ui-unit;
                     font-weight: 700;
@@ -2908,7 +2948,7 @@ export component MainWindow inherits Window {
 
                 if (root.update-dialog-status-state != 0) : Text {
                     text: root.update-dialog-status-state == 1
-                        ? @tr("Downloading Stremio v{}…", root.update-dialog-version)
+                        ? @tr("Downloading RustyStreams v{}…", root.update-dialog-version)
                         : (root.update-dialog-status-state == 2
                             ? @tr("Could not open the GitHub release page.")
                             : @tr("The update could not be downloaded or launched."));

@@ -209,13 +209,27 @@ pub fn install_hover_preview_callbacks(
     ui.on_hover_preview_play({
         let ui_weak = ui_weak.clone();
         let runtime = runtime.clone();
+        let playback_selections = playback_selections.clone();
         let preview = preview.clone();
         move || {
             let (Some(ui), Some(meta_id)) = (ui_weak.upgrade(), preview.active_id()) else {
                 return;
             };
+            let media_type = resolve_trailer(&runtime, &playback_selections, &meta_id)
+                .and_then(|trailer| trailer.preview.map(|p| p.r#type))
+                .or_else(|| {
+                    runtime.model().ok().and_then(|model| {
+                        model
+                            .ctx
+                            .library
+                            .items
+                            .get(&meta_id)
+                            .map(|item| item.r#type.clone())
+                    })
+                });
             preview.dismiss();
             crate::models::details::open_details_route(&ui, &runtime, &navigation, &meta_id);
+            crate::models::details::load_meta_details_for_video(&runtime, meta_id, media_type, None);
         }
     });
 

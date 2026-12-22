@@ -53,7 +53,7 @@ type EngineEventSink = Arc<dyn Fn(PlaybackEvent) + Send + Sync>;
 
 /// Upper bound on non-persistent commands retained while the playback engine
 /// is still stopped (track selection, subtitles, A/B loop, `Load`, ...).
-const PENDING_COMMAND_LIMIT: usize = 64;
+const PENDING_COMMAND_LIMIT: usize = 256;
 
 /// Player-wide preferences that must survive both [`PlaybackController::park`]
 /// (the engine is torn down when the player closes) and an engine restart for
@@ -379,19 +379,27 @@ impl PlaybackController {
                 return controller.send(command);
             }
             // The engine exists but the GUI render context has not been
-            // created yet: hold ordering (especially `Load`) until ready.
+            // created yet: hold ordering (including persistent settings like
+            // shaders/volume/HDR that arrived after `finish_start`) until ready.
             match command {
                 PlaybackCommand::Shutdown | PlaybackCommand::Stop => {
                     state.pending.clear();
                     return controller.send(command);
                 }
-                command if !persistent => {
+                command => {
                     if state.pending.len() >= PENDING_COMMAND_LIMIT {
-                        state.pending.remove(0);
+                        if let Some(pos) = state
+                            .pending
+                            .iter()
+                            .position(|queued| !matches!(queued, PlaybackCommand::Load { .. }))
+                        {
+                            state.pending.remove(pos);
+                        } else {
+                            state.pending.remove(0);
+                        }
                     }
                     state.pending.push(command);
                 }
-                _ => {}
             }
             return Ok(());
         }
@@ -408,7 +416,15 @@ impl PlaybackController {
             command => {
                 let starts_engine = command_starts_playback_engine(&command);
                 if state.pending.len() >= PENDING_COMMAND_LIMIT {
-                    state.pending.remove(0);
+                    if let Some(pos) = state
+                        .pending
+                        .iter()
+                        .position(|queued| !matches!(queued, PlaybackCommand::Load { .. }))
+                    {
+                        state.pending.remove(pos);
+                    } else {
+                        state.pending.remove(0);
+                    }
                 }
                 state.pending.push(command);
                 if starts_engine {
@@ -884,6 +900,7 @@ impl PlaybackEventInbox {
 #[derive(Default)]
 struct PlayerUiProjectionCache {
     previous: Option<Arc<PlaybackState>>,
+    subtitle_catalog_len: usize,
 }
 
 #[derive(Default)]
@@ -891,6 +908,27 @@ struct UiStateScheduler {
     pending: AtomicBool,
     generation: AtomicU64,
     projection: Mutex<PlayerUiProjectionCache>,
+}
+
+impl UiStateScheduler {
+    fn reset_projection(&self) {
+        let mut projection = self
+            .projection
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        projection.previous = None;
+        projection.subtitle_catalog_len = 0;
+    }
+}
+
+#[derive(Clone, Debug)]
+enum SubtitleMenuEntry {
+    Loaded {
+        id: String,
+        external: bool,
+        language: Option<String>,
+    },
+    Catalog(ExternalSubtitle),
 }
 
 #[derive(Clone, PartialEq)]
@@ -1004,6 +1042,10 @@ struct SessionState {
     playback_generation: u64,
     last_skip_button_state: Option<SkipButtonState>,
     skip_cooldown_until: Option<Instant>,
+    pending_seek_target: Option<(f64, Instant)>,
+    pending_secondary_subtitle_url: Option<String>,
+    projected_subtitle_entries: Vec<SubtitleMenuEntry>,
+    auto_addon_subtitle_requested: bool,
     video_hash_resolved: bool,
     cached_video_hash: Option<String>,
     episode_selector_meta_id: Option<String>,
@@ -1029,6 +1071,9 @@ impl SessionState {
     fn begin_subtitle_reload(&mut self) {
         self.loaded_subtitle_urls.clear();
         self.media_loaded = false;
+        self.auto_addon_subtitle_requested = false;
+        self.pending_secondary_subtitle_url = None;
+        self.projected_subtitle_entries.clear();
         subtitle_origins()
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1036,22 +1081,29 @@ impl SessionState {
     }
 
     fn register_subtitles(&mut self, subtitles: impl IntoIterator<Item = ExternalSubtitle>) {
+        let mut added = Vec::new();
         for subtitle in subtitles {
             if !self
                 .subtitle_catalog
                 .iter()
                 .any(|known| known.url == subtitle.url)
             {
+                added.push(subtitle.clone());
                 self.subtitle_catalog.push(subtitle);
             }
         }
+        if !added.is_empty() {
+            record_subtitle_origins(&added);
+        }
     }
 
+    #[cfg(test)]
     fn on_file_loaded(&mut self) -> Vec<ExternalSubtitle> {
         self.media_loaded = true;
         self.take_pending_subtitles()
     }
 
+    #[cfg(test)]
     fn take_pending_subtitles(&mut self) -> Vec<ExternalSubtitle> {
         if !self.media_loaded {
             return Vec::new();
@@ -1064,6 +1116,137 @@ impl SessionState {
         }
         pending
     }
+
+    /// Marks the media as loaded and selects at most a small bounded set of
+    /// subtitles to auto-attach to MPV (stream-carried tracks capped at 4, plus
+    /// at most 1 best-matching preferred-language addon track when auto-select
+    /// is enabled and no embedded track already matches). Every other addon
+    /// subtitle stays in `subtitle_catalog` and loads on-demand when picked.
+    fn take_auto_subtitles(
+        &mut self,
+        preferred_language: Option<&str>,
+        auto_select: bool,
+        has_matching_embedded: bool,
+    ) -> Vec<(ExternalSubtitle, bool)> {
+        if !self.media_loaded {
+            return Vec::new();
+        }
+        let mut selected = Vec::new();
+        // Stream-carried subtitles (explicitly attached to the stream, capped at 4 total).
+        let mut stream_added = self
+            .subtitle_catalog
+            .iter()
+            .filter(|s| {
+                s.origin == STREAM_SUBTITLE_ORIGIN && self.loaded_subtitle_urls.contains(&s.url)
+            })
+            .count();
+        for subtitle in &self.subtitle_catalog {
+            if subtitle.origin == STREAM_SUBTITLE_ORIGIN && stream_added < 4 {
+                if self.loaded_subtitle_urls.insert(subtitle.url.clone()) {
+                    selected.push((subtitle.clone(), false));
+                    stream_added += 1;
+                }
+            }
+        }
+        // Auto-select at most 1 best matching addon subtitle for the user's
+        // preferred language so we never flood MPV's command queue or rate-limit
+        // OpenSubtitles with 100-300 simultaneous HTTP fetches.
+        if auto_select
+            && !has_matching_embedded
+            && !self.auto_addon_subtitle_requested
+            && let Some(pref) = preferred_language
+                .map(str::trim)
+                .filter(|lang| !lang.is_empty() && !lang.eq_ignore_ascii_case("none"))
+        {
+            if let Some(best) = self.subtitle_catalog.iter().find(|subtitle| {
+                subtitle.origin != STREAM_SUBTITLE_ORIGIN
+                    && !self.loaded_subtitle_urls.contains(&subtitle.url)
+                    && subtitle
+                        .language
+                        .as_deref()
+                        .is_some_and(|lang| languages_match(lang, pref))
+            }) {
+                self.auto_addon_subtitle_requested = true;
+                self.loaded_subtitle_urls.insert(best.url.clone());
+                selected.push((best.clone(), true));
+            }
+        }
+        selected
+    }
+}
+
+fn canonical_language_tag(code: &str) -> String {
+    let base = code
+        .trim()
+        .split(['-', '_'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match base.as_str() {
+        "en" | "eng" | "english" => "eng".to_owned(),
+        "ar" | "ara" | "arabic" => "ara".to_owned(),
+        "es" | "spa" | "spanish" => "spa".to_owned(),
+        "fr" | "fre" | "fra" | "french" => "fra".to_owned(),
+        "de" | "ger" | "deu" | "german" => "deu".to_owned(),
+        "it" | "ita" | "italian" => "ita".to_owned(),
+        "pt" | "por" | "portuguese" => "por".to_owned(),
+        "ru" | "rus" | "russian" => "rus".to_owned(),
+        "zh" | "zho" | "chi" | "chinese" => "zho".to_owned(),
+        "ja" | "jpn" | "japanese" => "jpn".to_owned(),
+        "ko" | "kor" | "korean" => "kor".to_owned(),
+        "hi" | "hin" | "hindi" => "hin".to_owned(),
+        "tr" | "tur" | "turkish" => "tur".to_owned(),
+        "nl" | "nld" | "dut" | "dutch" => "nld".to_owned(),
+        "pl" | "pol" | "polish" => "pol".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+fn languages_match(a: &str, b: &str) -> bool {
+    let ca = canonical_language_tag(a);
+    let cb = canonical_language_tag(b);
+    !ca.is_empty() && ca == cb
+}
+
+fn external_subtitle_label(subtitle: &ExternalSubtitle) -> String {
+    subtitle
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|title| !title.is_empty() && !title.starts_with("http"))
+        .map_or_else(
+            || language_label(subtitle.language.as_deref()),
+            ToOwned::to_owned,
+        )
+}
+
+fn subtitle_auto_prefs(
+    core: &Arc<Runtime<DesktopEnv, AppModel>>,
+    state: &PlaybackState,
+) -> (Option<String>, bool, bool) {
+    let (preferred_lang, auto_select) = core
+        .model()
+        .ok()
+        .map(|model| {
+            (
+                model.ctx.profile.settings.subtitles_language.clone(),
+                model.ctx.profile.settings.subtitles_auto_select,
+            )
+        })
+        .unwrap_or((None, false));
+    let has_matching_embedded = preferred_lang
+        .as_deref()
+        .filter(|lang| !lang.is_empty() && !lang.eq_ignore_ascii_case("none"))
+        .is_some_and(|pref| {
+            state.subtitle_tracks.iter().any(|track| {
+                !track.external
+                    && track
+                        .language
+                        .as_deref()
+                        .is_some_and(|lang| languages_match(lang, pref))
+            })
+        });
+    (preferred_lang, auto_select, has_matching_embedded)
 }
 
 /// Core requests subtitles from every installed add-on that offers the resource
@@ -1099,23 +1282,19 @@ fn collect_player_subtitles(
 
 fn send_external_subtitles(
     controller: &PlaybackController,
-    subtitles: Vec<ExternalSubtitle>,
-    ui: &slint::Weak<MainWindow>,
+    subtitles: Vec<(ExternalSubtitle, bool)>,
 ) {
-    // Recorded here rather than at the call sites: subtitles reach MPV both
-    // from `sync_player` and from the file-loaded handler, and only tracks whose
-    // origin was registered can show their add-on name in the menu.
-    record_subtitle_origins(&subtitles);
-    for subtitle in subtitles {
-        send_or_show(
-            controller,
-            PlaybackCommand::AddSubtitle {
-                url: subtitle.url,
-                title: subtitle.title,
-                language: subtitle.language,
-            },
-            ui,
-        );
+    // External subtitle attachment is strictly best-effort and must NEVER
+    // invoke `show_player_error` (which would cover active video playback).
+    let raw: Vec<ExternalSubtitle> = subtitles.iter().map(|(sub, _)| sub.clone()).collect();
+    record_subtitle_origins(&raw);
+    for (subtitle, select) in subtitles {
+        log_command(controller.send(PlaybackCommand::AddSubtitle {
+            url: subtitle.url,
+            title: subtitle.title,
+            language: subtitle.language,
+            select,
+        }));
     }
 }
 
@@ -1570,6 +1749,7 @@ pub struct NativePlaybackBridge {
     discord_rpc: Arc<crate::discord::DiscordRpc>,
     media_session: Arc<crate::media_session::MediaSession>,
     autohide_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    ui_state_scheduler: Arc<UiStateScheduler>,
     runtime_handle: tokio::runtime::Handle,
     shaders: SharedShaderCoordinator,
     thumbnails: crate::thumbnail_preview::ThumbnailPreview,
@@ -1839,6 +2019,7 @@ impl NativePlayback {
             discord_rpc,
             media_session,
             autohide_task: autohide_task.clone(),
+            ui_state_scheduler: ui_state_scheduler.clone(),
             runtime_handle,
             shaders: shader_coordinator,
             thumbnails,
@@ -1960,16 +2141,32 @@ impl NativePlaybackBridge {
             session.last_time = 0;
             session.last_paused = None;
             session.load_requested_at = Some(Instant::now());
+            session.last_skip_button_state = None;
+            session.skip_cooldown_until = None;
+            session.pending_seek_target = None;
             session.recovery.reset_for_source();
             session.episode_selector_meta_id = None;
             session.episode_selector_video_id = None;
             session.episode_selector_fingerprint = None;
         }
+        self.ui_state_scheduler.reset_projection();
+        self.core.dispatch(RuntimeAction {
+            field: Some(AppModelField::Player),
+            action: Action::Unload,
+        });
         navigation.dispatch_and_project(ui, NavigationIntent::OpenPlayer);
         ui.set_player_title(title.into());
         ui.set_player_stream_name("Local media".into());
         ui.set_player_is_series(false);
         ui.set_player_loading(true);
+        ui.set_player_buffering(false);
+        ui.set_player_buffering_percent(0.0);
+        ui.set_player_progress(0.0);
+        ui.set_player_elapsed_time_str("00:00".into());
+        ui.set_player_total_time_str("00:00".into());
+        ui.set_player_duration_seconds(0.0);
+        ui.set_player_buffered_percent(0.0);
+        ui.set_player_show_skip_button(false);
         ui.set_player_error("".into());
         ui.set_player_video_frame(slint::Image::default());
         ui.set_player_has_video_frame(false);
@@ -2302,10 +2499,14 @@ impl NativePlaybackBridge {
                 session.last_discord_paused = None;
                 session.tidb_fetched_id = None;
                 session.tidb_segments.clear();
+                session.last_skip_button_state = None;
+                session.skip_cooldown_until = None;
+                session.pending_seek_target = None;
                 Some((session.playback_generation, url.clone(), start_at))
             }
         };
         if let Some((generation, url, start_at)) = pending_load {
+            self.ui_state_scheduler.reset_projection();
             log_command(
                 self.controller
                     .send(PlaybackCommand::SetAbLoop { a: None, b: None }),
@@ -2340,18 +2541,38 @@ impl NativePlaybackBridge {
         if !navigation.is_player_visible() {
             return;
         }
-        let is_loaded = read_state(&self.state).loaded;
-        let pending_subtitles = {
+        let snapshot = read_state(&self.state).clone();
+        let (preferred_lang, auto_select, has_matching_embedded) =
+            subtitle_auto_prefs(&self.core, &snapshot);
+        let (catalog_changed, auto_subtitles) = {
             let mut session = lock_session(&self.session);
+            let before = session.subtitle_catalog.len();
             session.register_subtitles(collect_player_subtitles(player, addon_names));
-            if is_loaded {
-                session.take_pending_subtitles()
+            let changed = session.subtitle_catalog.len() != before;
+            let auto = if snapshot.loaded {
+                session.media_loaded = true;
+                session.take_auto_subtitles(
+                    preferred_lang.as_deref(),
+                    auto_select,
+                    has_matching_embedded,
+                )
             } else {
                 Vec::new()
-            }
+            };
+            (changed, auto)
         };
-        if !pending_subtitles.is_empty() {
-            send_external_subtitles(&self.controller, pending_subtitles, ui);
+        if !auto_subtitles.is_empty() {
+            send_external_subtitles(&self.controller, auto_subtitles);
+        }
+        if catalog_changed {
+            schedule_ui_state(
+                ui,
+                &self.state,
+                &self.session,
+                &self.ui_state_scheduler,
+                &self.autohide_task,
+                &self.runtime_handle,
+            );
         }
     }
 
@@ -2460,38 +2681,140 @@ impl NativePlaybackBridge {
         ui.on_player_change_subtitle({
             let controller = self.controller.clone();
             let state = self.state.clone();
+            let session = self.session.clone();
             let core = core.clone();
             move |index| {
-                let track = usize::try_from(index)
-                    .ok()
-                    .and_then(|index| read_state(&state).subtitle_tracks.get(index).cloned());
-                let track_id = track.as_ref().map(|track| track.id.clone());
-                log_command(controller.send(PlaybackCommand::SetSubtitleTrack(track_id)));
-                update_stream_state(&core, |stream_state| {
-                    stream_state.subtitle_track = track.map(|track| SubtitleTrack {
-                        id: track.id,
-                        embedded: !track.external,
-                        language: track.language,
+                if index < 0 {
+                    log_command(controller.send(PlaybackCommand::SetSubtitleTrack(None)));
+                    update_stream_state(&core, |stream_state| {
+                        stream_state.subtitle_track = None;
                     });
+                    return;
+                }
+                let entry = usize::try_from(index).ok().and_then(|idx| {
+                    let current = lock_session(&session);
+                    current.projected_subtitle_entries.get(idx).cloned()
                 });
+                match entry {
+                    Some(SubtitleMenuEntry::Loaded {
+                        id,
+                        external,
+                        language,
+                    }) => {
+                        log_command(
+                            controller.send(PlaybackCommand::SetSubtitleTrack(Some(id.clone()))),
+                        );
+                        update_stream_state(&core, |stream_state| {
+                            stream_state.subtitle_track = Some(SubtitleTrack {
+                                id,
+                                embedded: !external,
+                                language,
+                            });
+                        });
+                    }
+                    Some(SubtitleMenuEntry::Catalog(ext)) => {
+                        {
+                            let mut current = lock_session(&session);
+                            current.loaded_subtitle_urls.insert(ext.url.clone());
+                        }
+                        record_subtitle_origins(std::slice::from_ref(&ext));
+                        log_command(controller.send(PlaybackCommand::AddSubtitle {
+                            url: ext.url.clone(),
+                            title: ext.title.clone(),
+                            language: ext.language.clone(),
+                            select: true,
+                        }));
+                        update_stream_state(&core, |stream_state| {
+                            stream_state.subtitle_track = Some(SubtitleTrack {
+                                id: ext.url,
+                                embedded: false,
+                                language: ext.language,
+                            });
+                        });
+                    }
+                    None => {
+                        let track = usize::try_from(index)
+                            .ok()
+                            .and_then(|idx| read_state(&state).subtitle_tracks.get(idx).cloned());
+                        let track_id = track.as_ref().map(|t| t.id.clone());
+                        log_command(controller.send(PlaybackCommand::SetSubtitleTrack(track_id)));
+                        update_stream_state(&core, |stream_state| {
+                            stream_state.subtitle_track = track.map(|t| SubtitleTrack {
+                                id: t.id,
+                                embedded: !t.external,
+                                language: t.language,
+                            });
+                        });
+                    }
+                }
             }
         });
 
         ui.on_player_change_secondary_subtitle({
             let controller = self.controller.clone();
             let state = self.state.clone();
+            let session = self.session.clone();
             let weak = ui.as_weak();
             move |index| {
-                let snapshot = read_state(&state).clone();
-                let track_id = usize::try_from(index)
-                    .ok()
-                    .and_then(|index| snapshot.subtitle_tracks.get(index))
-                    .map(|track| track.id.clone());
-                if track_id.as_ref() == snapshot.active_subtitle_track.as_ref() {
-                    queue_player_status(&weak, "Primary and secondary subtitles must be different");
+                if index < 0 {
+                    lock_session(&session).pending_secondary_subtitle_url = None;
+                    log_command(controller.send(PlaybackCommand::SetSecondarySubtitleTrack(None)));
                     return;
                 }
-                log_command(controller.send(PlaybackCommand::SetSecondarySubtitleTrack(track_id)));
+                let snapshot = read_state(&state).clone();
+                let entry = usize::try_from(index).ok().and_then(|idx| {
+                    lock_session(&session)
+                        .projected_subtitle_entries
+                        .get(idx)
+                        .cloned()
+                });
+                match entry {
+                    Some(SubtitleMenuEntry::Loaded { id, .. }) => {
+                        if snapshot.active_subtitle_track.as_deref() == Some(id.as_str()) {
+                            queue_player_status(
+                                &weak,
+                                "Primary and secondary subtitles must be different",
+                            );
+                            return;
+                        }
+                        lock_session(&session).pending_secondary_subtitle_url = None;
+                        log_command(
+                            controller.send(PlaybackCommand::SetSecondarySubtitleTrack(Some(id))),
+                        );
+                    }
+                    Some(SubtitleMenuEntry::Catalog(ext)) => {
+                        {
+                            let mut current = lock_session(&session);
+                            current.loaded_subtitle_urls.insert(ext.url.clone());
+                            current.pending_secondary_subtitle_url = Some(ext.url.clone());
+                        }
+                        record_subtitle_origins(std::slice::from_ref(&ext));
+                        log_command(controller.send(PlaybackCommand::AddSubtitle {
+                            url: ext.url,
+                            title: ext.title,
+                            language: ext.language,
+                            select: false,
+                        }));
+                    }
+                    None => {
+                        let track_id = usize::try_from(index)
+                            .ok()
+                            .and_then(|idx| snapshot.subtitle_tracks.get(idx))
+                            .map(|t| t.id.clone());
+                        if track_id.as_ref() == snapshot.active_subtitle_track.as_ref()
+                            && track_id.is_some()
+                        {
+                            queue_player_status(
+                                &weak,
+                                "Primary and secondary subtitles must be different",
+                            );
+                            return;
+                        }
+                        log_command(
+                            controller.send(PlaybackCommand::SetSecondarySubtitleTrack(track_id)),
+                        );
+                    }
+                }
             }
         });
 
@@ -2784,7 +3107,9 @@ impl NativePlaybackBridge {
             move || {
                 let snapshot = read_state(&state).clone();
                 let (url, last_time) = {
-                    let current = lock_session(&session);
+                    let mut current = lock_session(&session);
+                    current.begin_subtitle_reload();
+                    current.pending_seek_target = None;
                     (current.url.clone(), current.last_time)
                 };
                 let Some(url) = url else {
@@ -3108,15 +3433,19 @@ impl NativePlaybackBridge {
                         .as_ref()
                         .and_then(|resource| resource.content.as_ref().and_then(Loadable::ready))
                         .and_then(|meta_item| {
-                            meta_item
+                            let target = meta_item.videos.iter().find(|v| v.id == video_id)?;
+                            let target_season =
+                                target.series_info.as_ref().map(|info| info.season as i32);
+                            let idx = meta_item
                                 .videos
                                 .iter()
-                                .enumerate()
-                                .find(|(_, video)| video.id == video_id)
-                        })
-                        .map(|(idx, video)| {
-                            let s = video.series_info.as_ref().map(|info| info.season as i32);
-                            (s, idx as i32)
+                                .filter(|v| {
+                                    v.series_info.as_ref().map(|info| info.season as i32)
+                                        == target_season
+                                })
+                                .position(|v| v.id == video_id)
+                                .unwrap_or(0);
+                            Some((target_season, idx as i32))
                         })
                         .unwrap_or((None, 0));
                     Some((meta_id, video_id, saved_stream, season, index))
@@ -3156,6 +3485,7 @@ impl NativePlaybackBridge {
                     );
                     ui.set_player_active_episode_idx(index);
                     ui.set_detail_active_episode_idx(index);
+                    ui.set_detail_in_stream_view(true);
                     ui.invoke_details_episode_changed(index, video_id.into());
                     ui.set_player_loading(false);
                     ui.set_player_buffering(false);
@@ -3164,6 +3494,7 @@ impl NativePlaybackBridge {
                     clear_player_episode_selector(&ui);
                     if ui.window().is_fullscreen() {
                         ui.window().set_fullscreen(false);
+                        ui.set_is_fullscreen(false);
                     }
                 }
             }
@@ -3212,15 +3543,19 @@ impl NativePlaybackBridge {
                         .as_ref()
                         .and_then(|resource| resource.content.as_ref().and_then(Loadable::ready))
                         .and_then(|meta_item| {
-                            meta_item
+                            let target = meta_item.videos.iter().find(|v| v.id == video_id)?;
+                            let target_season =
+                                target.series_info.as_ref().map(|info| info.season as i32);
+                            let idx = meta_item
                                 .videos
                                 .iter()
-                                .enumerate()
-                                .find(|(_, video)| video.id == video_id)
-                        })
-                        .map(|(idx, video)| {
-                            let s = video.series_info.as_ref().map(|info| info.season as i32);
-                            (s, idx as i32)
+                                .filter(|v| {
+                                    v.series_info.as_ref().map(|info| info.season as i32)
+                                        == target_season
+                                })
+                                .position(|v| v.id == video_id)
+                                .unwrap_or(0);
+                            Some((target_season, idx as i32))
                         })
                         .unwrap_or((None, 0));
                     Some((is_current, is_next, meta_id, saved_stream, season, index))
@@ -3268,6 +3603,7 @@ impl NativePlaybackBridge {
                     );
                     ui.set_player_active_episode_idx(index);
                     ui.set_detail_active_episode_idx(index);
+                    ui.set_detail_in_stream_view(true);
                     ui.invoke_details_episode_changed(index, video_id.into());
                     ui.set_player_loading(false);
                     ui.set_player_buffering(false);
@@ -3276,6 +3612,7 @@ impl NativePlaybackBridge {
                     clear_player_episode_selector(&ui);
                     if ui.window().is_fullscreen() {
                         ui.window().set_fullscreen(false);
+                        ui.set_is_fullscreen(false);
                     }
                 }
             }
@@ -3356,6 +3693,7 @@ impl NativePlaybackBridge {
                     }
                     ui.set_player_active_episode_idx(index);
                     ui.set_detail_active_episode_idx(index);
+                    ui.set_detail_in_stream_view(true);
                     ui.invoke_details_episode_changed(index, video_id.into());
                     ui.set_player_loading(false);
                     ui.set_player_buffering(false);
@@ -3364,6 +3702,7 @@ impl NativePlaybackBridge {
                     clear_player_episode_selector(&ui);
                     if ui.window().is_fullscreen() {
                         ui.window().set_fullscreen(false);
+                        ui.set_is_fullscreen(false);
                     }
                 }
             }
@@ -3435,7 +3774,17 @@ impl NativePlaybackBridge {
             let weak = ui.as_weak();
             move || {
                 let state_val = read_state(&state).clone();
+                if state_val.seeking {
+                    return;
+                }
                 let mut session_lock = lock_session(&session);
+                let now = Instant::now();
+                if session_lock
+                    .skip_cooldown_until
+                    .is_some_and(|until| now < until)
+                {
+                    return;
+                }
                 let active_segment = crate::theintrodb::check_active_segment(
                     state_val.time,
                     &session_lock.tidb_segments,
@@ -3462,12 +3811,20 @@ impl NativePlaybackBridge {
                 };
 
                 if let Some(end_secs) = target_end {
-                    let clamped = end_secs.max(0.0);
+                    let duration = state_val.duration;
+                    // Add a small +0.25s margin so keyframe/frame-boundary
+                    // undershoot cannot land back inside `[start_secs, end_secs)`.
+                    let target = (end_secs + 0.25).max(0.0);
+                    let clamped = if duration > 1.0 {
+                        target.min((duration - 0.5).max(0.0))
+                    } else {
+                        target
+                    };
                     log_command(controller.send(PlaybackCommand::SeekAbsolute(clamped)));
                     session_lock.last_time = clamped.round() as u64;
                     session_lock.last_skip_button_state = Some(SkipButtonState::Hidden);
-                    session_lock.skip_cooldown_until = Some(Instant::now() + Duration::from_secs(2));
-                    let duration = state_val.duration;
+                    session_lock.skip_cooldown_until = Some(now + Duration::from_secs(3));
+                    session_lock.pending_seek_target = Some((clamped, now));
                     drop(session_lock);
 
                     // Immediately sync the seek bar & elapsed label on the UI thread
@@ -3776,12 +4133,35 @@ fn handle_event(
                 Ok(mut current) => *current = state.clone(),
                 Err(poisoned) => *poisoned.into_inner() = state.clone(),
             }
-            lock_session(session).recovery.observe_playback(
-                state.loaded,
-                state.paused,
-                state.buffering,
-                Instant::now(),
-            );
+            let pending_secondary_track_id = {
+                let mut current = lock_session(session);
+                current.recovery.observe_playback(
+                    state.loaded,
+                    state.paused,
+                    state.buffering,
+                    Instant::now(),
+                );
+                current
+                    .pending_secondary_subtitle_url
+                    .as_deref()
+                    .and_then(|pending_url| {
+                        state
+                            .subtitle_tracks
+                            .iter()
+                            .find(|track| track.source_url.as_deref() == Some(pending_url))
+                            .map(|track| track.id.clone())
+                    })
+                    .inspect(|_| {
+                        current.pending_secondary_subtitle_url = None;
+                    })
+            };
+            if let (Some(controller), Some(track_id)) =
+                (controller.get(), pending_secondary_track_id)
+            {
+                log_command(
+                    controller.send(PlaybackCommand::SetSecondarySubtitleTrack(Some(track_id))),
+                );
+            }
             dispatch_state_to_core(
                 &state,
                 session,
@@ -3794,6 +4174,7 @@ fn handle_event(
             schedule_ui_state(
                 ui,
                 state_slot,
+                session,
                 ui_state_scheduler,
                 autohide_task,
                 runtime_handle,
@@ -3807,8 +4188,12 @@ fn handle_event(
             if local_stream {
                 local_server.note_playback_active();
             }
-            let (load_elapsed_ms, thumbnail_source, pause_restore, pending_subtitles) = {
+            let snapshot = read_state(state_slot).clone();
+            let (preferred_lang, auto_select, has_matching_embedded) =
+                subtitle_auto_prefs(core, &snapshot);
+            let (load_elapsed_ms, thumbnail_source, pause_restore, auto_subtitles) = {
                 let mut session = lock_session(session);
+                session.media_loaded = true;
                 (
                     session
                         .load_requested_at
@@ -3819,7 +4204,11 @@ fn handle_event(
                         initial_position: session.last_time as f64,
                     }),
                     session.pending_pause_restore.take(),
-                    session.on_file_loaded(),
+                    session.take_auto_subtitles(
+                        preferred_lang.as_deref(),
+                        auto_select,
+                        has_matching_embedded,
+                    ),
                 )
             };
             tracing::info!(?load_elapsed_ms, "MPV file loaded");
@@ -3827,9 +4216,19 @@ fn handle_event(
                 thumbnails.prewarm(source);
             }
             restore_stream_state(core, controller, ui);
-            if let Some(controller) = controller.get() {
-                send_external_subtitles(controller, pending_subtitles, ui);
+            if let Some(controller) = controller.get()
+                && !auto_subtitles.is_empty()
+            {
+                send_external_subtitles(controller, auto_subtitles);
             }
+            schedule_ui_state(
+                ui,
+                state_slot,
+                session,
+                ui_state_scheduler,
+                autohide_task,
+                runtime_handle,
+            );
             if let (Some(controller), Some(paused)) = (controller.get(), pause_restore) {
                 log_command(controller.send(PlaybackCommand::SetPaused(paused)));
             }
@@ -4725,17 +5124,19 @@ fn restore_stream_state(
 fn schedule_ui_state(
     ui: &slint::Weak<MainWindow>,
     state: &SharedPlaybackState,
+    session: &Arc<Mutex<SessionState>>,
     scheduler: &Arc<UiStateScheduler>,
     autohide_task: &Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     runtime_handle: &tokio::runtime::Handle,
 ) {
     scheduler.generation.fetch_add(1, Ordering::AcqRel);
-    enqueue_ui_state(ui, state, scheduler, autohide_task, runtime_handle);
+    enqueue_ui_state(ui, state, session, scheduler, autohide_task, runtime_handle);
 }
 
 fn enqueue_ui_state(
     ui: &slint::Weak<MainWindow>,
     state: &SharedPlaybackState,
+    session: &Arc<Mutex<SessionState>>,
     scheduler: &Arc<UiStateScheduler>,
     autohide_task: &Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     runtime_handle: &tokio::runtime::Handle,
@@ -4745,6 +5146,7 @@ fn enqueue_ui_state(
     }
     let ui = ui.clone();
     let state = state.clone();
+    let session = session.clone();
     let scheduler = scheduler.clone();
     let failed_scheduler = scheduler.clone();
     let autohide_task = autohide_task.clone();
@@ -4760,6 +5162,7 @@ fn enqueue_ui_state(
             apply_state_to_ui(
                 &ui,
                 snapshot,
+                &session,
                 &mut projection,
                 &autohide_task,
                 &runtime_handle,
@@ -4767,7 +5170,14 @@ fn enqueue_ui_state(
         }
         scheduler.pending.store(false, Ordering::Release);
         if scheduler.generation.load(Ordering::Acquire) != applied_generation {
-            enqueue_ui_state(&ui, &state, &scheduler, &autohide_task, &runtime_handle);
+            enqueue_ui_state(
+                &ui,
+                &state,
+                &session,
+                &scheduler,
+                &autohide_task,
+                &runtime_handle,
+            );
         }
     });
     if let Err(error) = result {
@@ -4779,6 +5189,7 @@ fn enqueue_ui_state(
 fn apply_state_to_ui(
     ui: &MainWindow,
     state: Arc<PlaybackState>,
+    session: &Arc<Mutex<SessionState>>,
     projection: &mut PlayerUiProjectionCache,
     autohide_task: &Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     runtime_handle: &tokio::runtime::Handle,
@@ -4813,8 +5224,26 @@ fn apply_state_to_ui(
         ui.set_player_playback_speed(state.speed as f32);
     }
 
+    // Hold optimistic seek bar position briefly while an async skip/seek is in
+    // flight so pre-seek MPV ticks cannot snap the progress bar backwards.
+    let effective_time = {
+        let mut current = lock_session(session);
+        if let Some((target, started_at)) = current.pending_seek_target {
+            if (state.time - target).abs() <= 3.0
+                || started_at.elapsed() >= Duration::from_secs(3)
+            {
+                current.pending_seek_target = None;
+                state.time
+            } else {
+                target
+            }
+        } else {
+            state.time
+        }
+    };
+
     let progress = if state.duration > 0.0 {
-        (state.time / state.duration).clamp(0.0, 1.0) as f32
+        (effective_time / state.duration).clamp(0.0, 1.0) as f32
     } else {
         0.0
     };
@@ -4829,9 +5258,9 @@ fn apply_state_to_ui(
         ui.set_player_progress(progress);
     }
 
-    let elapsed_second = state.time.round().max(0.0) as u64;
+    let elapsed_second = effective_time.round().max(0.0) as u64;
     if previous.is_none_or(|previous| previous.time.round().max(0.0) as u64 != elapsed_second) {
-        ui.set_player_elapsed_time_str(format_time(state.time).into());
+        ui.set_player_elapsed_time_str(format_time(effective_time).into());
     }
     let duration_second = state.duration.round().max(0.0) as u64;
     if previous.is_none_or(|previous| previous.duration.round().max(0.0) as u64 != duration_second)
@@ -4889,39 +5318,58 @@ fn apply_state_to_ui(
         );
     }
 
-    let subtitle_tracks_changed =
-        previous.is_none_or(|previous| previous.subtitle_tracks != state.subtitle_tracks);
+    let catalog_snapshot = { lock_session(session).subtitle_catalog.clone() };
+    let subtitle_tracks_changed = previous
+        .is_none_or(|previous| previous.subtitle_tracks != state.subtitle_tracks)
+        || projection.subtitle_catalog_len != catalog_snapshot.len();
     if subtitle_tracks_changed {
-        let subtitle_labels = state
-            .subtitle_tracks
-            .iter()
-            .map(subtitle_track_label)
-            .map(SharedString::from)
-            .collect::<Vec<_>>();
+        let mut entries = Vec::with_capacity(state.subtitle_tracks.len() + catalog_snapshot.len());
+        let mut subtitle_labels = Vec::with_capacity(entries.capacity());
+        let mut subtitle_track_languages = Vec::with_capacity(entries.capacity());
+        let mut subtitle_track_origins = Vec::with_capacity(entries.capacity());
+        let mut loaded_urls = HashSet::new();
+
+        for track in state.subtitle_tracks.iter() {
+            if let Some(url) = track.source_url.as_deref() {
+                loaded_urls.insert(url.to_owned());
+            }
+            entries.push(SubtitleMenuEntry::Loaded {
+                id: track.id.clone(),
+                external: track.external,
+                language: track.language.clone(),
+            });
+            subtitle_labels.push(SharedString::from(subtitle_track_label(track)));
+            subtitle_track_languages.push(language_label(track.language.as_deref()));
+            let origin = if !track.external {
+                "Embedded".to_owned()
+            } else {
+                subtitle_origin(track.source_url.as_deref())
+                    .unwrap_or_else(|| "External".to_owned())
+            };
+            subtitle_track_origins.push(SharedString::from(origin));
+        }
+        // Merge unloaded external addon subtitles so users can pick any
+        // OpenSubtitles / addon track lazily on demand without flooding MPV.
+        for ext in &catalog_snapshot {
+            if loaded_urls.contains(&ext.url) {
+                continue;
+            }
+            entries.push(SubtitleMenuEntry::Catalog(ext.clone()));
+            subtitle_labels.push(SharedString::from(external_subtitle_label(ext)));
+            subtitle_track_languages.push(language_label(ext.language.as_deref()));
+            subtitle_track_origins.push(SharedString::from(ext.origin.as_str()));
+        }
+
+        lock_session(session).projected_subtitle_entries = entries;
+        projection.subtitle_catalog_len = catalog_snapshot.len();
+
         ui.set_player_subtitles_tracks(ModelRc::new(VecModel::from(subtitle_labels)));
-        let subtitle_track_languages = state
-            .subtitle_tracks
-            .iter()
-            .map(|track| language_label(track.language.as_deref()))
-            .collect::<Vec<_>>();
         ui.set_player_subtitle_track_languages(ModelRc::new(VecModel::from(
             subtitle_track_languages
                 .iter()
                 .map(|label| SharedString::from(label.as_str()))
                 .collect::<Vec<_>>(),
         )));
-        let subtitle_track_origins = state
-            .subtitle_tracks
-            .iter()
-            .map(|track| {
-                if !track.external {
-                    return "Embedded".to_owned();
-                }
-                subtitle_origin(track.source_url.as_deref())
-                    .unwrap_or_else(|| "External".to_owned())
-            })
-            .map(SharedString::from)
-            .collect::<Vec<_>>();
         ui.set_player_subtitle_track_origins(ModelRc::new(VecModel::from(subtitle_track_origins)));
         let mut subtitle_languages = Vec::<SharedString>::new();
         let mut subtitle_language_track_indices = Vec::<i32>::new();
@@ -5512,9 +5960,13 @@ fn play_next(core: &Arc<Runtime<DesktopEnv, AppModel>>) -> bool {
         return false;
     };
     dispatch_player(core, ActionPlayer::NextVideo);
-    core.dispatch(RuntimeAction {
-        field: None,
-        action: Action::Load(ActionLoad::Player(Box::new(selected))),
+    let core = core.clone();
+    tokio::spawn(async move {
+        let selected = crate::integrations::resolve_explicit_selection(selected).await;
+        core.dispatch(RuntimeAction {
+            field: None,
+            action: Action::Load(ActionLoad::Player(Box::new(selected))),
+        });
     });
     true
 }
@@ -6061,5 +6513,53 @@ mod player_title_tests {
             super::embedded_chapter_skip(&valid_state),
             Some((super::SkipButtonState::Recap, 52.0))
         );
+    }
+
+    #[test]
+    fn auto_subtitles_cap_eager_loads_and_leave_catalog_for_lazy_selection() {
+        let mut session = super::SessionState {
+            media_loaded: true,
+            ..Default::default()
+        };
+        let mut subs = Vec::new();
+        for idx in 0..6 {
+            subs.push(super::ExternalSubtitle {
+                url: format!("https://stream.example/sub-{idx}.vtt"),
+                title: Some(format!("Stream {idx}")),
+                language: Some("eng".to_owned()),
+                origin: super::STREAM_SUBTITLE_ORIGIN.to_owned(),
+            });
+        }
+        for idx in 0..200 {
+            subs.push(super::ExternalSubtitle {
+                url: format!("https://subs.example/addon-{idx}.srt"),
+                title: Some(format!("OpenSubtitles {idx}")),
+                language: Some(if idx % 2 == 0 { "ara" } else { "eng" }.to_owned()),
+                origin: "OpenSubtitles".to_owned(),
+            });
+        }
+        session.register_subtitles(subs);
+
+        let batch = session.take_auto_subtitles(Some("eng"), true, false);
+        // 4 stream-carried + 1 matching preferred-language addon subtitle = 5 total
+        assert_eq!(batch.len(), 5);
+        assert_eq!(
+            batch
+                .iter()
+                .filter(|(sub, select)| sub.origin == super::STREAM_SUBTITLE_ORIGIN && !*select)
+                .count(),
+            4
+        );
+        assert_eq!(
+            batch
+                .iter()
+                .filter(|(sub, select)| sub.origin == "OpenSubtitles" && *select)
+                .count(),
+            1
+        );
+        // All 206 subtitles remain available in the catalog for lazy on-demand loading.
+        assert_eq!(session.subtitle_catalog.len(), 206);
+        // Subsequent auto-load tick produces nothing (never re-floods).
+        assert!(session.take_auto_subtitles(Some("eng"), true, false).is_empty());
     }
 }

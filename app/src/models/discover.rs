@@ -264,20 +264,23 @@ pub fn setup(
             tokio::spawn(async move {
                 let model = rt.model().expect("model read failed");
                 if query.is_empty() {
-                    let request = model
+                    let Some(mut request) = model
                         .discover
-                        .selectable
-                        .types
-                        .first()
-                        .map(|t| t.request.clone())
-                        .unwrap_or_else(|| {
+                        .selected
+                        .as_ref()
+                        .map(|s| s.request.clone())
+                        .or_else(|| {
                             model
                                 .discover
-                                .selected
-                                .as_ref()
-                                .map(|s| s.request.clone())
-                                .unwrap()
-                        });
+                                .selectable
+                                .types
+                                .first()
+                                .map(|t| t.request.clone())
+                        })
+                    else {
+                        return;
+                    };
+                    request.path.extra.retain(|e| e.name != "search");
                     drop(model);
                     rt.dispatch(RuntimeAction {
                         field: None,
@@ -294,21 +297,22 @@ pub fn setup(
                     .iter()
                     .find(|e| e.name == "search")
                 {
-                    let mut request = model
+                    let Some(mut request) = model
                         .discover
                         .selected
                         .as_ref()
                         .map(|s| s.request.clone())
-                        .unwrap_or_else(|| {
+                        .or_else(|| {
                             model
                                 .discover
                                 .selectable
                                 .types
                                 .first()
-                                .unwrap()
-                                .request
-                                .clone()
-                        });
+                                .map(|t| t.request.clone())
+                        })
+                    else {
+                        return;
+                    };
                     request.path.extra.retain(|e| e.name != "search");
                     request.path.extra.push(ExtraValue {
                         name: "search".to_string(),
@@ -382,7 +386,28 @@ pub fn setup(
             let Some(ui) = ui_weak.upgrade() else {
                 return;
             };
+            let needs_load = runtime.model().ok().and_then(|model| {
+                let already_selected = model
+                    .meta_details
+                    .selected
+                    .as_ref()
+                    .is_some_and(|s| s.meta_path.id == media_id);
+                if already_selected {
+                    return None;
+                }
+                let media_type = model
+                    .discover
+                    .catalog
+                    .iter()
+                    .find_map(|page| page.content.as_ref()?.ready())
+                    .and_then(|items| items.iter().find(|item| item.id == media_id))
+                    .map(|item| item.r#type.clone());
+                Some(media_type)
+            });
             crate::models::details::open_details_route(&ui, &runtime, &navigation, &media_id);
+            if let Some(media_type) = needs_load {
+                load_meta_details_for_video(&runtime, media_id, media_type, None);
+            }
         }
     });
 

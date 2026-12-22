@@ -10,7 +10,9 @@ use std::sync::{
     mpsc::{Receiver, SyncSender, TrySendError},
 };
 use tokio::runtime::Handle;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{
+    MappedMutexGuard as AsyncMappedMutexGuard, Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard,
+};
 
 use stremio_core::{
     constants::PROFILE_STORAGE_KEY,
@@ -245,9 +247,8 @@ impl DesktopEnv {
 }
 
 static DB: OnceLock<RwLock<Option<turso::Database>>> = OnceLock::new();
-static DB_CONNECTION: LazyLock<RwLock<Option<turso::Connection>>> =
-    LazyLock::new(|| RwLock::new(None));
-static DB_CONNECTION_INIT: AsyncMutex<()> = AsyncMutex::const_new(());
+static DB_CONNECTION: LazyLock<AsyncMutex<Option<turso::Connection>>> =
+    LazyLock::new(|| AsyncMutex::new(None));
 static CREDENTIAL_STORE: OnceLock<Arc<dyn credential_store::CredentialStore>> = OnceLock::new();
 static ACTIVE_PROFILE_ID: LazyLock<RwLock<String>> =
     LazyLock::new(|| RwLock::new("default".to_owned()));
@@ -470,35 +471,28 @@ pub fn install_database(database: turso::Database) -> Result<(), DatabaseAlready
         .map_err(|_| DatabaseAlreadyInstalled)
 }
 
-pub(crate) async fn get_db_conn() -> Result<turso::Connection, EnvError> {
-    if let Some(conn) = read_database_slot(&DB_CONNECTION) {
-        return Ok(conn);
-    }
-
-    let _initializing = DB_CONNECTION_INIT.lock().await;
-    if let Some(conn) = read_database_slot(&DB_CONNECTION) {
-        return Ok(conn);
-    }
-
-    let db = DB.get().and_then(read_database_slot).ok_or_else(|| {
-        EnvError::Other(
-            "application database must be installed before core storage is used".to_owned(),
+pub(crate) async fn get_db_conn() -> Result<AsyncMappedMutexGuard<'static, turso::Connection>, EnvError> {
+    let mut guard = DB_CONNECTION.lock().await;
+    if guard.is_none() {
+        let db = DB.get().and_then(read_database_slot).ok_or_else(|| {
+            EnvError::Other(
+                "application database must be installed before core storage is used".to_owned(),
+            )
+        })?;
+        let conn = db.connect().map_err(|e| EnvError::Other(e.to_string()))?;
+        conn.execute_batch(
+            "PRAGMA synchronous = NORMAL;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -10000;
+             PRAGMA busy_timeout = 5000;",
         )
-    })?;
-    let conn = db.connect().map_err(|e| EnvError::Other(e.to_string()))?;
-    conn.execute_batch(
-        "PRAGMA synchronous = NORMAL;
-         PRAGMA temp_store = MEMORY;
-         PRAGMA cache_size = -10000;
-         PRAGMA busy_timeout = 1000;",
-    )
-    .await
-    .map_err(|e| EnvError::Other(e.to_string()))?;
-    *DB_CONNECTION
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(conn.clone());
+        .await
+        .map_err(|e| EnvError::Other(e.to_string()))?;
+        *guard = Some(conn);
+    }
 
-    Ok(conn)
+    AsyncMutexGuard::try_map(guard, Option::as_mut)
+        .map_err(|_| EnvError::Other("core storage database connection unavailable".to_owned()))
 }
 
 fn read_database_slot<T: Clone>(slot: &RwLock<Option<T>>) -> Option<T> {
@@ -509,11 +503,8 @@ fn read_database_slot<T: Clone>(slot: &RwLock<Option<T>>) -> Option<T> {
 
 /// Prevents new core-storage database work and releases its retained handles.
 pub async fn shutdown_database() {
-    let _initializing = DB_CONNECTION_INIT.lock().await;
-    DB_CONNECTION
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take();
+    let mut guard = DB_CONNECTION.lock().await;
+    guard.take();
     if let Some(database) = DB.get() {
         database
             .write()
@@ -596,7 +587,6 @@ impl Env for DesktopEnv {
             None => None,
         };
         async move {
-            let conn = get_db_conn().await?;
             let profile_id = active_profile_scope();
             if key == PROFILE_STORAGE_KEY && value_json.is_none() {
                 let reference = vault_reference(&profile_id)?;
@@ -605,12 +595,19 @@ impl Env for DesktopEnv {
                     .await
                     .map_err(|error| credential_error("delete profile credential", error))?;
             }
-            if let Some(mut value) = value_json {
+            let prepared_val = if let Some(mut value) = value_json {
                 if key == PROFILE_STORAGE_KEY {
                     prepare_profile_for_storage(&profile_id, &mut value).await?;
                 }
-                let val = serde_json::to_string(&value)
-                    .map_err(|error| EnvError::Serde(error.to_string()))?;
+                Some(
+                    serde_json::to_string(&value)
+                        .map_err(|error| EnvError::Serde(error.to_string()))?,
+                )
+            } else {
+                None
+            };
+            let conn = get_db_conn().await?;
+            if let Some(val) = prepared_val {
                 conn.execute(
                     "INSERT INTO profile_core_storage (profile_id, key, value) VALUES (?, ?, ?)
                      ON CONFLICT(profile_id, key) DO UPDATE SET value = excluded.value",

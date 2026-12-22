@@ -162,6 +162,12 @@ export component ModalDialog inherits Rectangle {
     background: root.open ? Theme.scrim : transparent;
     forward-focus: dialog-focus;
 
+    changed open => {
+        if (root.open) {
+            dialog-focus.focus();
+        }
+    }
+
     close-layer := TouchArea {
         enabled: root.open;
         mouse-cursor: MouseCursor.pointer;
@@ -238,9 +244,17 @@ export component ModalDialog inherits Rectangle {
             ScrollView {
                 width: 100%;
                 height: 100%;
-                viewport-width: self.width;
+                viewport-width: body.width;
+                horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
 
-                @children
+                VerticalLayout {
+                    x: 0px;
+                    y: 0px;
+                    width: body.width;
+                    alignment: start;
+
+                    @children
+                }
             }
         }
 
@@ -350,6 +364,9 @@ export component BottomSheet inherits Rectangle {
         drop-shadow-blur: Theme.outer-glow-blur;
         drop-shadow-color: Theme.outer-glow-color;
         clip: true;
+
+        // Absorb pointer events inside the sheet body so clicks don't dismiss it.
+        TouchArea { }
 
         animate y {
             duration: drag-area.pressed ? 0ms : Theme.motion-fast;

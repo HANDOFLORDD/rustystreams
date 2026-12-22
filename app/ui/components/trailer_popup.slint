@@ -41,7 +41,7 @@ export component TrailerHoverPopup inherits Rectangle {
     private property <int> pulse-tick: 0;
     property <length> popup-width: min(26 * root.unit, max(18 * root.unit, root.width - 4 * root.unit));
     property <length> video-height: root.popup-width * Theme.landscape-shape-ratio;
-    property <length> info-height: 12.5 * root.unit;
+    property <length> info-height: 14.75 * root.unit;
     property <length> popup-height: root.video-height + root.info-height;
     // Centre on the card, then keep the whole card inside the viewport so the
     // first and last column of a grid stay fully readable.
@@ -261,6 +261,8 @@ export component TrailerHoverPopup inherits Rectangle {
 
                     Text {
                         vertical-stretch: 1;
+                        min-height: 2.2 * root.unit;
+                        max-height: 3.6 * root.unit;
                         text: root.description;
                         color: Theme.text-muted;
                         font-size: 0.9 * root.unit;

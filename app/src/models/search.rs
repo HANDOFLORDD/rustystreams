@@ -1,8 +1,8 @@
 use crate::models::details::{load_meta_details_for_video, open_details_route};
 use crate::models::{
-    CatalogScope, Fingerprint, SyncFingerprint, catalog_name_index, fingerprint_catalog_projection,
-    project_catalog_section, queue_visible_catalog, spawn_catalog_visibility_loader,
-    sync_fingerprint_changed,
+    CatalogScope, Fingerprint, SyncFingerprint, catalog_name_index, clear_sync_fingerprint,
+    fingerprint_catalog_projection, project_catalog_section, queue_visible_catalog,
+    spawn_catalog_visibility_loader, sync_fingerprint_changed,
 };
 use crate::{
     AppModel, AppModelField, MainWindow, NavigationController, NavigationIntent, SearchSuggestion,
@@ -126,7 +126,11 @@ fn submit_search(
         return;
     }
 
-    if query.starts_with("magnet:") || query.starts_with("stremio:") {
+    if query.starts_with("magnet:")
+        || query.starts_with("stremio:")
+        || query.starts_with("http://")
+        || query.starts_with("https://")
+    {
         crate::deep_link::handle(
             crate::single_instance::AppCommand::Open(query),
             ui,
@@ -136,6 +140,8 @@ fn submit_search(
         return;
     }
 
+    clear_sync_fingerprint(&LAST_LOCAL_SYNC_STATE);
+    clear_sync_fingerprint(&LAST_RESULTS_SYNC_STATE);
     ui.set_search_query(query.as_str().into());
     ui.set_search_suggestions(ModelRc::new(VecModel::from(Vec::new())));
     ui.set_search_sections(ModelRc::new(VecModel::from(Vec::new())));
@@ -148,16 +154,26 @@ fn submit_search(
         },
     );
 
+    let selected = Selected {
+        r#type: None,
+        extra: vec![ExtraValue {
+            name: "search".to_owned(),
+            value: query,
+        }],
+    };
+    let already_selected = runtime
+        .model()
+        .ok()
+        .is_some_and(|model| model.search.selected.as_ref() == Some(&selected));
     runtime.dispatch(RuntimeAction {
         field: Some(AppModelField::Search),
-        action: Action::Load(ActionLoad::CatalogsWithExtra(Selected {
-            r#type: None,
-            extra: vec![ExtraValue {
-                name: "search".to_owned(),
-                value: query,
-            }],
-        })),
+        action: Action::Load(ActionLoad::CatalogsWithExtra(selected)),
     });
+    if already_selected
+        && let Ok(model) = runtime.model()
+    {
+        sync_results(ui, &model.search, &model.ctx.profile.addons, &ui.as_weak());
+    }
 }
 
 fn open_details(
@@ -169,6 +185,7 @@ fn open_details(
     video_id: Option<slint::SharedString>,
 ) {
     let id = id.to_string();
+    clear_sync_fingerprint(&LAST_LOCAL_SYNC_STATE);
     ui.set_search_suggestions(ModelRc::new(VecModel::from(Vec::new())));
     open_details_route(ui, runtime, navigation, &id);
     load_meta_details_for_video(

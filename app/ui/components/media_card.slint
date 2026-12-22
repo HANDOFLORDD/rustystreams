@@ -272,18 +272,20 @@ export component MediaCard inherits Rectangle {
             border-width: root.highlighted ? 0px : 0.15 * root.unit;
             border-color: Theme.primary-foreground;
             background: root.highlighted
-                ? Theme.secondary-accent
-                : Theme.background.with-alpha(0.4);
+                ? Theme.primary-accent
+                : Theme.background.with-alpha(0.48);
             accessible-name: @tr("PLAYER_PLAY" => "Play");
             clicked => { root.play-clicked(); }
 
+            animate background { duration: Theme.motion-fast; }
+
             Image {
-                x: (parent.width - self.width) / 2;
+                x: (parent.width - self.width) / 2 + 1px;
                 y: (parent.height - self.height) / 2;
-                width: 2.25 * root.unit;
-                height: 2.25 * root.unit;
+                width: 2.1 * root.unit;
+                height: 2.1 * root.unit;
                 source: @image-url("../assets/images/icons/play.svg");
-                colorize: Theme.primary-foreground;
+                colorize: root.highlighted ? Theme.secondary-foreground : Theme.primary-foreground;
                 image-fit: contain;
             }
         }

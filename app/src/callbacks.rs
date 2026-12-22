@@ -77,14 +77,20 @@ pub fn setup_ui_callbacks(
     });
 
     // Play stream action
+    let play_request_generation = Arc::new(std::sync::atomic::AtomicU64::new(0));
     ui.on_play_stream({
         let ui_weak = ui_weak.clone();
         let runtime = runtime.clone();
         let playback_selections = playback_selections.clone();
         let native_playback_bridge = native_playback_bridge.clone();
         let navigation = navigation.clone();
+        let play_request_generation = play_request_generation.clone();
         move |selection_id| {
             let switching_in_player = navigation.is_player_visible();
+            let request_gen = play_request_generation
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                + 1;
+            let route_revision = navigation.snapshot().revision;
             tracing::info!(
                 selection_id = %selection_id,
                 native_playback_available = native_playback_bridge.is_some(),
@@ -114,11 +120,23 @@ pub fn setup_ui_callbacks(
             let ui_weak = ui_weak.clone();
             let runtime = runtime.clone();
             let navigation = navigation.clone();
+            let play_request_generation = play_request_generation.clone();
             tokio::spawn(async move {
                 // Debrid unrestriction only happens after this explicit click.
                 // Any provider failure leaves the original source untouched.
                 let selected = crate::integrations::resolve_explicit_selection(selected).await;
+                if play_request_generation.load(std::sync::atomic::Ordering::Acquire) != request_gen
+                    || (!switching_in_player && navigation.snapshot().revision != route_revision)
+                {
+                    tracing::debug!(request_gen, "ignoring superseded playback selection");
+                    return;
+                }
                 let _ = slint::invoke_from_event_loop(move || {
+                    if play_request_generation.load(std::sync::atomic::Ordering::Acquire)
+                        != request_gen
+                    {
+                        return;
+                    }
                     if let Some(ui) = ui_weak.upgrade() {
                         let detail_title = ui.get_detail_title().to_string();
                         let is_series = ui.get_detail_is_series();

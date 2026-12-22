@@ -32,7 +32,7 @@ component CrashActionButton inherits ButtonSurface {
                 width: 14px;
                 height: 14px;
                 source: root.icon;
-                colorize: root.primary ? #ffffff : Theme.text-primary;
+                colorize: root.primary ? Theme.secondary-foreground : Theme.text-primary;
                 image-fit: contain;
             }
         }
@@ -41,7 +41,7 @@ component CrashActionButton inherits ButtonSurface {
             alignment: center;
             Text {
                 text: root.text;
-                color: root.primary ? #ffffff : Theme.text-primary;
+                color: root.primary ? Theme.secondary-foreground : Theme.text-primary;
                 font-size: 12.5px;
                 font-weight: 600;
                 vertical-alignment: center;
@@ -51,7 +51,7 @@ component CrashActionButton inherits ButtonSurface {
 }
 
 export component CrashDialog inherits Window {
-    title: "Stremio closed unexpectedly";
+    title: "RustyStreams closed unexpectedly";
     icon: @image-url("assets/images/app_icon.png");
     width: 680px;
     height: 480px;
@@ -114,7 +114,7 @@ export component CrashDialog inherits Window {
                 alignment: center;
 
                 Text {
-                    text: "Stremio closed unexpectedly";
+                    text: "RustyStreams closed unexpectedly";
                     font-size: 16.5px;
                     font-weight: 700;
                     color: Theme.primary-foreground;

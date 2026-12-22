@@ -91,6 +91,7 @@ export component DetailsPage inherits Rectangle {
     in-out property <int> active-episode-idx: 0;
     in property <[EpisodeItem]> episodes: [];
     in-out property <bool> in-stream-view: false;
+    callback in-stream-view-changed(bool);
     in-out property <string> episode-search-query: "";
     in property <string> username: "";
     in property <image> avatar-image;
@@ -153,6 +154,16 @@ export component DetailsPage inherits Rectangle {
 
     background: Theme.modal-background;
     clip: true;
+
+    changed item-title => {
+        root.active-stream-provider = "All";
+    }
+    changed active-season => {
+        root.active-stream-provider = "All";
+    }
+    changed active-episode-idx => {
+        root.active-stream-provider = "All";
+    }
 
     if (root.background-image.width > 0) : Image {
         width: parent.width;
@@ -506,7 +517,7 @@ export component DetailsPage inherits Rectangle {
                     icon-source: @image-url("../assets/images/icons/chevron-back.svg");
                     label: @tr("Back to episodes");
                     surface-color: transparent;
-                    clicked => { root.in-stream-view = false; }
+                    clicked => { root.in-stream-view-changed(false); }
                 }
 
                 Text {
@@ -535,12 +546,19 @@ export component DetailsPage inherits Rectangle {
                     watched: episode.is-watched;
                     scheduled: episode.is-scheduled;
                     progress: episode.progress;
+                    can-play: episode.can-play;
                     selected => {
                         root.active-episode-idx = index;
                         root.episode-changed(index, episode.id);
-                        root.in-stream-view = true;
+                        root.in-stream-view-changed(true);
+                    }
+                    play => {
+                        root.active-episode-idx = index;
+                        root.episode-changed(index, episode.id);
+                        root.in-stream-view-changed(true);
                     }
                     toggle-watched => { root.toggle-episode-watched(episode.id); }
+                    toggle-season-watched => { root.toggle-season-watched(root.active-season); }
                 }
             }
 
@@ -663,7 +681,7 @@ export component DetailsPage inherits Rectangle {
                                 hover-outline-color: Theme.primary-accent;
                                 clicked => {
                                     root.manual-episode-selected(root.manual-season, root.manual-episode);
-                                    root.in-stream-view = true;
+                                    root.in-stream-view-changed(true);
                                 }
                             }
                         }
@@ -861,7 +879,7 @@ export component DetailsPage inherits Rectangle {
         close-requested => { root.share-modal-open = false; }
 
         SharePrompt {
-            width: parent.width;
+            horizontal-stretch: 1;
             unit: root.unit;
             url: root.share-url;
             copy-requested(url) => { root.share-copy(url); }
@@ -903,7 +921,7 @@ export component DetailsPage inherits Rectangle {
         }
 
         Rectangle {
-            width: parent.width;
+            horizontal-stretch: 1;
             height: 9.2 * root.unit;
             background: transparent;
 

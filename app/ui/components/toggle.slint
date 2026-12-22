@@ -6,7 +6,7 @@ import { ButtonSurface } from "button.slint";
 export component ToggleSwitch inherits ButtonSurface {
     in property <length> unit: Theme.root-font-size;
     in-out property <bool> checked: false;
-    in property <brush> active-color: Theme.secondary-accent;
+    in property <brush> active-color: Theme.primary-accent;
     in property <brush> inactive-color: Theme.overlay-color;
     in property <brush> thumb-color: Theme.primary-foreground;
     callback toggled;

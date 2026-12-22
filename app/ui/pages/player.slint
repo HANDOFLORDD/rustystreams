@@ -667,14 +667,15 @@ export component PlayerPage inherits Rectangle {
                 alignment: center;
 
                 PillButton {
-                    width: 150px;
+                    width: 175px;
                     unit: 16px;
+                    primary: true;
                     label: @tr("Retry manually");
                     outlined: false;
                     clicked => { retry-playback(); }
                 }
                 PillButton {
-                    width: 190px;
+                    width: 225px;
                     unit: 16px;
                     label: @tr("Choose another stream");
                     outlined: true;
@@ -682,7 +683,7 @@ export component PlayerPage inherits Rectangle {
                     clicked => { choose-another-stream(); }
                 }
                 PillButton {
-                    width: 170px;
+                    width: 195px;
                     unit: 16px;
                     label: @tr("Return to details");
                     outlined: true;
@@ -707,7 +708,7 @@ export component PlayerPage inherits Rectangle {
             }
             if (!show-subtitles-menu && !show-audio-menu && !show-speed-menu &&
                 !show-stats-menu && !show-options-menu && !show-tools-menu
-                && !show-streams-menu && !show-playlist-drawer && !show-upscaler-menu) {
+                && !show-streams-menu && !show-cast-menu && !show-playlist-drawer && !show-upscaler-menu) {
                 toggle-pause();
             }
             show-subtitles-menu = false;
@@ -1624,7 +1625,9 @@ export component PlayerPage inherits Rectangle {
         width: 176px;
         height: 176px;
         border-radius: Theme.border-radius;
-        background: Theme.overlay-color;
+        background: Theme.modal-background.with-alpha(0.88);
+        border-width: 1px;
+        border-color: Theme.card-border;
         z: 300;
 
         VerticalLayout {
@@ -2652,17 +2655,21 @@ export component PlayerPage inherits Rectangle {
         }
     }
 
-    // NextVideoPopup Overlay ("Up Next" card) matching stremio-web/src/routes/Player/NextVideoPopup
-    if (controls-visible && show-next-video-popup && has-next-episode) : next-video-popup := PopupMenuSurface {
+    // NextVideoPopup Overlay ("Up Next" card) — stays visible even when bottom controls auto-hide
+    if (!pip-active && show-next-video-popup && has-next-episode) : next-video-popup := PopupMenuSurface {
         x: parent.width - next-video-popup.width - 32px;
-        y: parent.height - next-video-popup.height - 112px;
+        y: controls-visible
+            ? parent.height - next-video-popup.height - 116px
+            : parent.height - next-video-popup.height - 36px;
         width: min(560px, parent.width - 64px);
         height: 180px;
         background: Theme.card-background;
         border-radius: Theme.border-radius;
         border-width: 1px;
-        border-color: Theme.divider;
+        border-color: Theme.card-border;
         z: 180;
+
+        animate y { duration: Theme.motion-control; easing: ease-out; }
 
         HorizontalLayout {
             padding: 0px;
@@ -2742,7 +2749,7 @@ export component PlayerPage inherits Rectangle {
                             alignment: center;
                             Text {
                                 text: @tr("Watch Now") + " (" + next-video-countdown + "s)";
-                                color: Theme.surface-light;
+                                color: Theme.secondary-foreground;
                                 font-size: 14px;
                                 font-weight: 700;
                                 vertical-alignment: center;

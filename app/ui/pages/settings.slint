@@ -58,7 +58,7 @@ component SettingsSlider inherits Rectangle {
         spacing: 0.25 * root.unit;
         Text {
             height: root.unit;
-            text: root.value + root.suffix;
+            text: (root.step < 1 ? (Math.round(root.value * 100) / 100) : Math.round(root.value)) + root.suffix;
             color: Theme.text-secondary;
             font-size: 0.82 * root.unit;
             horizontal-alignment: right;
@@ -536,7 +536,7 @@ export component SettingsPage inherits Rectangle {
                             toggled => { root.change-discord-rpc-enabled(self.checked); }
                         }
                     }
-                    SettingsOption {
+                    if (root.authenticated) : SettingsOption {
                         unit: root.unit;
                         label: @tr("SETTINGS_TRAKT" => "Trakt Scrobbling");
                         PillButton {
@@ -615,47 +615,8 @@ export component SettingsPage inherits Rectangle {
 
                     SettingsLink {
                         unit: root.unit;
-                        label: @tr("SETTINGS_REQ_EXPORT" => "Request data export");
-                        clicked => { root.export-data(); }
-                    }
-                    if (root.authenticated) : SettingsLink {
-                        unit: root.unit;
-                        label: @tr("SETTINGS_SUBSCRIBE_CALENDAR" => "Subscribe to calendar");
-                        clicked => {
-                            root.open-external-url("https://www.strem.io/calendar/" + root.user-id + ".ics");
-                        }
-                    }
-                    if (root.authenticated) : SettingsLink {
-                        unit: root.unit;
-                        label: @tr("SETTINGS_CHANGE_PASSWORD" => "Change password");
-                        clicked => {
-                            root.open-external-url("https://www.strem.io/reset-password/" + root.user-email);
-                        }
-                    }
-                    SettingsLink {
-                        unit: root.unit;
-                        label: @tr("SETTINGS_SUPPORT" => "Contact support");
-                        clicked => { root.open-external-url("https://stremio.zendesk.com/hc/en-us"); }
-                    }
-                    SettingsLink {
-                        unit: root.unit;
-                        label: @tr("SETTINGS_SOURCE_CODE" => "Source code");
+                        label: @tr("SETTINGS_SOURCE_CODE" => "Source code (GPL-3.0)");
                         clicked => { root.open-external-url("https://github.com/rustystreams/rustystreams"); }
-                    }
-                    SettingsLink {
-                        unit: root.unit;
-                        label: @tr("TERMS_OF_SERVICE" => "Terms of Service");
-                        clicked => { root.open-external-url("https://www.stremio.com/tos"); }
-                    }
-                    SettingsLink {
-                        unit: root.unit;
-                        label: @tr("PRIVACY_POLICY" => "Privacy Policy");
-                        clicked => { root.open-external-url("https://www.stremio.com/privacy"); }
-                    }
-                    SettingsLink {
-                        unit: root.unit;
-                        label: @tr("SETTINGS_ACC_DELETE" => "Request account deletion");
-                        clicked => { root.open-external-url("https://stremio.zendesk.com/hc/en-us/articles/360021428911-How-to-delete-my-account"); }
                     }
                 }
 

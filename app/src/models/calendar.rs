@@ -151,7 +151,12 @@ pub fn setup(
 
 #[tracing::instrument(skip_all)]
 pub fn sync(ui: &MainWindow, calendar: &Calendar, ui_weak: &slint::Weak<MainWindow>) {
-    ui.set_calendar_loading(false);
+    let loading = calendar.selected.is_none()
+        || calendar
+            .meta_items
+            .iter()
+            .any(|resource| matches!(resource.content, None | Some(stremio_core::models::common::Loadable::Loading)));
+    ui.set_calendar_loading(loading);
     if !sync_fingerprint_changed(&LAST_SYNC_STATE, state_fingerprint(calendar)) {
         return;
     }

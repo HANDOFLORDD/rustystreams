@@ -170,6 +170,37 @@ fn parse_command(command: AppCommand) -> anyhow::Result<DeepLink> {
     match url.scheme() {
         "magnet" => parse_magnet(url),
         "stremio" => parse_stremio(url),
+        "http" | "https" => {
+            if url.path().ends_with("/manifest.json") {
+                Ok(DeepLink::AddonDetails(url))
+            } else {
+                let title = url
+                    .path_segments()
+                    .and_then(|segments| segments.filter(|s| !s.is_empty()).next_back())
+                    .map(decode_segment)
+                    .transpose()?
+                    .unwrap_or_else(|| "Stream".to_owned());
+                let stream = Stream {
+                    source: StreamSource::Url { url },
+                    name: Some(title.clone()),
+                    description: Some(title),
+                    thumbnail: None,
+                    subtitles: Vec::new(),
+                    behavior_hints: Default::default(),
+                };
+                Ok(DeepLink::Player(Box::new(PlayerDeepLink {
+                    selected: PlayerSelected {
+                        stream,
+                        stream_request: None,
+                        meta_request: None,
+                        subtitles_path: None,
+                    },
+                    media_type: None,
+                    media_id: None,
+                    video_id: None,
+                })))
+            }
+        }
         scheme => Err(anyhow::anyhow!("unsupported URL scheme {scheme:?}")),
     }
 }
@@ -480,7 +511,7 @@ fn open_player(
         .as_deref()
         .or(player.selected.stream.name.as_deref())
         .or(player.media_id.as_deref())
-        .unwrap_or("Stremio stream");
+        .unwrap_or("RustyStreams stream");
     let stream_name = player
         .selected
         .stream
@@ -489,10 +520,18 @@ fn open_player(
         .unwrap_or(title);
     ui.set_player_title(title.into());
     ui.set_player_stream_name(stream_name.into());
+    ui.set_player_video_frame(slint::Image::default());
+    ui.set_player_has_video_frame(false);
     ui.set_player_error("".into());
     ui.set_player_loading(true);
     ui.set_player_buffering(false);
     ui.set_player_buffering_percent(0.0);
+    ui.set_player_progress(0.0);
+    ui.set_player_elapsed_time_str("00:00".into());
+    ui.set_player_total_time_str("00:00".into());
+    ui.set_player_duration_seconds(0.0);
+    ui.set_player_buffered_percent(0.0);
+    ui.set_player_show_skip_button(false);
     ui.set_player_controls_visible(true);
     ui.set_player_is_series(player.media_type.as_deref() == Some("series"));
     ui.set_player_seasons(Default::default());
@@ -500,10 +539,17 @@ fn open_player(
     ui.set_player_active_video_id(player.video_id.as_deref().unwrap_or_default().into());
     ui.set_player_active_episode_idx(0);
     ui.set_player_has_next_episode(false);
+    ui.invoke_close_player_menus();
+    ui.invoke_focus_app_shortcuts();
     navigation.dispatch_and_project(ui, NavigationIntent::OpenPlayer);
-    runtime.dispatch(RuntimeAction {
-        field: None,
-        action: Action::Load(ActionLoad::Player(Box::new(player.selected))),
+    let runtime = runtime.clone();
+    let selected = player.selected;
+    tokio::spawn(async move {
+        let selected = crate::integrations::resolve_explicit_selection(selected).await;
+        runtime.dispatch(RuntimeAction {
+            field: None,
+            action: Action::Load(ActionLoad::Player(Box::new(selected))),
+        });
     });
 }
 

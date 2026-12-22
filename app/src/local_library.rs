@@ -332,9 +332,7 @@ pub async fn project(ui_weak: slint::Weak<crate::MainWindow>) {
         let Some(ui) = ui_weak.upgrade() else { return };
         match result {
             Ok(items) => {
-                let columns = usize::try_from(ui.get_library_column_count())
-                    .unwrap_or(6)
-                    .max(1);
+                let columns = crate::models::media_grid_metrics(&ui).columns.max(1);
                 let cards = items
                     .into_iter()
                     .map(|item| {
@@ -402,16 +400,18 @@ pub fn setup(
                     manager.scan(root).await.map(|_| ())
                 }
                 .await;
-                if let Err(error) = result {
-                    let message = error.to_string();
-                    let weak = ui_weak.clone();
-                    let _ = slint::invoke_from_event_loop(move || {
-                        if let Some(ui) = weak.upgrade() {
-                            ui.set_local_library_scan_status(message.into());
-                        }
-                    });
+                match result {
+                    Ok(()) => project(ui_weak).await,
+                    Err(error) => {
+                        let message = error.to_string();
+                        let weak = ui_weak.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = weak.upgrade() {
+                                ui.set_local_library_scan_status(message.into());
+                            }
+                        });
+                    }
                 }
-                project(ui_weak).await;
             });
         }
     });

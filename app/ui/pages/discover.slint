@@ -211,12 +211,18 @@ export component DiscoverPage inherits Rectangle {
                         padding-right: 0.5 * root.unit;
                         spacing: root.unit;
                         alignment: center;
-                        Image {
+                        Rectangle {
                             width: 1.5 * root.unit;
-                            height: 1.5 * root.unit;
-                            source: @image-url("../assets/images/icons/warning.svg");
-                            colorize: Theme.warning;
-                            image-fit: contain;
+                            background: transparent;
+
+                            Image {
+                                y: (parent.height - self.height) / 2;
+                                width: 1.5 * root.unit;
+                                height: 1.5 * root.unit;
+                                source: @image-url("../assets/images/icons/warning.svg");
+                                colorize: Theme.warning;
+                                image-fit: contain;
+                            }
                         }
                         Text {
                             horizontal-stretch: 1;
@@ -227,14 +233,19 @@ export component DiscoverPage inherits Rectangle {
                             overflow: elide;
                             vertical-alignment: center;
                         }
-                        PillButton {
+                        Rectangle {
                             width: 8 * root.unit;
-                            height: 2.75 * root.unit;
-                            unit: root.unit;
-                            label: @tr("Install");
-                            surface-color: Theme.secondary-accent;
-                            hover-color: Theme.secondary-accent.brighter(0.2);
-                            clicked => { root.install-selected-addon(); }
+                            background: transparent;
+
+                            PillButton {
+                                y: (parent.height - self.height) / 2;
+                                width: 8 * root.unit;
+                                height: 2.75 * root.unit;
+                                unit: root.unit;
+                                primary: true;
+                                label: @tr("Install");
+                                clicked => { root.install-selected-addon(); }
+                            }
                         }
                     }
                 }

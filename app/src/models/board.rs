@@ -165,9 +165,23 @@ pub fn setup(
             }
             if let Some((media_type, video_id, _saved_stream)) = play_info {
                 load_meta_details_for_video(&runtime, id.clone(), Some(media_type), video_id);
-            }
-            if let Some(ui) = ui_weak.upgrade() {
-                open_details_route(&ui, &runtime, &navigation, &id);
+                if let Some(ui) = ui_weak.upgrade() {
+                    open_details_route(&ui, &runtime, &navigation, &id);
+                }
+            } else if let Some((media_type, video_id)) = runtime.model().ok().and_then(|model| {
+                let item = model.ctx.library.items.get(&id)?;
+                let video_id = library_details_video_id(
+                    item.state.video_id.as_deref(),
+                    item.state.time_offset,
+                    item.behavior_hints.default_video_id.as_deref(),
+                    false,
+                );
+                Some((item.r#type.clone(), video_id.map(String::from)))
+            }) {
+                load_meta_details_for_video(&runtime, id.clone(), Some(media_type), video_id);
+                if let Some(ui) = ui_weak.upgrade() {
+                    open_details_route(&ui, &runtime, &navigation, &id);
+                }
             }
         }
     });
@@ -250,9 +264,34 @@ pub fn sync(
         ui.set_board_show_server_warning(show_warning);
     }
 
+    let saved_stream_keys = runtime
+        .model()
+        .ok()
+        .map(|model| {
+            model
+                .ctx
+                .streams
+                .items
+                .keys()
+                .cloned()
+                .collect::<std::collections::HashSet<_>>()
+        })
+        .unwrap_or_default();
+
     let mut fingerprint = Fingerprint::new();
     for item in &continue_watching.items {
         let library_item = &item.library_item;
+        let can_play = library_item
+            .state
+            .video_id
+            .as_ref()
+            .is_some_and(|video_id| {
+                library_item.state.time_offset > 0
+                    || saved_stream_keys.contains(&StreamsItemKey {
+                        meta_id: library_item.id.clone(),
+                        video_id: video_id.clone(),
+                    })
+            });
         fingerprint.str(&library_item.id);
         fingerprint.str(&library_item.r#type);
         fingerprint.optional_str(library_item.state.video_id.as_deref());
@@ -260,6 +299,7 @@ pub fn sync(
         fingerprint.str(&library_item.name);
         fingerprint.optional_str(library_item.poster.as_ref().map(Url::as_str));
         fingerprint.u64(library_item.progress().to_bits());
+        fingerprint.bool(can_play);
         fingerprint.usize(item.notifications);
     }
     for addon in addons {
@@ -278,19 +318,6 @@ pub fn sync(
     // 1. Sync Continue Watching
     let continue_watching_items: Vec<MediaCardItem> = {
         let _span = tracing::info_span!("sync_continue_watching").entered();
-        let saved_stream_keys = runtime
-            .model()
-            .ok()
-            .map(|model| {
-                model
-                    .ctx
-                    .streams
-                    .items
-                    .keys()
-                    .cloned()
-                    .collect::<std::collections::HashSet<_>>()
-            })
-            .unwrap_or_default();
         let mut items = Vec::with_capacity(continue_watching.items.len());
         for item in &continue_watching.items {
             let library_item = &item.library_item;
@@ -324,10 +351,11 @@ pub fn sync(
                     .video_id
                     .as_ref()
                     .is_some_and(|video_id| {
-                        saved_stream_keys.contains(&StreamsItemKey {
-                            meta_id: library_item.id.clone(),
-                            video_id: video_id.clone(),
-                        })
+                        library_item.state.time_offset > 0
+                            || saved_stream_keys.contains(&StreamsItemKey {
+                                meta_id: library_item.id.clone(),
+                                video_id: video_id.clone(),
+                            })
                     }),
             });
         }
@@ -422,9 +450,12 @@ fn section_data_fingerprint(section: &BoardSection) -> SyncFingerprint {
         if let Some(item) = items.row_data(i) {
             fp.str(item.id.as_str());
             fp.str(item.media_type.as_str());
+            fp.str(item.video_id.as_str());
             fp.str(item.title.as_str());
             fp.str(item.poster_url.as_str());
             fp.bool(item.show_progress);
+            fp.u64(u64::from(item.progress_value.to_bits()));
+            fp.bool(item.can_play);
             fp.usize(item.new_videos.max(0) as usize);
         }
     }

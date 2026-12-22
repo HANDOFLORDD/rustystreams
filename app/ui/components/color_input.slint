@@ -620,7 +620,7 @@ export component ColorPicker inherits Rectangle {
     in property <bool> allow-gradient: true;
     in property <bool> allow-image: false;
     in property <bool> show-close: false;
-    in-out property <color> value: #7f56d9ff;
+    in-out property <color> value: #f97316ff;
     in-out property <int> active-tab: 0; // 0: solid, 1: gradient, 2: image
     in-out property <int> format-mode: 0;
 
@@ -629,11 +629,11 @@ export component ColorPicker inherits Rectangle {
     in-out property <int> gradient-stop-count: 2;
     in-out property <int> active-stop: 0;
     in-out property <[ColorStop]> gradient-stops: [
-        { position: 0.0, color: #7f56d9ff },
-        { position: 1.0, color: #432e73ff },
-        { position: 1.0, color: #432e73ff },
-        { position: 1.0, color: #432e73ff },
-        { position: 1.0, color: #432e73ff },
+        { position: 0.0, color: #f97316ff },
+        { position: 1.0, color: #9a3412ff },
+        { position: 1.0, color: #9a3412ff },
+        { position: 1.0, color: #9a3412ff },
+        { position: 1.0, color: #9a3412ff },
     ];
 
     callback input(color);
@@ -642,7 +642,7 @@ export component ColorPicker inherits Rectangle {
 
     // HSV is the source of truth while editing: deriving it from the RGB value
     // on every change would collapse the hue whenever saturation reaches zero.
-    private property <float> hue: 260;
+    private property <float> hue: 24;
     private property <float> saturation: 0.6;
     private property <float> brightness: 0.85;
     private property <float> alpha: 1.0;

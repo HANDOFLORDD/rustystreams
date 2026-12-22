@@ -380,6 +380,7 @@ pub enum PlaybackCommand {
         url: String,
         title: Option<String>,
         language: Option<String>,
+        select: bool,
     },
     SetSubtitleDelay(i64),
     SetSubtitleScale(f64),
@@ -557,19 +558,12 @@ impl PlaybackRuntime {
         client.set_option("cache", "no")?;
         client.set_option("cache-pause", "yes")?;
         client.set_option("cache-pause-initial", "no")?;
-        client.set_option("cache-pause-wait", "0.25")?;
+        client.set_option("cache-pause-wait", "0.4")?;
         client.set_option("cache-secs", "25")?;
         client.set_option("demuxer-max-bytes", "167772160")?;
         set_best_effort_option(&client, "demuxer-max-back-bytes", "52428800");
         set_best_effort_option(&client, "demuxer-readahead-secs", "20");
         set_best_effort_option(&client, "network-timeout", "15");
-        set_best_effort_option(&client, "force-seekable", "yes");
-        set_best_effort_option(&client, "demuxer-lavf-o", "fflags=+fastseek");
-        set_best_effort_option(
-            &client,
-            "stream-lavf-o",
-            "reconnect=1,reconnect_streamed=1,reconnect_delay_max=2,multiple_requests=1",
-        );
         // High-precision video scaling, seeking & color accuracy
         set_best_effort_option(&client, "scale", "spline36");
         set_best_effort_option(&client, "cscale", "spline36");
@@ -583,16 +577,12 @@ impl PlaybackRuntime {
         set_best_effort_option(&client, "gamut-mapping-mode", "perceptual");
         client.set_option("vd-lavc-threads", "0")?;
         client.set_option("ad-lavc-threads", "0")?;
-        // Flagship low-latency audio engine (200% boost headroom, clean surround
-        // downmix, and continuous silent stream to prevent Bluetooth/WASAPI pops on seek)
-        #[cfg(target_os = "windows")]
-        set_best_effort_option(&client, "ao", "wasapi");
+        // Clean low-latency audio engine with 200% boost headroom; let libmpv
+        // prefer WASAPI on Windows while retaining native fallback if unavailable.
         client.set_option("audio-fallback-to-null", "yes")?;
         set_best_effort_option(&client, "volume-max", "200");
         set_best_effort_option(&client, "audio-pitch-correction", "yes");
         set_best_effort_option(&client, "audio-normalize-downmix", "yes");
-        set_best_effort_option(&client, "ad-lavc-downmix", "yes");
-        set_best_effort_option(&client, "audio-stream-silence", "yes");
         set_best_effort_option(&client, "gapless-audio", "weak");
         client.set_option("audio-client-name", "RustyStreams")?;
         client.set_option("title", "RustyStreams")?;
@@ -625,7 +615,7 @@ impl PlaybackRuntime {
             "MPV runtime start profile"
         );
 
-        let (sender, receiver) = mpsc::sync_channel(128);
+        let (sender, receiver) = mpsc::sync_channel(512);
         let wake = Arc::new(ActorWake::default());
         client.set_wakeup_callback(
             Some(wakeup_actor),
@@ -1483,12 +1473,14 @@ fn handle_command(
             url,
             title,
             language,
+            select,
         } => {
             let title = title.unwrap_or_default();
             let language = language.unwrap_or_default();
+            let flag = if select { "select" } else { "auto" };
             client.command_async(
                 ADD_SUBTITLE_COMMAND_REPLY_ID,
-                &["sub-add", &url, "auto", &title, &language],
+                &["sub-add", &url, flag, &title, &language],
             )
         }
         PlaybackCommand::SetSubtitleDelay(milliseconds) => {
@@ -1719,7 +1711,7 @@ fn drain_events(
             EVENT_COMMAND_REPLY if event.error < 0 => {
                 let error = client.api.operation_error(event.error).to_string();
                 if event.reply_userdata == ADD_SUBTITLE_COMMAND_REPLY_ID {
-                    sink(PlaybackEvent::Warning(format!("add-subtitle: {error}")));
+                    tracing::debug!(%error, "MPV async add-subtitle failed");
                 } else {
                     tracing::debug!(
                         reply_userdata = event.reply_userdata,

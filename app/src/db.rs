@@ -16,7 +16,7 @@ static DB: OnceLock<Mutex<Option<Database>>> = OnceLock::new();
 static DB_CONNECTION: OnceLock<AsyncMutex<Option<Connection>>> = OnceLock::new();
 static LOG_INSERTS_SINCE_CLEANUP: AtomicUsize = AtomicUsize::new(0);
 
-const DB_BUSY_TIMEOUT_MS: u64 = 1_000;
+const DB_BUSY_TIMEOUT_MS: u64 = 5_000;
 const SHUTDOWN_CHECKPOINT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 const MAX_LOG_ROWS: i64 = 10_000;
 const LOG_CLEANUP_INTERVAL: usize = 64;

@@ -99,7 +99,11 @@ export component BoardPage inherits Rectangle {
     callback open-server-settings;
 
     in property <length> unit: Theme.root-font-size;
-    property <length> card-width: 12 * root.unit;
+    property <int> visible-count: root.width >= 2200px ? 10
+        : (root.width >= 1680px ? 8
+            : (root.width >= 1260px ? 7
+                : (root.width >= 900px ? 6 : 4)));
+    property <length> card-width: max(12 * root.unit, (root.width - 2 * root.unit) / root.visible-count);
     property <length> card-height: (root.card-width - 2 * root.unit) * Theme.poster-shape-ratio + 6 * root.unit;
 
     background: transparent;
@@ -118,6 +122,7 @@ export component BoardPage inherits Rectangle {
 
     if (!root.loading && root.sections.length == 0) : EmptyState {
         x: root.unit;
+        y: (parent.height - self.height) / 2;
         width: max(0px, root.width - 2 * root.unit);
         height: 20 * root.unit;
         unit: root.unit;

@@ -727,8 +727,8 @@ fn format_cache_size(bytes: f64) -> String {
     } else if bytes >= 1024.0 * 1024.0 * 1024.0 * 1024.0 {
         "Infinite".to_string()
     } else {
-        let gb = bytes / 1024.0 / 1024.0 / 1024.0;
-        format!("{:.1} GB", gb)
+        let gib = bytes / 1024.0 / 1024.0 / 1024.0;
+        format!("{gib:.1} GiB")
     }
 }
 
@@ -973,30 +973,28 @@ pub fn setup(
         move |val_gb| {
             let conn = conn.clone();
             let ui_weak = ui_weak.clone();
+            let bytes = if val_gb >= 50.0 {
+                10.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0
+            } else if val_gb <= 0.0 {
+                0.0
+            } else {
+                (val_gb as f64) * 1024.0 * 1024.0 * 1024.0
+            };
+            let cache_size_str = format_cache_size(bytes);
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_torrent_cache_size(cache_size_str.clone().into());
+            }
             tokio::spawn(async move {
+                let _ = crate::db::set_setting("torrent_cache_size", &cache_size_str).await;
                 if let Ok(mut settings) = conn.get_settings().await {
-                    let bytes = if val_gb >= 50.0 {
-                        10.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0
-                    } else if val_gb <= 0.0 {
-                        0.0
-                    } else {
-                        (val_gb as f64) * 1024.0 * 1024.0 * 1024.0
-                    };
                     settings.cache_size = bytes;
-                    if (conn.apply_settings(settings).await).is_ok() {
-                        let cache_size_str = format_cache_size(bytes);
-                        let _ = crate::db::insert_log(
-                            "INFO",
-                            &format!("Cache size adjusted to: {}", cache_size_str),
-                        )
-                        .await;
-                        let _ = slint::invoke_from_event_loop(move || {
-                            if let Some(ui) = ui_weak.upgrade() {
-                                ui.set_torrent_cache_size(cache_size_str.into());
-                            }
-                        });
-                    }
+                    let _ = conn.apply_settings(settings).await;
                 }
+                let _ = crate::db::insert_log(
+                    "INFO",
+                    &format!("Cache size adjusted to: {}", cache_size_str),
+                )
+                .await;
             });
         }
     });
@@ -1060,10 +1058,20 @@ pub fn setup(
     // Torrent profile callback
     ui.on_settings_change_torrent_profile({
         let conn = connector.clone();
+        let ui_weak = ui.as_weak();
         move |profile| {
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_settings_torrent_profile(profile.clone());
+            }
             let conn = conn.clone();
             let profile = profile.to_string();
             tokio::spawn(async move {
+                let _ = crate::db::set_setting("torrent_profile", &profile).await;
+                let _ = crate::db::insert_log(
+                    "INFO",
+                    &format!("Torrent connections profile set to: {}", profile),
+                )
+                .await;
                 if let Ok(mut settings) = conn.get_settings().await {
                     if profile == "default" {
                         settings.bt_max_connections = 35;
@@ -1072,12 +1080,6 @@ pub fn setup(
                     } else if profile == "ultrafast" {
                         settings.bt_max_connections = 200;
                     }
-                    let _ = crate::db::set_setting("torrent_profile", &profile).await;
-                    let _ = crate::db::insert_log(
-                        "INFO",
-                        &format!("Torrent connections profile set to: {}", profile),
-                    )
-                    .await;
                     let _ = conn.apply_settings(settings).await;
                 }
             });
@@ -1109,10 +1111,13 @@ pub fn setup(
 
     // Hardware acceleration toggle callback
     ui.on_settings_change_hardware_acceleration({
-        let config_cloned = config.clone();
         let runtime = runtime.clone();
+        let ui_weak = ui.as_weak();
         move |enabled| {
-            let mut cfg = config_cloned.clone();
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_settings_hardware_acceleration(enabled);
+            }
+            let mut cfg = crate::config::load_config();
             cfg.hardware_acceleration = enabled;
             crate::config::save_config(&cfg);
             let rt = runtime.clone();
@@ -1142,7 +1147,11 @@ pub fn setup(
 
     ui.on_settings_change_thumbnail_previews({
         let native_playback = native_playback.cloned();
+        let ui_weak = ui.as_weak();
         move |enabled| {
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_settings_thumbnail_previews(enabled);
+            }
             let mut config = crate::config::load_config();
             config.thumbnail_previews_enabled = enabled;
             crate::config::save_config(&config);
@@ -1155,7 +1164,12 @@ pub fn setup(
 
     ui.on_settings_change_torrent_engine_enabled({
         let native_playback = native_playback.cloned();
+        let ui_weak = ui.as_weak();
         move |enabled| {
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_settings_torrent_engine_enabled(enabled);
+                ui.set_server_status(if enabled { "On demand" } else { "Direct only" }.into());
+            }
             let mut config = crate::config::load_config();
             config.local_torrent_engine_enabled = enabled;
             crate::config::save_config(&config);
@@ -1170,7 +1184,11 @@ pub fn setup(
     });
 
     ui.on_settings_change_show_tray_icon({
+        let ui_weak = ui.as_weak();
         move |enabled| {
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_settings_show_tray_icon(enabled);
+            }
             let mut config = crate::config::load_config();
             config.show_tray_icon = enabled;
             crate::config::save_config(&config);
@@ -1741,7 +1759,14 @@ pub fn sync(
             .to_string()
             .into(),
     );
-    ui.set_settings_external_player(settings.player_type.as_deref().unwrap_or_default().into());
+    ui.set_settings_external_player(
+        settings
+            .player_type
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .unwrap_or("Built-in player")
+            .into(),
+    );
     ui.set_settings_audio_language(
         settings
             .audio_language

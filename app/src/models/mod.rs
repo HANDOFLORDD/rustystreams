@@ -34,7 +34,7 @@ use stremio_core::{
     types::{addon::Descriptor, resource::MetaItemPreview},
 };
 
-const CATALOG_PREVIEW_SIZE: usize = 10;
+const CATALOG_PREVIEW_SIZE: usize = 24;
 const CATALOG_PRELOAD_ROWS: usize = 5;
 const CATALOG_VISIBILITY_QUEUE_CAPACITY: usize = 32;
 

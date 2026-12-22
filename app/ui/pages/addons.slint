@@ -166,7 +166,8 @@ component AddonCard inherits Rectangle {
                 label: @tr("ADDON_CONFIGURE" => "Configure");
                 icon-size: 1.7 * root.unit;
                 icon-source: @image-url("../assets/images/icons/settings.svg");
-                surface-color: Theme.success;
+                surface-color: Theme.primary-accent;
+                foreground-color: Theme.secondary-foreground;
                 clicked => { root.configure(); }
             }
 
@@ -182,12 +183,12 @@ component AddonCard inherits Rectangle {
                     (root.addon.configuration-required ? @tr("ADDON_CONFIGURE" => "Configure") : @tr("ADDON_INSTALL" => "Install"));
                 outlined: root.addon.is-installed;
                 primary: !root.addon.is-installed;
-                accent-color: Theme.success;
+                accent-color: Theme.primary-accent;
                 surface-color: transparent;
-                hover-color: Theme.overlay;
-                outline-color: root.addon.is-installed ? Theme.text-primary : Theme.success;
-                hover-outline-color: root.addon.is-installed ? Theme.text-primary : Theme.success;
-                idle-opacity: root.addon.is-installed ? 0.35 : 1;
+                hover-color: root.addon.is-installed ? Theme.overlay-hover : Theme.accent-hover;
+                outline-color: root.addon.is-installed ? Theme.card-border : Theme.primary-accent;
+                hover-outline-color: Theme.primary-accent;
+                idle-opacity: root.addon.is-installed ? 0.72 : 1;
                 clicked => {
                     if (root.addon.is-installed) { root.uninstall(); }
                     else if (root.addon.configuration-required) { root.configure(); }
@@ -461,8 +462,8 @@ export component AddonsPage inherits Rectangle {
                 Rectangle { horizontal-stretch: 1; }
 
                 PillButton {
-                    width: 13.5 * root.unit;
-                    height: 3 * root.unit;
+                    width: 14.8 * root.unit;
+                    height: 2.75 * root.unit;
                     unit: root.unit;
                     label: root.import-busy
                         ? @tr("Importing...")
@@ -470,39 +471,39 @@ export component AddonsPage inherits Rectangle {
                     show-icon: true;
                     use-svg-icon: true;
                     icon-source: @image-url("../assets/images/icons/local-import.svg");
-                    icon-size: 1.2 * root.unit;
-                    label-font-size: 0.95 * root.unit;
+                    icon-size: 1.15 * root.unit;
+                    label-font-size: 0.9 * root.unit;
                     outlined: true;
                     enabled: !root.import-busy;
                     surface-color: Theme.card-background;
                     hover-color: Theme.primary-accent.with-alpha(0.14);
                     foreground-color: Theme.primary-foreground;
                     hover-foreground-color: Theme.primary-foreground;
-                    outline-color: Theme.primary-accent.with-alpha(0.65);
+                    outline-color: Theme.primary-accent.with-alpha(0.75);
                     hover-outline-color: Theme.primary-accent;
                     clicked => { root.import-confirm-open = true; }
                 }
 
                 PillButton {
                     width: 10.5 * root.unit;
-                    height: 3 * root.unit;
+                    height: 2.75 * root.unit;
                     unit: root.unit;
                     label: @tr("Add addon");
                     show-icon: true;
                     use-svg-icon: true;
                     icon-source: @image-url("../assets/images/icons/add.svg");
-                    icon-size: 1.2 * root.unit;
-                    label-font-size: root.unit;
+                    icon-size: 1.15 * root.unit;
+                    label-font-size: 0.94 * root.unit;
                     primary: true;
-                    accent-color: Theme.success;
-                    hover-color: transparent;
-                    hover-outline-color: Theme.success;
+                    accent-color: Theme.primary-accent;
+                    hover-color: Theme.accent-hover;
+                    hover-outline-color: Theme.accent-hover;
                     clicked => { root.add-modal-open = true; }
                 }
 
                 SearchBar {
-                    width: 14 * root.unit;
-                    height: 3 * root.unit;
+                    width: 13.5 * root.unit;
+                    height: 2.75 * root.unit;
                     unit: root.unit;
                     title: @tr("Search addons");
                     text <=> root.search-query;
@@ -982,9 +983,10 @@ export component AddonsPage inherits Rectangle {
                             ? @image-url("../assets/images/icons/delete.svg")
                             : @image-url("../assets/images/icons/add.svg");
                         primary: !root.details-addon.is-installed;
-                        accent-color: Theme.success;
+                        accent-color: Theme.primary-accent;
                         surface-color: transparent;
-                        idle-opacity: root.details-addon.is-installed ? 0.35 : 1;
+                        hover-color: root.details-addon.is-installed ? Theme.overlay-hover : Theme.accent-hover;
+                        idle-opacity: root.details-addon.is-installed ? 0.72 : 1;
                         clicked => {
                             if (root.details-addon.is-installed) {
                                 root.uninstall-addon(root.details-addon.transport-url);
@@ -1000,6 +1002,9 @@ export component AddonsPage inherits Rectangle {
     }
 
     ModalDialog {
+        width: 100%;
+        height: 100%;
+        z: 2000;
         open: root.share-modal-open;
         unit: root.unit;
         title: @tr("Share addon") + (root.share-title != "" ? " · " + root.share-title : "");
@@ -1008,7 +1013,7 @@ export component AddonsPage inherits Rectangle {
         close-requested => { root.share-modal-open = false; }
 
         SharePrompt {
-            width: parent.width;
+            horizontal-stretch: 1;
             unit: root.unit;
             url: root.share-url;
             share-requested(platform, url) => { root.share-social(platform, url); }
@@ -1050,7 +1055,7 @@ export component AddonsPage inherits Rectangle {
         }
 
         Rectangle {
-            width: parent.width;
+            horizontal-stretch: 1;
             height: 9.2 * root.unit;
             background: transparent;
 

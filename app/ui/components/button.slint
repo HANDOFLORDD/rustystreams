@@ -126,7 +126,7 @@ export component PillButton inherits ButtonSurface {
     in property <brush> accent-color: Theme.primary-accent;
     in property <brush> surface-color: Theme.overlay-color;
     in property <brush> hover-color: root.primary ? root.accent-color : Theme.overlay-hover;
-    in property <brush> foreground-color: Theme.primary-foreground;
+    in property <brush> foreground-color: root.primary ? Theme.secondary-foreground : Theme.primary-foreground;
     in property <brush> hover-foreground-color: root.foreground-color;
     in property <brush> outline-color: root.primary ? root.accent-color : Theme.surface-light;
     in property <brush> hover-outline-color: root.outline-color;

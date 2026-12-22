@@ -61,16 +61,16 @@ export component NavTabButton inherits Rectangle {
 
     if (root.selected || button.has-hover) : Text {
         z: 10;
-        x: 0.5 * root.unit;
+        x: 0.2 * root.unit;
         y: 2.95 * root.unit;
-        width: parent.width - root.unit;
+        width: parent.width - 0.4 * root.unit;
         height: 1.5 * root.unit;
         text: root.label;
         color: root.selected ? Theme.primary-accent : Theme.primary-foreground;
         opacity: root.selected ? 1 : 0.9;
-        font-size: 0.8 * root.unit;
+        font-size: 0.72 * root.unit;
         font-weight: 500;
-        letter-spacing: 0.01 * root.unit;
+        letter-spacing: 0px;
         horizontal-alignment: center;
         vertical-alignment: center;
         overflow: elide;

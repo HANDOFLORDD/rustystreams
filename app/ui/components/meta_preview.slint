@@ -18,10 +18,10 @@ export component MetaActionButton inherits ButtonSurface {
     height: 4 * root.unit;
     border-radius: self.height / 2;
     background: root.emphasized
-        ? (root.has-hover ? transparent : Theme.secondary-accent)
+        ? (root.has-hover ? transparent : Theme.primary-accent)
         : (root.has-hover || root.has-focus ? transparent : Theme.overlay-color);
     border-width: root.has-hover || root.has-focus ? Theme.focus-outline-size : 0px;
-    border-color: root.emphasized ? Theme.secondary-accent : Theme.primary-foreground;
+    border-color: root.emphasized ? Theme.primary-accent : Theme.primary-foreground;
     accessible-name: root.label;
 
     label-measure := Text {
@@ -286,6 +286,7 @@ export component MetaPreview inherits Rectangle {
 
         VerticalLayout {
             width: parent.width;
+            alignment: start;
             spacing: root.unit;
 
             Rectangle {
@@ -312,7 +313,9 @@ export component MetaPreview inherits Rectangle {
                 }
             }
 
-            if (root.runtime != "" || root.release-info != "" || root.imdb-label != "") : Rectangle {
+            if (root.runtime != "" || root.release-info != "" || root.imdb-label != ""
+                || root.rt-rating != "" || root.metacritic-rating != "" || root.letterboxd-rating != ""
+                || root.anilist-rating != "" || root.kitsu-rating != "") : Rectangle {
                 height: 3 * root.unit;
                 background: transparent;
 
@@ -575,6 +578,7 @@ export component MetaPreview inherits Rectangle {
             }
 
             if (!root.compact && root.description != "") : VerticalLayout {
+                alignment: start;
                 spacing: 0.45 * root.unit;
 
                 Text {

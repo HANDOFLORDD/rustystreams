@@ -21,6 +21,8 @@ use stremio_core::{
 };
 
 static SEARCH_QUERY: OnceLock<Mutex<String>> = OnceLock::new();
+static OTHERS_FILTER_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 static LAST_SYNC_STATE: OnceLock<Mutex<Option<SyncFingerprint>>> = OnceLock::new();
 
@@ -52,15 +54,17 @@ fn sort_label(sort: &Sort) -> &'static str {
 
 fn type_from_label(label: &str) -> Option<String> {
     match label {
-        "All" => None,
+        "All" | "Others" | "Local" => None,
         "Movies" => Some("movie".to_owned()),
         "Series" => Some("series".to_owned()),
-        "Others" => Some("other".to_owned()),
         value => Some(value.to_lowercase()),
     }
 }
 
 fn type_label(value: Option<&str>) -> &'static str {
+    if OTHERS_FILTER_ACTIVE.load(std::sync::atomic::Ordering::Acquire) && value.is_none() {
+        return "Others";
+    }
     match value {
         Some("movie") => "Movies",
         Some("series") => "Series",
@@ -144,18 +148,21 @@ pub fn setup(
         let runtime = runtime.clone();
         let ui_weak = ui_weak.clone();
         move |t| {
+            let label = t.to_string();
             if let Some(ui) = ui_weak.upgrade() {
+                ui.set_library_active_type(t.clone());
                 ui.set_library_has_next_page(false);
                 ui.set_library_scroll_y(0.0);
             }
-            if t.as_str() == "Local" {
+            if label == "Local" {
+                OTHERS_FILTER_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
                 let ui_weak = ui_weak.clone();
                 tokio::spawn(crate::local_library::project(ui_weak));
                 return;
             }
+            OTHERS_FILTER_ACTIVE.store(label == "Others", std::sync::atomic::Ordering::Release);
             clear_sync_state();
-            let rt = runtime.clone();
-            let r_type = type_from_label(t.as_str());
+            let r_type = type_from_label(&label);
             let sort = ui_weak
                 .upgrade()
                 .map(|ui| sort_from_label(ui.get_library_active_sort().as_str()))
@@ -163,23 +170,40 @@ pub fn setup(
             let continue_watching = ui_weak
                 .upgrade()
                 .is_some_and(|ui| ui.get_library_continue_watching_mode());
-
-            tokio::spawn(async move {
-                rt.dispatch(RuntimeAction {
-                    field: Some(if continue_watching {
-                        AppModelField::ContinueWatching
-                    } else {
-                        AppModelField::Library
-                    }),
-                    action: Action::Load(ActionLoad::LibraryWithFilters(Selected {
-                        request: LibraryRequest {
-                            r#type: r_type,
-                            sort,
-                            page: Default::default(),
-                        },
-                    })),
-                });
+            let selected = Selected {
+                request: LibraryRequest {
+                    r#type: r_type,
+                    sort,
+                    page: Default::default(),
+                },
+            };
+            let already_selected = runtime.model().ok().is_some_and(|model| {
+                if continue_watching {
+                    model.continue_watching.selected.as_ref() == Some(&selected)
+                } else {
+                    model.library.selected.as_ref() == Some(&selected)
+                }
             });
+            runtime.dispatch(RuntimeAction {
+                field: Some(if continue_watching {
+                    AppModelField::ContinueWatching
+                } else {
+                    AppModelField::Library
+                }),
+                action: Action::Load(ActionLoad::LibraryWithFilters(selected)),
+            });
+            // If `selected` was already active in stremio-core (e.g., All -> Local -> All
+            // or All -> Others), stremio-core emits no NewState, so project immediately.
+            if already_selected
+                && let Some(ui) = ui_weak.upgrade()
+                && let Ok(model) = runtime.model()
+            {
+                if continue_watching {
+                    sync(&ui, &model.continue_watching, &ui_weak, &runtime, true);
+                } else {
+                    sync(&ui, &model.library, &ui_weak, &runtime, false);
+                }
+            }
         }
     });
 
@@ -187,35 +211,56 @@ pub fn setup(
         let runtime = runtime.clone();
         let ui_weak = ui_weak.clone();
         move |label| {
-            let r_type = ui_weak
+            let active_type = ui_weak
                 .upgrade()
-                .and_then(|ui| type_from_label(ui.get_library_active_type().as_str()));
+                .map(|ui| ui.get_library_active_type().to_string())
+                .unwrap_or_default();
+            if active_type == "Local" {
+                return;
+            }
+            let r_type = type_from_label(&active_type);
             if let Some(ui) = ui_weak.upgrade() {
+                ui.set_library_active_sort(label.clone());
                 ui.set_library_has_next_page(false);
                 ui.set_library_scroll_y(0.0);
             }
             clear_sync_state();
-            let rt = runtime.clone();
             let sort = sort_from_label(label.as_str());
             let continue_watching = ui_weak
                 .upgrade()
                 .is_some_and(|ui| ui.get_library_continue_watching_mode());
-            tokio::spawn(async move {
-                rt.dispatch(RuntimeAction {
-                    field: Some(if continue_watching {
-                        AppModelField::ContinueWatching
-                    } else {
-                        AppModelField::Library
-                    }),
-                    action: Action::Load(ActionLoad::LibraryWithFilters(Selected {
-                        request: LibraryRequest {
-                            r#type: r_type,
-                            sort,
-                            page: Default::default(),
-                        },
-                    })),
-                });
+            let selected = Selected {
+                request: LibraryRequest {
+                    r#type: r_type,
+                    sort,
+                    page: Default::default(),
+                },
+            };
+            let already_selected = runtime.model().ok().is_some_and(|model| {
+                if continue_watching {
+                    model.continue_watching.selected.as_ref() == Some(&selected)
+                } else {
+                    model.library.selected.as_ref() == Some(&selected)
+                }
             });
+            runtime.dispatch(RuntimeAction {
+                field: Some(if continue_watching {
+                    AppModelField::ContinueWatching
+                } else {
+                    AppModelField::Library
+                }),
+                action: Action::Load(ActionLoad::LibraryWithFilters(selected)),
+            });
+            if already_selected
+                && let Some(ui) = ui_weak.upgrade()
+                && let Ok(model) = runtime.model()
+            {
+                if continue_watching {
+                    sync(&ui, &model.continue_watching, &ui_weak, &runtime, true);
+                } else {
+                    sync(&ui, &model.library, &ui_weak, &runtime, false);
+                }
+            }
         }
     });
 
@@ -378,13 +423,31 @@ pub fn setup(
                     field: None,
                     action: Action::Ctx(stremio_core::runtime::msg::ActionCtx::SyncLibraryWithAPI),
                 });
-                let needs_library_load = rt
+                let (needs_library_load, needs_cw_load) = rt
                     .model()
                     .ok()
-                    .is_some_and(|model| model.library.selected.is_none());
+                    .map(|model| {
+                        (
+                            model.library.selected.is_none(),
+                            model.continue_watching.selected.is_none(),
+                        )
+                    })
+                    .unwrap_or((false, false));
                 if needs_library_load {
                     rt.dispatch(RuntimeAction {
                         field: Some(AppModelField::Library),
+                        action: Action::Load(ActionLoad::LibraryWithFilters(Selected {
+                            request: LibraryRequest {
+                                r#type: None,
+                                sort: Sort::LastWatched,
+                                page: Default::default(),
+                            },
+                        })),
+                    });
+                }
+                if needs_cw_load {
+                    rt.dispatch(RuntimeAction {
+                        field: Some(AppModelField::ContinueWatching),
                         action: Action::Load(ActionLoad::LibraryWithFilters(Selected {
                             request: LibraryRequest {
                                 r#type: None,
@@ -412,21 +475,47 @@ pub fn setup(
         let navigation = navigation.clone();
         move |id| {
             let id = id.to_string();
-            let saved_stream = runtime.model().ok().and_then(|model| {
+            let continue_watching_mode = ui_weak
+                .upgrade()
+                .is_some_and(|ui| ui.get_library_continue_watching_mode());
+            let play_info = runtime.model().ok().and_then(|model| {
                 let item = model.ctx.library.items.get(&id)?;
-                let video_id = item.state.video_id.as_ref()?;
-                model
-                    .ctx
-                    .streams
-                    .items
-                    .get(&StreamsItemKey {
-                        meta_id: id.clone(),
-                        video_id: video_id.clone(),
-                    })
-                    .cloned()
+                let saved_stream = item.state.video_id.as_ref().and_then(|video_id| {
+                    model
+                        .ctx
+                        .streams
+                        .items
+                        .get(&StreamsItemKey {
+                            meta_id: id.clone(),
+                            video_id: video_id.clone(),
+                        })
+                        .cloned()
+                });
+                let video_id = library_details_video_id(
+                    item.state.video_id.as_deref(),
+                    item.state.time_offset,
+                    item.behavior_hints.default_video_id.as_deref(),
+                    !continue_watching_mode,
+                )
+                .map(String::from);
+                Some((item.r#type.clone(), video_id, saved_stream))
             });
-            if let (Some(ui), Some(saved_stream)) = (ui_weak.upgrade(), saved_stream) {
-                crate::deep_link::open_saved_stream(&ui, &runtime, &navigation, saved_stream);
+            if let Some((_media_type, _video_id, Some(saved_stream))) = play_info.as_ref() {
+                if let Some(ui) = ui_weak.upgrade() {
+                    crate::deep_link::open_saved_stream(
+                        &ui,
+                        &runtime,
+                        &navigation,
+                        saved_stream.clone(),
+                    );
+                }
+                return;
+            }
+            if let Some((media_type, video_id, None)) = play_info {
+                if let Some(ui) = ui_weak.upgrade() {
+                    open_details_route(&ui, &runtime, &navigation, &id);
+                }
+                load_meta_details_for_video(&runtime, id, Some(media_type), video_id);
             }
         }
     });
@@ -483,11 +572,19 @@ pub fn sync<F: LibraryFilter>(
         .unwrap_or_default();
     ui.set_library_authenticated(authenticated);
 
-    // 1. Filter raw items based on query
+    // 1. Filter raw items based on query & client-side "Others" filter
+    let others_only = OTHERS_FILTER_ACTIVE.load(std::sync::atomic::Ordering::Acquire)
+        && library
+            .selected
+            .as_ref()
+            .is_none_or(|s| s.request.r#type.is_none());
     let (raw_items, columns) = {
         let _span = tracing::info_span!("filter_library_items").entered();
         let mut raw_items = Vec::with_capacity(library.catalog.len());
         for item in &library.catalog {
+            if others_only && matches!(item.r#type.as_str(), "movie" | "series") {
+                continue;
+            }
             // Apply search query match
             if !normalized_query.is_empty() && !item.name.to_lowercase().contains(&normalized_query)
             {
@@ -507,15 +604,26 @@ pub fn sync<F: LibraryFilter>(
     fingerprint.str(&normalized_query);
     fingerprint.bool(authenticated);
     fingerprint.bool(continue_watching_mode);
+    fingerprint.bool(others_only);
     if let Some(selected) = &library.selected {
         fingerprint.optional_str(selected.request.r#type.as_deref());
         fingerprint.str(sort_label(&selected.request.sort));
     }
     for item in &raw_items {
+        let can_play = item.state.video_id.as_ref().is_some_and(|video_id| {
+            (continue_watching_mode && item.state.time_offset > 0)
+                || saved_stream_keys.contains(&StreamsItemKey {
+                    meta_id: item.id.clone(),
+                    video_id: video_id.clone(),
+                })
+        });
         fingerprint.str(&item.id);
         fingerprint.str(&item.r#type);
+        fingerprint.optional_str(item.state.video_id.as_deref());
         fingerprint.optional_str(item.behavior_hints.default_video_id.as_deref());
         fingerprint.bool(item.watched());
+        fingerprint.bool(item.state.time_offset > 0);
+        fingerprint.bool(can_play);
         fingerprint.u64(item.progress().to_bits());
         fingerprint.str(&item.name);
         fingerprint.optional_str(item.poster.as_ref().map(url::Url::as_str));
@@ -574,10 +682,11 @@ pub fn sync<F: LibraryFilter>(
                 )
                 .unwrap_or(99),
                 can_play: item.state.video_id.as_ref().is_some_and(|video_id| {
-                    saved_stream_keys.contains(&StreamsItemKey {
-                        meta_id: item.id.clone(),
-                        video_id: video_id.clone(),
-                    })
+                    (continue_watching_mode && item.state.time_offset > 0)
+                        || saved_stream_keys.contains(&StreamsItemKey {
+                            meta_id: item.id.clone(),
+                            video_id: video_id.clone(),
+                        })
                 }),
             });
         }

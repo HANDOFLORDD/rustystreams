@@ -32,6 +32,8 @@ component TrayMenuItem inherits Rectangle {
             horizontal-stretch: 0;
 
             Image {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
                 width: 17px;
                 height: 17px;
                 source: root.icon;
@@ -190,7 +192,7 @@ export component TrayPanel inherits Window {
 
                 TrayMenuItem {
                     icon: @image-url("assets/images/icons/play.svg");
-                    label: @tr("Open Stremio");
+                    label: @tr("Open RustyStreams");
                     clicked => { root.open-window(); }
                 }
 
@@ -226,7 +228,7 @@ export component TrayPanel inherits Window {
                             : (root.update-state == 2
                                 ? @tr("Update available") + ": v" + root.update-version
                                 : (root.update-state == 3
-                                    ? @tr("Stremio is up to date")
+                                    ? @tr("RustyStreams is up to date")
                                     : (root.update-state == 4
                                         ? @tr("Update check failed")
                                         : @tr("Current version") + ": v" + root.update-version))));
@@ -266,7 +268,7 @@ export component TrayPanel inherits Window {
                 TrayMenuItem {
                     icon: @image-url("assets/images/icons/exit.svg");
                     icon-color: Theme.danger;
-                    label: @tr("Quit Stremio");
+                    label: @tr("Quit RustyStreams");
                     label-color: Theme.danger;
                     clicked => { root.quit(); }
                 }

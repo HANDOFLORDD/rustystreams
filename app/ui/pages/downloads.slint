@@ -63,8 +63,9 @@ export component DownloadsPage inherits Rectangle {
             }
             PillButton {
                 x: parent.width - 8 * root.unit;
-                y: 0.6 * root.unit;
+                y: (parent.height - self.height) / 2;
                 width: 7 * root.unit;
+                height: 2.6 * root.unit;
                 unit: root.unit;
                 label: @tr("RETRY" => "Retry");
                 clicked => { root.retry(); }
@@ -105,7 +106,7 @@ export component DownloadsPage inherits Rectangle {
                     border-radius: Theme.border-radius;
                     border-width: 1px;
                     border-color: row-area.has-hover ? Theme.primary-accent.with-alpha(0.35) : Theme.card-border;
-                    background: row-area.has-hover ? #1d1b2e : Theme.card-background;
+                    background: row-area.has-hover ? Theme.overlay-hover : Theme.card-background;
 
                     animate background, border-color { duration: Theme.motion-fast; }
 
@@ -134,30 +135,36 @@ export component DownloadsPage inherits Rectangle {
 
                             if (item.can-pause) : PillButton {
                                 width: 7.5 * root.unit;
+                                height: parent.height;
                                 unit: root.unit;
                                 label: @tr("PAUSE" => "Pause");
                                 clicked => { root.pause(item.id); }
                             }
                             if (item.can-resume) : PillButton {
                                 width: 7.5 * root.unit;
+                                height: parent.height;
                                 unit: root.unit;
                                 label: @tr("RESUME" => "Resume");
                                 clicked => { root.resume(item.id); }
                             }
                             if (item.can-play) : PillButton {
                                 width: 6.5 * root.unit;
+                                height: parent.height;
                                 unit: root.unit;
+                                primary: true;
                                 label: @tr("CTX_PLAY" => "Play");
                                 clicked => { root.play(item.id); }
                             }
                             PillButton {
                                 width: 7.5 * root.unit;
+                                height: parent.height;
                                 unit: root.unit;
                                 label: @tr("REVEAL" => "Reveal");
                                 clicked => { root.reveal(item.id); }
                             }
                             if (item.can-cancel) : PillButton {
                                 width: 7.5 * root.unit;
+                                height: parent.height;
                                 unit: root.unit;
                                 label: @tr("CANCEL" => "Cancel");
                                 outlined: true;
@@ -165,6 +172,7 @@ export component DownloadsPage inherits Rectangle {
                             }
                             if (item.can-delete) : PillButton {
                                 width: 7.5 * root.unit;
+                                height: parent.height;
                                 unit: root.unit;
                                 label: @tr("DELETE" => "Delete");
                                 outlined: true;

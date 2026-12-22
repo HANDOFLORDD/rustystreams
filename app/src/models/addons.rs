@@ -662,10 +662,11 @@ pub fn setup(
     ui.on_addons_search_changed({
         let runtime = runtime.clone();
         let ui_weak = ui_weak.clone();
-        move |_| {
+        move |query| {
             let Some(ui) = ui_weak.upgrade() else {
                 return;
             };
+            ui.set_addons_search_query(query);
             let Ok(model) = runtime.model() else {
                 return;
             };

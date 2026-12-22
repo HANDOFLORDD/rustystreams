@@ -546,6 +546,9 @@ pub fn parse_stream(input: &RankInput) -> ParsedStream {
 
     // Strict token-bounded resolution parsing — prevents false matches like
     // `48kHz` / `448kbps` -> `8K` or `384kbps` / `64kbps` -> `4K`.
+    // Explicit pixel heights (`1080p`, `720p`, `480p`, etc.) MUST take
+    // precedence over source descriptors like `"UHD BluRay 1080p"` (a 1080p
+    // encode sourced from a UHD disc).
     let quality_height = if has_tok("4320P")
         || has_tok("4320I")
         || has_tok("8K")
@@ -555,11 +558,8 @@ pub fn parse_stream(input: &RankInput) -> ParsedStream {
     } else if has_tok("2160P")
         || has_tok("2160I")
         || has_tok("4K")
-        || has_tok("UHD")
-        || has_tok("ULTRAHD")
         || has_tok("3840X2160")
         || has_tok("4096X2160")
-        || has_pair("ULTRA", "HD")
     {
         Some(2160)
     } else if has_tok("1440P") || has_tok("2K") || has_tok("QHD") || has_tok("2560X1440") {
@@ -576,6 +576,8 @@ pub fn parse_stream(input: &RankInput) -> ParsedStream {
         Some(480)
     } else if has_tok("360P") {
         Some(360)
+    } else if has_tok("UHD") || has_tok("ULTRAHD") || has_pair("ULTRA", "HD") {
+        Some(2160)
     } else {
         None
     };
@@ -1430,5 +1432,16 @@ mod tests {
         assert!(formatted.contains("👤 12"));
         assert!(formatted.contains("💾 1.24 GB"));
         assert_eq!(formatted.lines().count(), 2);
+    }
+
+    #[test]
+    fn explicit_resolution_beats_uhd_disc_source_tag() {
+        let uhd_1080p = input(0, "Dune.2021.UHD.BluRay.1080p.DDP5.1.x265", 4_000_000_000, 40);
+        let parsed = parse_stream(&uhd_1080p);
+        assert_eq!(parsed.quality_height, Some(1080));
+
+        let standalone_uhd = input(1, "Dune.2021.UHD.BluRay.REMUX", 55_000_000_000, 120);
+        let parsed_uhd = parse_stream(&standalone_uhd);
+        assert_eq!(parsed_uhd.quality_height, Some(2160));
     }
 }

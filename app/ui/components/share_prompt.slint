@@ -87,7 +87,7 @@ export component SharePrompt inherits Rectangle {
         StremioTextInput {
             x: 0px;
             y: 0px;
-            width: parent.width - 8 * root.unit;
+            width: parent.width - 8.5 * root.unit;
             height: parent.height;
             text: root.url;
             read-only: true;
@@ -115,6 +115,7 @@ export component SharePrompt inherits Rectangle {
             clicked => {
                 root.copy-requested(root.url);
                 root.copied = true;
+                copied-timer.restart();
             }
 
             Rectangle {

@@ -175,7 +175,7 @@ export component StreamRow inherits Rectangle {
                 font-weight: 550;
                 wrap: word-wrap;
                 overflow: elide;
-                vertical-alignment: center;
+                vertical-alignment: top;
             }
 
             if (root.meta-line != "") : Text {
@@ -190,7 +190,7 @@ export component StreamRow inherits Rectangle {
         }
 
         // Right fixed-width indicator (score badge or crisp play icon on hover; zero layout shift)
-        if (root.score-label != "" || root.selected || area.has-hover) : Rectangle {
+        Rectangle {
             width: 3.1 * root.unit;
             background: transparent;
 
@@ -439,12 +439,18 @@ export component EpisodeRow inherits Rectangle {
                         spacing: 0.25 * root.unit;
                         alignment: center;
 
-                        Image {
+                        Rectangle {
                             width: 1.15 * root.unit;
-                            height: 1.15 * root.unit;
-                            source: @image-url("../assets/images/icons/eye.svg");
-                            colorize: Theme.secondary-foreground;
-                            image-fit: contain;
+                            background: transparent;
+
+                            Image {
+                                y: (parent.height - self.height) / 2;
+                                width: 1.15 * root.unit;
+                                height: 1.15 * root.unit;
+                                source: @image-url("../assets/images/icons/eye.svg");
+                                colorize: Theme.secondary-foreground;
+                                image-fit: contain;
+                            }
                         }
                         Text {
                             text: @tr("WATCHED" => "Watched");
@@ -466,18 +472,20 @@ export component EpisodeRow inherits Rectangle {
             height: 3 * root.unit;
             border-radius: self.width / 2;
             background: self.has-hover || self.has-focus
-                ? Theme.secondary-accent
+                ? Theme.primary-accent
                 : Theme.overlay-color;
             accessible-name: @tr("CTX_WATCH" => "Watch");
             clicked => { root.play(); }
 
             Image {
-                x: (parent.width - self.width) / 2;
+                x: (parent.width - self.width) / 2 + 1px;
                 y: (parent.height - self.height) / 2;
                 width: 1.5 * root.unit;
                 height: 1.5 * root.unit;
                 source: @image-url("../assets/images/icons/play.svg");
-                colorize: Theme.primary-foreground;
+                colorize: saved-stream-play-button.has-hover || saved-stream-play-button.has-focus
+                    ? Theme.secondary-foreground
+                    : Theme.primary-foreground;
                 image-fit: contain;
             }
         }
