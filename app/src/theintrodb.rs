@@ -122,7 +122,9 @@ async fn request_segments(
     append_segments(&mut segments, response.recap, "recap", duration_secs);
     append_segments(&mut segments, response.credits, "credits", duration_secs);
     append_segments(&mut segments, response.preview, "preview", duration_secs);
-    tracing::debug!(count = segments.len(), "loaded TheIntroDB segments");
+    if !segments.is_empty() {
+        tracing::info!(count = segments.len(), "loaded TheIntroDB skip segments");
+    }
     Ok(segments)
 }
 
@@ -135,14 +137,25 @@ fn append_segments(
     let Some(source) = source else {
         return;
     };
-    segments.extend(source.into_iter().map(|segment| {
-        TidbSegment {
-            segment_type: segment_type.to_owned(),
-            start_secs: segment.start_ms.unwrap_or_default() / 1_000.0,
-            end_secs: segment
-                .end_ms
-                .map(|milliseconds| milliseconds / 1_000.0)
-                .unwrap_or(duration_secs as f64),
+    let max_span = match segment_type {
+        "credits" => 600.0,
+        _ => 360.0,
+    };
+    segments.extend(source.into_iter().filter_map(|segment| {
+        let start_secs = segment.start_ms.unwrap_or_default().max(0.0) / 1_000.0;
+        let end_secs = segment
+            .end_ms
+            .map(|milliseconds| milliseconds / 1_000.0)
+            .unwrap_or(duration_secs as f64);
+        let span = end_secs - start_secs;
+        if span >= 5.0 && span <= max_span {
+            Some(TidbSegment {
+                segment_type: segment_type.to_owned(),
+                start_secs,
+                end_secs,
+            })
+        } else {
+            None
         }
     }));
 }

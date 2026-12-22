@@ -1003,6 +1003,7 @@ struct SessionState {
     tidb_task: Option<tokio::task::JoinHandle<()>>,
     playback_generation: u64,
     last_skip_button_state: Option<SkipButtonState>,
+    skip_cooldown_until: Option<Instant>,
     video_hash_resolved: bool,
     cached_video_hash: Option<String>,
     episode_selector_meta_id: Option<String>,
@@ -1508,6 +1509,13 @@ fn embedded_chapter_skip(state: &PlaybackState) -> Option<(SkipButtonState, f64)
         .iter()
         .find(|chapter| state.time >= chapter.start && state.time < chapter.end)
         .and_then(|chapter| {
+            let span = chapter.end - chapter.start;
+            // Sanity guard: MKV files often label Act 1 as "Recap" / "Opening"
+            // without an end-of-intro chapter marker (e.g. a 15-minute chapter).
+            // Only offer skip when the chapter length matches a real segment.
+            if span < 8.0 {
+                return None;
+            }
             let title = chapter.title.to_ascii_lowercase();
             let kind = crate::config::with_config(|config| {
                 if config.tidb_show_recap
@@ -1530,7 +1538,19 @@ fn embedded_chapter_skip(state: &PlaybackState) -> Option<(SkipButtonState, f64)
                     SkipButtonState::Hidden
                 }
             });
-            kind.is_visible().then_some((kind, chapter.end))
+            let valid_bounds = match kind {
+                SkipButtonState::Hidden => false,
+                SkipButtonState::Intro | SkipButtonState::Recap | SkipButtonState::Preview => {
+                    span <= 240.0
+                        && (state.duration <= 0.0
+                            || chapter.start <= (state.duration * 0.5).max(1_200.0))
+                }
+                SkipButtonState::Credits | SkipButtonState::Outro => {
+                    span <= 600.0
+                        && (state.duration <= 0.0 || chapter.start >= state.duration * 0.65)
+                }
+            };
+            valid_bounds.then_some((kind, chapter.end))
         })
 }
 
@@ -2320,12 +2340,19 @@ impl NativePlaybackBridge {
         if !navigation.is_player_visible() {
             return;
         }
+        let is_loaded = read_state(&self.state).loaded;
         let pending_subtitles = {
             let mut session = lock_session(&self.session);
             session.register_subtitles(collect_player_subtitles(player, addon_names));
-            session.take_pending_subtitles()
+            if is_loaded {
+                session.take_pending_subtitles()
+            } else {
+                Vec::new()
+            }
         };
-        send_external_subtitles(&self.controller, pending_subtitles, ui);
+        if !pending_subtitles.is_empty() {
+            send_external_subtitles(&self.controller, pending_subtitles, ui);
+        }
     }
 
     fn install_callbacks(
@@ -3439,6 +3466,7 @@ impl NativePlaybackBridge {
                     log_command(controller.send(PlaybackCommand::SeekAbsolute(clamped)));
                     session_lock.last_time = clamped.round() as u64;
                     session_lock.last_skip_button_state = Some(SkipButtonState::Hidden);
+                    session_lock.skip_cooldown_until = Some(Instant::now() + Duration::from_secs(2));
                     let duration = state_val.duration;
                     drop(session_lock);
 
@@ -4511,7 +4539,10 @@ fn dispatch_state_to_core(
             });
         }
 
-        let next_skip_button_state = if state.loaded {
+        let skip_in_cooldown = current
+            .skip_cooldown_until
+            .is_some_and(|until| now < until);
+        let next_skip_button_state = if state.loaded && !state.seeking && !skip_in_cooldown {
             crate::theintrodb::check_active_segment(state.time, &current.tidb_segments)
                 .map(|segment| {
                     crate::config::with_config(|config| match segment.segment_type.as_str() {
@@ -5998,5 +6029,37 @@ mod player_title_tests {
 
         let title = format_player_title(&player, Some(&library));
         assert_eq!(title, Some("The Mandalorian".to_string()));
+    }
+
+    #[test]
+    fn embedded_chapter_skip_rejects_oversized_act_chapters_and_accepts_real_recaps() {
+        let bogus_state = super::PlaybackState {
+            time: 10.0,
+            duration: 3_085.0,
+            chapters: vec![playback_mpv::Chapter {
+                index: 0,
+                title: "Recap".to_owned(),
+                start: 0.0,
+                end: 920.962,
+            }]
+            .into(),
+            ..super::PlaybackState::default()
+        };
+        assert_eq!(super::embedded_chapter_skip(&bogus_state), None);
+
+        let valid_state = super::PlaybackState {
+            chapters: vec![playback_mpv::Chapter {
+                index: 0,
+                title: "Recap".to_owned(),
+                start: 0.0,
+                end: 52.0,
+            }]
+            .into(),
+            ..bogus_state
+        };
+        assert_eq!(
+            super::embedded_chapter_skip(&valid_state),
+            Some((super::SkipButtonState::Recap, 52.0))
+        );
     }
 }

@@ -1159,11 +1159,11 @@ export component PlayerPage inherits Rectangle {
         }
     }
 
-    if (show-skip-button) : Rectangle {
-        x: parent.width - self.width - 48px;
-        y: parent.height - self.height - (controls-visible ? 220px : 112px);
-        min-width: 152px;
+    if (show-skip-button && !pip-active) : Rectangle {
+        width: max(148px, min(230px, skip-pill-content.preferred-width));
         height: 44px;
+        x: parent.width - self.width - 48px;
+        y: parent.height - self.height - (controls-visible ? 168px : 84px);
         background: touch-area.has-hover ? Theme.card-background.with-alpha(0.96) : Theme.modal-background.with-alpha(0.90);
         border-radius: self.height / 2;
         border-width: 1px;
@@ -1178,7 +1178,7 @@ export component PlayerPage inherits Rectangle {
             clicked => { root.skip-segment(); }
         }
 
-        HorizontalLayout {
+        skip-pill-content := HorizontalLayout {
             padding-left: 18px;
             padding-right: 22px;
             alignment: center;

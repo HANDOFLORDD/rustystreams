@@ -372,11 +372,28 @@ pub fn setup(
                     "importing local Stremio library"
                 );
 
+                clear_sync_state();
                 crate::app_model::queue_pending_library_import(discovered.bucket);
                 rt.dispatch(RuntimeAction {
                     field: None,
                     action: Action::Ctx(stremio_core::runtime::msg::ActionCtx::SyncLibraryWithAPI),
                 });
+                let needs_library_load = rt
+                    .model()
+                    .ok()
+                    .is_some_and(|model| model.library.selected.is_none());
+                if needs_library_load {
+                    rt.dispatch(RuntimeAction {
+                        field: Some(AppModelField::Library),
+                        action: Action::Load(ActionLoad::LibraryWithFilters(Selected {
+                            request: LibraryRequest {
+                                r#type: None,
+                                sort: Sort::LastWatched,
+                                page: Default::default(),
+                            },
+                        })),
+                    });
+                }
 
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(ui) = ui_weak.upgrade() {

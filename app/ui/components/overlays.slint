@@ -175,6 +175,8 @@ export component ModalDialog inherits Rectangle {
         height: min(root.dialog-height, parent.height * 0.9);
         border-radius: Theme.border-radius;
         background: Theme.modal-color;
+        border-width: 1px;
+        border-color: Theme.card-border;
         drop-shadow-blur: Theme.outer-glow-blur;
         drop-shadow-color: Theme.outer-glow-color;
         clip: true;
@@ -244,27 +246,26 @@ export component ModalDialog inherits Rectangle {
 
         if (root.actions.length > 0) : HorizontalLayout {
             x: 2 * root.unit;
-            y: parent.height - 5.5 * root.unit;
+            y: parent.height - 4.75 * root.unit;
             width: parent.width - 4 * root.unit;
-            height: 3.5 * root.unit;
-            spacing: root.unit;
+            height: 3.1 * root.unit;
+            spacing: 0.75 * root.unit;
+            alignment: end;
 
             for action in root.actions : action-button := ButtonSurface {
-                min-width: 8 * root.unit;
-                preferred-width: 12 * root.unit;
-                height: 3.5 * root.unit;
+                min-width: 8.5 * root.unit;
+                preferred-width: 11.5 * root.unit;
+                height: 3.1 * root.unit;
                 border-radius: self.height / 2;
                 enabled: action.enabled;
                 accessible-name: action.label;
                 background: action.primary
-                    ? (self.has-hover ? transparent : Theme.secondary-accent)
-                    : (self.has-hover ? Theme.overlay-hover : Theme.overlay-color);
-                border-width: self.has-focus || (action.primary && self.has-hover)
-                    ? Theme.focus-outline-size
-                    : 0px;
-                border-color: action.primary && self.has-hover
-                    ? Theme.secondary-accent
-                    : Theme.primary-foreground;
+                    ? (self.has-hover ? Theme.accent-hover : Theme.primary-accent)
+                    : (self.has-hover ? Theme.overlay-hover : Theme.card-background);
+                border-width: 1px;
+                border-color: action.primary
+                    ? (self.has-hover ? Theme.accent-hover : Theme.primary-accent)
+                    : (self.has-hover ? Theme.primary-accent.with-alpha(0.55) : Theme.card-border);
                 clicked => { root.action-triggered(action.id); }
 
                 HorizontalLayout {
@@ -275,21 +276,21 @@ export component ModalDialog inherits Rectangle {
 
                     if (action.has-icon) : Rectangle {
                         width: 1.2 * root.unit;
-                        height: 1.2 * root.unit;
-                        y: (parent.height - self.height) / 2;
+                        background: transparent;
 
                         Image {
+                            y: (parent.height - self.height) / 2;
                             width: 1.2 * root.unit;
                             height: 1.2 * root.unit;
                             source: action.icon;
-                            colorize: Theme.primary-foreground;
+                            colorize: action.primary ? Theme.secondary-foreground : Theme.primary-foreground;
                             image-fit: contain;
                         }
                     }
                     Text {
                         text: action.label;
-                        color: Theme.primary-foreground;
-                        font-size: 1.1 * root.unit;
+                        color: action.primary ? Theme.secondary-foreground : Theme.primary-foreground;
+                        font-size: 0.96 * root.unit;
                         font-weight: 700;
                         vertical-alignment: center;
                         overflow: elide;

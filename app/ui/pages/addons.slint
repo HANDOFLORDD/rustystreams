@@ -1017,89 +1017,87 @@ export component AddonsPage inherits Rectangle {
     }
 
     ModalDialog {
+        width: 100%;
+        height: 100%;
+        z: 2000;
         open: root.import-confirm-open;
         unit: root.unit;
         title: @tr("Import addons from Stremio");
         dialog-width: 34 * root.unit;
-        dialog-height: 18 * root.unit;
+        dialog-height: 20.5 * root.unit;
+        actions: [
+            {
+                id: "cancel",
+                label: @tr("Cancel"),
+                has-icon: false,
+                enabled: true,
+                primary: false,
+            },
+            {
+                id: "apply",
+                label: @tr("Apply & Import"),
+                has-icon: false,
+                enabled: !root.import-busy,
+                primary: true,
+            },
+        ];
         close-requested => { root.import-confirm-open = false; }
+        action-triggered(id) => {
+            root.import-confirm-open = false;
+            if (id == "apply") {
+                root.import-stremio-addons();
+            }
+        }
 
-        VerticalLayout {
+        Rectangle {
             width: parent.width;
-            spacing: 1.15 * root.unit;
+            height: 9.2 * root.unit;
+            background: transparent;
 
             Rectangle {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: 5.0 * root.unit;
                 border-radius: Theme.border-radius;
-                background: Theme.primary-accent.with-alpha(0.10);
+                background: Theme.primary-accent.with-alpha(0.12);
                 border-width: 1px;
-                border-color: Theme.primary-accent.with-alpha(0.35);
+                border-color: Theme.primary-accent.with-alpha(0.45);
 
-                HorizontalLayout {
-                    padding: 0.9 * root.unit;
-                    spacing: 0.75 * root.unit;
+                Image {
+                    x: 1.0 * root.unit;
+                    y: (parent.height - self.height) / 2;
+                    width: 1.45 * root.unit;
+                    height: 1.45 * root.unit;
+                    source: @image-url("../assets/images/icons/warning.svg");
+                    colorize: Theme.primary-accent;
+                    image-fit: contain;
+                }
 
-                    Rectangle {
-                        width: 1.5 * root.unit;
-                        background: transparent;
-
-                        Image {
-                            y: (parent.height - self.height) / 2;
-                            width: 1.4 * root.unit;
-                            height: 1.4 * root.unit;
-                            source: @image-url("../assets/images/icons/warning.svg");
-                            colorize: Theme.primary-accent;
-                            image-fit: contain;
-                        }
-                    }
-
-                    Text {
-                        horizontal-stretch: 1;
-                        text: @tr("Keep Stremio open (or open it once first) so your latest addons and Real-Debrid configs are saved to local storage.");
-                        color: Theme.primary-foreground;
-                        font-size: 0.92 * root.unit;
-                        wrap: word-wrap;
-                        vertical-alignment: center;
-                    }
+                Text {
+                    x: 3.1 * root.unit;
+                    y: 0.4 * root.unit;
+                    width: max(0px, parent.width - 4.1 * root.unit);
+                    height: parent.height - 0.8 * root.unit;
+                    text: @tr("Make sure Stremio is open (or has been opened once) so your latest addons and Real-Debrid configs are saved locally.");
+                    color: Theme.primary-foreground;
+                    font-size: 0.92 * root.unit;
+                    font-weight: 500;
+                    wrap: word-wrap;
+                    vertical-alignment: center;
                 }
             }
 
             Text {
+                x: 0px;
+                y: 5.9 * root.unit;
+                width: parent.width;
+                height: 3.2 * root.unit;
                 text: @tr("RustyStreams extracts your addons 100% locally. No Stremio login, email, or account token is ever copied.");
                 color: Theme.text-secondary;
                 font-size: 0.88 * root.unit;
                 wrap: word-wrap;
-            }
-
-            HorizontalLayout {
-                alignment: end;
-                spacing: 0.75 * root.unit;
-
-                PillButton {
-                    width: 8.5 * root.unit;
-                    height: 2.9 * root.unit;
-                    unit: root.unit;
-                    label: @tr("Cancel");
-                    outlined: true;
-                    clicked => { root.import-confirm-open = false; }
-                }
-
-                PillButton {
-                    width: 11 * root.unit;
-                    height: 2.9 * root.unit;
-                    unit: root.unit;
-                    label: @tr("Apply & Import");
-                    primary: true;
-                    surface-color: Theme.primary-accent;
-                    hover-color: Theme.accent-hover;
-                    foreground-color: Theme.secondary-foreground;
-                    hover-foreground-color: Theme.secondary-foreground;
-                    outline-color: Theme.primary-accent;
-                    hover-outline-color: Theme.accent-hover;
-                    clicked => {
-                        root.import-confirm-open = false;
-                        root.import-stremio-addons();
-                    }
-                }
+                vertical-alignment: top;
             }
         }
     }
