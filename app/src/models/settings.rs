@@ -13,7 +13,7 @@ use stremio_core::{
     models::{common::Loadable, data_export::DataExport},
     runtime::{
         Runtime, RuntimeAction,
-        msg::{Action, ActionCtx, ActionLoad, ActionStreamingServer},
+        msg::{Action, ActionCtx, ActionStreamingServer},
     },
     types::{
         profile::Settings as ProfileSettings, server_urls::ServerUrlsBucket,
@@ -1200,29 +1200,41 @@ pub fn setup(
     });
 
     ui.on_settings_export_data({
-        let runtime = runtime.clone();
         let ui_weak = ui.as_weak();
         move || {
-            let authenticated = runtime
-                .model()
-                .ok()
-                .is_some_and(|model| model.ctx.profile.auth.is_some());
-            if !authenticated {
-                if let Some(ui) = ui_weak.upgrade() {
-                    ui.set_settings_export_loading(false);
-                    ui.set_settings_export_state(1);
-                    ui.set_settings_export_detail("".into());
-                }
-                return;
-            }
             if let Some(ui) = ui_weak.upgrade() {
                 ui.set_settings_export_loading(true);
                 ui.set_settings_export_state(2);
                 ui.set_settings_export_detail("".into());
             }
-            runtime.dispatch(RuntimeAction {
-                field: Some(AppModelField::DataExport),
-                action: Action::Load(ActionLoad::DataExport),
+            let ui_weak = ui_weak.clone();
+            tokio::spawn(async move {
+                let backup_dir = crate::paths::get().root().join("backups");
+                let filename = format!(
+                    "rustystreams-backup-{}.zip",
+                    chrono::Utc::now().format("%Y%m%d-%H%M%S")
+                );
+                let destination = backup_dir.join(&filename);
+                let result = crate::backup::create_backup(&destination, None).await;
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(ui) = ui_weak.upgrade() else {
+                        return;
+                    };
+                    ui.set_settings_export_loading(false);
+                    match result {
+                        Ok(_) => {
+                            tracing::info!(path = %destination.display(), "local user data backup exported");
+                            ui.set_settings_export_state(4);
+                            ui.set_settings_export_detail(destination.to_string_lossy().as_ref().into());
+                            let _ = open::that(&backup_dir);
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "failed to export local backup");
+                            ui.set_settings_export_state(5);
+                            ui.set_settings_export_detail(error.to_string().into());
+                        }
+                    }
+                });
             });
         }
     });
@@ -1843,7 +1855,7 @@ pub fn sync_data_export(
         }
         Some(Loadable::Ready(url)) => {
             ui.set_settings_export_loading(false);
-            match open::that(url.as_str()) {
+            match crate::network_tools::open_safe_http_url(url.as_str()) {
                 Ok(()) => {
                     ui.set_settings_export_state(3);
                     ui.set_settings_export_detail("".into());

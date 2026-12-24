@@ -37,15 +37,11 @@ pub fn setup(ui: &MainWindow, runtime: &Arc<Runtime<DesktopEnv, AppModel>>) {
                 ui.invoke_tab_changed(3);
                 ui.invoke_open_addon_details(url);
             } else if !url.is_empty()
-                && let Err(error) = open::that(url.as_str())
+                && let Err(error) = crate::network_tools::open_safe_http_url(url.as_str())
             {
-                tracing::warn!(%error, %url, "failed to open event URL");
+                tracing::warn!(%error, %url, "blocked or failed to open event URL");
             }
         }
     });
-
-    runtime.dispatch(RuntimeAction {
-        field: Some(AppModelField::Ctx),
-        action: Action::Ctx(ActionCtx::GetEvents),
-    });
+    // Zero-telemetry: do not phone home to Stremio's promotional GetEvents API on startup.
 }

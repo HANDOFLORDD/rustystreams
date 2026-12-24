@@ -426,8 +426,8 @@ pub fn setup_ui_callbacks(
 
     ui.on_open_external_url(|url| {
         let url = url.to_string();
-        if let Err(error) = open::that(&url) {
-            tracing::error!(%error, %url, "failed to open external url");
+        if let Err(error) = crate::network_tools::open_safe_http_url(&url) {
+            tracing::warn!(%error, %url, "blocked or failed to open external url");
         }
     });
 

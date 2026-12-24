@@ -503,13 +503,16 @@ fn read_database_slot<T: Clone>(slot: &RwLock<Option<T>>) -> Option<T> {
 
 /// Prevents new core-storage database work and releases its retained handles.
 pub async fn shutdown_database() {
-    let mut guard = DB_CONNECTION.lock().await;
-    guard.take();
     if let Some(database) = DB.get() {
         database
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
+    }
+    if let Ok(mut guard) =
+        tokio::time::timeout(std::time::Duration::from_millis(350), DB_CONNECTION.lock()).await
+    {
+        guard.take();
     }
 }
 

@@ -1,6 +1,6 @@
 use std::sync::{
     Mutex, MutexGuard, OnceLock,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::{
     collections::HashMap,
@@ -14,6 +14,8 @@ use turso::{Builder, Connection, Database};
 
 static DB: OnceLock<Mutex<Option<Database>>> = OnceLock::new();
 static DB_CONNECTION: OnceLock<AsyncMutex<Option<Connection>>> = OnceLock::new();
+static MAINTENANCE_TASK: OnceLock<Mutex<Option<tokio::task::JoinHandle<()>>>> = OnceLock::new();
+static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 static LOG_INSERTS_SINCE_CLEANUP: AtomicUsize = AtomicUsize::new(0);
 
 const DB_BUSY_TIMEOUT_MS: u64 = 5_000;
@@ -112,13 +114,19 @@ pub async fn init_db(database_path: &Path) -> anyhow::Result<()> {
         "Turso database schemas created/verified and optimizations applied"
     );
 
-    tokio::spawn(async {
+    let maintenance = tokio::spawn(async {
         // Keep cleanup I/O out of the cold-start and first-frame window.
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-        if let Err(error) = run_startup_maintenance().await {
+        if SHUTTING_DOWN.load(Ordering::Acquire) {
+            return;
+        }
+        if let Err(error) = run_startup_maintenance().await
+            && !SHUTTING_DOWN.load(Ordering::Acquire)
+        {
             tracing::warn!(%error, "deferred database maintenance failed");
         }
     });
+    let _ = MAINTENANCE_TASK.set(Mutex::new(Some(maintenance)));
 
     Ok(())
 }
@@ -543,6 +551,14 @@ pub async fn get_logs(limit: usize) -> anyhow::Result<Vec<String>> {
 /// the database handles retained by the app and core storage environment.
 #[cfg_attr(feature = "profiling", hotpath::measure)]
 pub async fn close_and_checkpoint_db() {
+    SHUTTING_DOWN.store(true, Ordering::Release);
+    if let Some(handle) = MAINTENANCE_TASK
+        .get()
+        .and_then(|slot| lock_slot(slot).take())
+    {
+        handle.abort();
+    }
+
     let connection = if let Some(slot) = DB_CONNECTION.get() {
         slot.lock().await.take()
     } else {

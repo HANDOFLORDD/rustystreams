@@ -429,15 +429,25 @@ pub struct PlayerConfig {
 /// local streams are better off without it.
 fn needs_ytdl(url: &str) -> bool {
     const HOSTS: [&str; 4] = [
-        "youtube.com/",
-        "youtu.be/",
-        "www.youtube.com/",
-        "m.youtube.com/",
+        "youtube.com",
+        "youtu.be",
+        "www.youtube.com",
+        "m.youtube.com",
     ];
-    let trimmed = url
-        .trim_start_matches("https://")
-        .trim_start_matches("http://");
-    HOSTS.iter().any(|host| trimmed.starts_with(host))
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let Some(rest) = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.contains('@') {
+        return false;
+    }
+    let host = authority.split(':').next().unwrap_or_default();
+    HOSTS.iter().any(|allowed| host == *allowed)
 }
 
 /// Remote HTTP(S) URLs outside localhost benefit strongly from libmpv's demuxer
@@ -456,10 +466,19 @@ fn is_remote_http_stream(url: &str) -> bool {
 }
 
 /// Per-file `loadfile` options, or [`None`] when the defaults already suffice.
+///
+/// Restricts `ytdl=yes` strictly to verified YouTube URLs so untrusted addon
+/// streams never invoke `yt-dlp`.
 fn load_file_options(url: &str, start_at: Option<f64>) -> Option<String> {
     let mut options = Vec::new();
-    if needs_ytdl(url) || is_remote_http_stream(url) {
+    if needs_ytdl(url) {
+        options.push("ytdl=yes".to_owned());
         options.push("cache=yes".to_owned());
+    } else {
+        options.push("ytdl=no".to_owned());
+        if is_remote_http_stream(url) {
+            options.push("cache=yes".to_owned());
+        }
     }
     if let Some(start_at) = start_at.filter(|time| time.is_finite() && *time > 0.0) {
         options.push(format!("start={start_at:.3}"));
@@ -562,6 +581,8 @@ impl PlaybackRuntime {
         client.set_option("cache-secs", "25")?;
         client.set_option("demuxer-max-bytes", "167772160")?;
         set_best_effort_option(&client, "demuxer-max-back-bytes", "52428800");
+        // Prevent unused forward cache from spilling into the back-buffer and bloating RAM.
+        set_best_effort_option(&client, "demuxer-donate-buffer", "no");
         set_best_effort_option(&client, "demuxer-readahead-secs", "20");
         set_best_effort_option(&client, "network-timeout", "15");
         // High-precision video scaling, seeking & color accuracy
@@ -593,6 +614,9 @@ impl PlaybackRuntime {
         client.set_option("hwdec", hardware_decoding_option(hardware_decoding))?;
         let t_options = start_t0.elapsed();
         client.initialize()?;
+        // Built-in ytdl_hook is now registered; disable ytdl globally and opt-in
+        // per-file strictly for verified YouTube URLs in `load_file_options`.
+        let _ = client.set_flag("ytdl", false);
         let t_initialize = start_t0.elapsed();
         let (_, _, hdr_result) = apply_hdr_mode(&client, HdrMode::Auto);
         hdr_result?;
@@ -2293,18 +2317,26 @@ mod logic_tests {
     }
 
     #[test]
-    fn load_file_options_enables_cache_for_remote_https_but_not_localhost() {
+    fn load_file_options_enables_cache_for_remote_https_and_restricts_ytdl() {
         assert_eq!(
             super::load_file_options("https://fra1.download.real-debrid.com/d/abc/video.mkv", None),
-            Some("cache=yes".to_owned())
+            Some("ytdl=no,cache=yes".to_owned())
+        );
+        assert_eq!(
+            super::load_file_options("https://www.youtube.com/watch?v=dQw4w9WgXcQ", None),
+            Some("ytdl=yes,cache=yes".to_owned())
+        );
+        assert_eq!(
+            super::load_file_options("https://youtube.com.evil.example/watch?v=123", None),
+            Some("ytdl=no,cache=yes".to_owned())
         );
         assert_eq!(
             super::load_file_options("http://127.0.0.1:11470/hash/0", None),
-            None
+            Some("ytdl=no".to_owned())
         );
         assert_eq!(
             super::load_file_options("http://127.0.0.1:11470/hash/0", Some(42.5)),
-            Some("start=42.500".to_owned())
+            Some("ytdl=no,start=42.500".to_owned())
         );
     }
 }

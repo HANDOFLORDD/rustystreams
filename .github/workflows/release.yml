@@ -289,13 +289,13 @@ jobs:
           pkgver=$(grep -m1 'version = ' app/Cargo.toml | cut -d '"' -f2)
           mkdir -p pkg
           cat > pkg/PKGBUILD << EOF
-          # Maintainer: perpetus <perpetus.github@gmail.com>
+          # Maintainer: RustyStreams contributors (upstream: perpetus <perpetus.github@gmail.com>)
           pkgname=rustystreams
           pkgver=${pkgver}
           pkgrel=1
-          pkgdesc="Windows-first low-memory desktop media client derived from rustystreams (Rust + Slint)"
+          pkgdesc="Windows-first low-memory desktop media client derived from stremio-native (Rust + Slint)"
           arch=('x86_64')
-          url="https://github.com/rustystreams/rustystreams"
+          url="https://github.com/HANDOFLORDD/rustystreams"
           license=('GPL-3.0')
           depends=('openssl' 'mpv' 'gtk3' 'libayatana-appindicator' 'fontconfig' 'freetype2' 'libxkbcommon' 'libxcursor' 'libx11' 'wayland')
           options=('!strip' '!debug')
@@ -358,14 +358,14 @@ jobs:
           Name:           rustystreams
           Version:        __VERSION__
           Release:        1%{?dist}
-          Summary:        Windows-first low-memory desktop media client derived from rustystreams (Rust + Slint)
+          Summary:        Windows-first low-memory desktop media client derived from stremio-native (Rust + Slint)
           License:        GPLv3
-          URL:            https://github.com/rustystreams/rustystreams
+          URL:            https://github.com/HANDOFLORDD/rustystreams
           Source0:        rustystreams
           Requires:       openssl mpv-libs gtk3 libayatana-appindicator-gtk3 fontconfig freetype libxkbcommon libXcursor libX11 libwayland-client
 
           %description
-          Windows-first low-memory desktop media client derived from rustystreams (Rust + Slint).
+          Windows-first low-memory desktop media client derived from stremio-native (Rust + Slint).
 
           %install
           rm -rf %{buildroot}

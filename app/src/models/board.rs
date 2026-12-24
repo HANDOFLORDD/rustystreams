@@ -189,9 +189,6 @@ pub fn setup(
     ui.on_board_dismiss_server_warning({
         let ui_weak = ui_weak.clone();
         move || {
-            if let Err(error) = open::that("https://www.stremio.com/download-service") {
-                tracing::warn!(%error, "could not open the streaming-service download page");
-            }
             if let Some(ui) = ui_weak.upgrade() {
                 ui.set_board_show_server_warning(false);
             }

@@ -79,6 +79,37 @@ pub async fn run_speed_test(
     })
 }
 
+/// Validates that an untrusted external URL uses `http` or `https` with a
+/// non-empty host and no control characters before handing it to the OS shell.
+///
+/// Prevents compromised or malicious Stremio addons from launching `file://`,
+/// `javascript:`, `data:`, `ms-msdt:`, or local executables via `ShellExecuteW`.
+pub fn validate_safe_http_url(raw: &str) -> anyhow::Result<url::Url> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        anyhow::bail!("refusing to open empty or control-character URL");
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http:///") || lower.starts_with("https:///") {
+        anyhow::bail!("refusing to open malformed triple-slash URL");
+    }
+    let parsed = url::Url::parse(trimmed)?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        anyhow::bail!("refusing to open non-HTTP(S) URL scheme: {}", parsed.scheme());
+    }
+    if parsed.host_str().is_none_or(str::is_empty) {
+        anyhow::bail!("refusing to open URL without a host");
+    }
+    Ok(parsed)
+}
+
+/// Safely opens an untrusted `http://` or `https://` URL in the default browser.
+pub fn open_safe_http_url(raw: &str) -> anyhow::Result<()> {
+    let parsed = validate_safe_http_url(raw)?;
+    open::that(parsed.as_str())?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -90,5 +121,27 @@ mod tests {
             Err(NetworkToolError::InvalidEndpoint)
         );
         assert!(SpeedTestDisclosure::accept("https://example.com/file").is_ok());
+    }
+
+    #[test]
+    fn safe_http_url_rejects_dangerous_schemes_and_control_chars() {
+        for bad in [
+            "",
+            "file:///C:/Windows/System32/cmd.exe",
+            "javascript:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "ms-msdt:/id PCWDiagnostic",
+            "C:\\Windows\\notepad.exe",
+            "https://example.com/\nfoo",
+            "http:///no-host",
+            "http://",
+        ] {
+            assert!(
+                validate_safe_http_url(bad).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
+        assert!(validate_safe_http_url("https://github.com/HANDOFLORDD/rustystreams").is_ok());
+        assert!(validate_safe_http_url("http://127.0.0.1:11470/stream").is_ok());
     }
 }

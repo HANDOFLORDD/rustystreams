@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "1.0.5"
+  #define AppVersion "1.0.6"
 #endif
 
 #ifndef BuildRoot
@@ -18,6 +18,8 @@ AppId={{9B7477C6-8E3D-4EA7-A128-EB249D052C6C}
 AppName={#AppName}
 AppVersion={#AppVersion}
 AppPublisher=RustyStreams
+AppPublisherURL=https://github.com/HANDOFLORDD/rustystreams
+AppSupportURL=https://github.com/HANDOFLORDD/rustystreams/issues
 DefaultDirName={localappdata}\Programs\RustyStreams
 DefaultGroupName=RustyStreams
 DisableProgramGroupPage=yes
@@ -34,6 +36,7 @@ OutputDir={#ArtifactsDir}
 OutputBaseFilename=RustyStreamsSetup-v{#AppVersion}-x64
 SetupIconFile=..\app\assets\app.ico
 UninstallDisplayIcon={app}\{#AppExeName}
+UninstallDisplayName={#AppName}
 VersionInfoVersion={#AppVersion}
 VersionInfoProductName={#AppName}
 VersionInfoProductVersion={#AppVersion}
@@ -58,14 +61,63 @@ Name: "{autodesktop}\RustyStreams"; Filename: "{app}\{#AppExeName}"; WorkingDir:
 Name: "{userstartup}\RustyStreams"; Filename: "{app}\{#AppExeName}"; Parameters: "--start-hidden"; WorkingDir: "{app}"; Tasks: startup; AppUserModelID: "com.rustystreams.desktop"
 
 [Registry]
-Root: HKCU; Subkey: "Software\Classes\stremio"; ValueType: string; ValueData: "URL:RustyStreams Protocol"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\stremio"; ValueType: string; ValueData: "URL:RustyStreams Protocol"
 Root: HKCU; Subkey: "Software\Classes\stremio"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
 Root: HKCU; Subkey: "Software\Classes\stremio\DefaultIcon"; ValueType: string; ValueData: "{app}\{#AppExeName},0"
 Root: HKCU; Subkey: "Software\Classes\stremio\shell\open\command"; ValueType: string; ValueData: """{app}\{#AppExeName}"" ""%1"""
-Root: HKCU; Subkey: "Software\Classes\magnet"; ValueType: string; ValueData: "URL:Magnet Protocol"; Flags: uninsdeletekey; Tasks: magnet
+Root: HKCU; Subkey: "Software\Classes\magnet"; ValueType: string; ValueData: "URL:Magnet Protocol"; Tasks: magnet
 Root: HKCU; Subkey: "Software\Classes\magnet"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""; Tasks: magnet
 Root: HKCU; Subkey: "Software\Classes\magnet\DefaultIcon"; ValueType: string; ValueData: "{app}\{#AppExeName},0"; Tasks: magnet
 Root: HKCU; Subkey: "Software\Classes\magnet\shell\open\command"; ValueType: string; ValueData: """{app}\{#AppExeName}"" ""%1"""; Tasks: magnet
 
+[UninstallDelete]
+; Clean up any staged self-updater files left behind in the install folder.
+Type: files; Name: "{app}\{#AppExeName}.old"
+Type: files; Name: "{app}\libmpv-2.dll.old"
+Type: filesandordirs; Name: "{app}\.rustystreams-update"
+
 [Run]
-Filename: "{app}\{#AppExeName}"; Description: "Launch RustyStreams"; WorkingDir: "{app}"; Flags: nowait postinstall
+Filename: "{app}\{#AppExeName}"; Description: "Launch RustyStreams"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent
+
+[Code]
+function FileInUse(Path: String): Boolean;
+var
+  F: TFileStream;
+begin
+  Result := False;
+  if not FileExists(Path) then
+    Exit;
+  try
+    F := TFileStream.Create(Path, fmOpenReadWrite);
+    F.Free;
+  except
+    Result := True;
+  end;
+end;
+
+function InitializeUninstall(): Boolean;
+begin
+  Result := True;
+  while Result and FileInUse(ExpandConstant('{app}\{#AppExeName}')) do
+    Result := SuppressibleMsgBox(
+      'RustyStreams is currently running. Close it (including any tray icon), then retry.',
+      mbError, MB_RETRYCANCEL, IDCANCEL) = IDRETRY;
+end;
+
+procedure RemoveProtocolIfOwned(Subkey: String);
+var
+  Cmd: String;
+begin
+  if RegQueryStringValue(HKCU, Subkey + '\shell\open\command', '', Cmd)
+    and (Pos(Lowercase(ExpandConstant('{app}\{#AppExeName}')), Lowercase(Cmd)) > 0) then
+    RegDeleteKeyIncludingSubkeys(HKCU, Subkey);
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usPostUninstall then
+  begin
+    RemoveProtocolIfOwned('Software\Classes\stremio');
+    RemoveProtocolIfOwned('Software\Classes\magnet');
+  end;
+end;

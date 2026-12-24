@@ -3215,8 +3215,8 @@ impl NativePlaybackBridge {
                     tracing::warn!("no downloadable external subtitle is loaded");
                     return;
                 };
-                if let Err(error) = open::that(&subtitle_url) {
-                    tracing::error!(%error, %subtitle_url, "failed to open subtitle URL");
+                if let Err(error) = crate::network_tools::open_safe_http_url(&subtitle_url) {
+                    tracing::warn!(%error, %subtitle_url, "blocked or failed to open subtitle URL");
                 }
             }
         });
@@ -3229,8 +3229,8 @@ impl NativePlaybackBridge {
                     tracing::warn!("cannot open an external player before a stream is loaded");
                     return;
                 };
-                if let Err(error) = open::that(&url) {
-                    tracing::error!(%error, %url, "failed to open stream in an external player");
+                if let Err(error) = crate::network_tools::open_safe_http_url(&url) {
+                    tracing::warn!(%error, %url, "blocked or failed to open stream in an external player");
                 }
             }
         });
@@ -3277,8 +3277,8 @@ impl NativePlaybackBridge {
                     tracing::warn!("cannot download video before a stream is loaded");
                     return;
                 };
-                if let Err(error) = open::that(&url) {
-                    tracing::error!(%error, %url, "failed to open video download URL");
+                if let Err(error) = crate::network_tools::open_safe_http_url(&url) {
+                    tracing::warn!(%error, %url, "blocked or failed to open video download URL");
                 }
             }
         });

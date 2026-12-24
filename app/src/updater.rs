@@ -23,7 +23,7 @@ use crate::{MainWindow, tray};
 /// point `REPOSITORY_OWNER`/`REPOSITORY_NAME` at the real repository to enable
 /// manual and automatic update checks.
 const UPDATES_ENABLED: bool = false;
-const REPOSITORY_OWNER: &str = "rustystreams";
+const REPOSITORY_OWNER: &str = "HANDOFLORDD";
 const REPOSITORY_NAME: &str = "rustystreams";
 #[cfg(target_os = "windows")]
 const WINDOWS_ASSET_IDENTIFIER: &str = "rustystreams";
@@ -629,7 +629,7 @@ mod tests {
 
     #[test]
     fn updater_targets_the_published_repository() {
-        assert_eq!(REPOSITORY_OWNER, "rustystreams");
+        assert_eq!(REPOSITORY_OWNER, "HANDOFLORDD");
         assert_eq!(REPOSITORY_NAME, "rustystreams");
     }
 

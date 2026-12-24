@@ -621,14 +621,18 @@ pub fn setup(
             tracing::warn!("refused invalid addon configuration URL");
             return;
         };
-        if configuration_url.scheme() != "https"
-            && configuration_url.host_str() != Some("localhost")
-        {
+        let is_https = configuration_url.scheme() == "https";
+        let is_local_http = configuration_url.scheme() == "http"
+            && matches!(
+                configuration_url.host_str(),
+                Some("localhost" | "127.0.0.1")
+            );
+        if (!is_https && !is_local_http) || configuration_url.host_str().is_none_or(str::is_empty) {
             tracing::warn!("refused untrusted addon configuration URL");
             return;
         }
-        if let Err(error) = open::that(configuration_url.as_str()) {
-            tracing::error!(%error, "failed to open addon configuration");
+        if let Err(error) = crate::network_tools::open_safe_http_url(configuration_url.as_str()) {
+            tracing::warn!(%error, "blocked or failed to open addon configuration");
         }
     });
 

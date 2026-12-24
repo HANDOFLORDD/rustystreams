@@ -15,12 +15,12 @@
     </p>
   </description>
   <launchable type="desktop-id">com.rustystreams.RustyStreams.Devel.desktop</launchable>
-  <url type="homepage">https://github.com/rustystreams/rustystreams</url>
-  <url type="bugtracker">https://github.com/rustystreams/rustystreams/issues</url>
+  <url type="homepage">https://github.com/HANDOFLORDD/rustystreams</url>
+  <url type="bugtracker">https://github.com/HANDOFLORDD/rustystreams/issues</url>
   <screenshots>
     <screenshot type="default">
       <caption>Main Interface</caption>
-      <image>https://raw.githubusercontent.com/rustystreams/rustystreams/main/docs/screenshot.png</image>
+      <image>https://raw.githubusercontent.com/HANDOFLORDD/rustystreams/main/docs/screenshot.png</image>
     </screenshot>
   </screenshots>
 </component>

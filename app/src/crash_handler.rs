@@ -531,7 +531,7 @@ fn show_crash_dialog(
 
         dialog.on_report_github({
             move || {
-                let github_url = "https://github.com/rustystreams/rustystreams/issues/new?template=bug_report.md&title=%5BCrash%5D+Application+Crash+Report";
+                let github_url = "https://github.com/HANDOFLORDD/rustystreams/issues/new?template=bug_report.md&title=%5BCrash%5D+Application+Crash+Report";
                 let _ = open::that(github_url);
             }
         });

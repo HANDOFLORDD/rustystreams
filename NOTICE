@@ -80,9 +80,15 @@ modified version of the upstream work. Principal modifications:
   playback engine, crash-monitor cleanup, and runtime tasks.
 - Graceful startup error handling (log file + native message box instead of
   silent aborts), and TheIntroDB API v4 support.
+- Zero-login, zero-telemetry local-first boot (no Stremio account login wall,
+  no unsolicited startup GetEvents/analytics requests), 1-click offline Stremio
+  LevelDB addon & library importer, and 1-click local ZIP backup export.
+- Untrusted addon hardening (strict HTTP/HTTPS URL validation on external links
+  and `ytdl` restricted strictly to verified YouTube URLs), software OpenGL
+  `gpu-dumb-mode` fallback, and bounded `demuxer-donate-buffer=no` caching.
 - Removal of upstream GitHub update/changelog feeds that would replace or
-  misattribute the binary; RustyStreams uses its own placeholder repository
-  identifiers.
+  misattribute the binary; RustyStreams points at its own repository
+  (`https://github.com/HANDOFLORDD/rustystreams`).
 
 Third-party components
 ----------------------

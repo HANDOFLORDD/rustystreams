@@ -818,6 +818,16 @@ impl<'a> ResolverBridge<'a> {
         let diagnostics = OpenGlDiagnostics::for_context(&gl);
         let query_ms = query_start.elapsed().as_millis();
 
+        if diagnostics.is_software_renderer() {
+            tracing::warn!(
+                renderer = %diagnostics.renderer,
+                "software OpenGL renderer detected; enabling libmpv gpu-dumb-mode fallback"
+            );
+            let _ = client
+                .set_option("gpu-dumb-mode", "yes")
+                .or_else(|_| client.set_string("gpu-dumb-mode", "yes"));
+        }
+
         let gl_state = OpenGlStateGuard::new(&gl, capabilities);
         let prepare_start = std::time::Instant::now();
         prepare_for_mpv(&gl, capabilities);
@@ -966,6 +976,10 @@ impl OpenGlDiagnostics {
                 shading_language_version: gl.get_parameter_string(glow::SHADING_LANGUAGE_VERSION),
             }
         }
+    }
+
+    pub fn is_software_renderer(&self) -> bool {
+        is_software_gl_renderer(&self.renderer)
     }
 
     pub fn video_shader_support(&self) -> VideoShaderSupport {
@@ -1310,4 +1324,41 @@ mod tests {
             VideoShaderSupport::Unsupported(VideoShaderUnsupportedReason::EmbeddedProfile)
         );
     }
+
+    #[test]
+    fn software_gl_renderer_detection_matches_fallbacks_only() {
+        for sw in [
+            "GDI Generic",
+            "llvmpipe (LLVM 19.1.0, 256 bits)",
+            "SwiftShader",
+            "Microsoft Basic Render Driver",
+            "Mesa softpipe",
+        ] {
+            assert!(super::is_software_gl_renderer(sw), "expected software: {sw}");
+        }
+        for hw in [
+            "NVIDIA GeForce RTX 3070/PCIe/SSE2",
+            "AMD Radeon RX 7800 XT",
+            "Intel(R) UHD Graphics 620",
+            "Apple M2",
+            "",
+        ] {
+            assert!(!super::is_software_gl_renderer(hw), "expected hardware: {hw}");
+        }
+    }
+}
+
+fn is_software_gl_renderer(renderer: &str) -> bool {
+    let lower = renderer.to_ascii_lowercase();
+    [
+        "llvmpipe",
+        "softpipe",
+        "swrast",
+        "software rasterizer",
+        "swiftshader",
+        "gdi generic",
+        "microsoft basic render",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }
