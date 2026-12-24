@@ -1,8 +1,20 @@
 # Changelog
 
-This file records notable changes to Stremio Native relative to the initial source snapshot.
+This file records notable changes to RustyStreams (and retains the upstream Stremio Native history below for GPL-3.0 transparency).
 
-## 1.0.6 - 2026-08-14
+## RustyStreams 1.0.6 - 2026-12-24
+
+### Initial Public Release
+
+- **Zero accounts, zero login wall, zero telemetry:** Boots straight into the app with no Stremio account requirement, no analytics, and no unsolicited startup promotional requests.
+- **1-Click Offline Stremio Migration:** Import installed Stremio addons (including Real-Debrid/Debrid configs) and your full Stremio library (bookmarks, watched history, exact resume progress) from Stremio's local storage in read-only shared mode — never touching account credentials or auth tokens.
+- **Ultra-low idle footprint & lazy engines:** Dynamic `libmpv-2.dll`, Skia/OpenGL video textures, timeline thumbnail previews, hover trailer decoders, Windows SMTC, and the embedded `libtorrent` stream server all load strictly on demand and unload when idle (~61 MB idle Working Set, ~191 ms warm startup, ~20 ms clean shutdown).
+- **Obsidian Forge & True Zero OLED UI:** Original Rust-orange & obsidian default theme, `#000000` True Zero OLED preset, polished edge-to-edge player HUD, compact Skip Intro/Recap/Credits pill, and reorganized Details stream drawer with accurate Smart / Quality / Smallest / Seeders sorting.
+- **Playback & security hardening:** Strict per-file `ytdl` isolation limited to verified YouTube hosts, `demuxer-donate-buffer=no` bounded memory caches, automatic `gpu-dumb-mode=yes` fallback on software OpenGL renderers, strict `http://`/`https://` URL validation across addon/external link handlers, 1-click local ZIP backup export, and protocol-ownership-aware Windows uninstallation.
+
+---
+
+## Upstream stremio-native 1.0.6 - 2026-08-14
 
 ### Browsing, discovery, and metadata
 

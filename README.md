@@ -1,62 +1,93 @@
 <div align="center">
 
+<img src="app/assets/logo.png" width="144" height="144" alt="RustyStreams logo" />
+
 # RustyStreams
 
-**Ultra-lightweight, zero-login, zero-telemetry native desktop media client for the Stremio Addon Protocol — built in Rust + Slint + libmpv.**
+### The 100% Native Rust Desktop Client for Stremio Addons
+**3–4× faster cold start · ~92% less idle RAM · Zero Electron · Zero Login · Zero Telemetry**
 
-[![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-orange.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/Built%20with-Rust%20%2B%20Slint-f97316.svg)](#building-on-windows)
-[![Platform: Windows x64](https://img.shields.io/badge/Platform-Windows%20x64-0ea5e9.svg)](#install)
+[![Release](https://img.shields.io/github/v/release/HANDOFLORDD/rustystreams?color=f97316&label=Download&style=for-the-badge)](https://github.com/HANDOFLORDD/rustystreams/releases/latest)
+[![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-f97316?style=for-the-badge)](LICENSE)
+[![Built with Rust](https://img.shields.io/badge/Built%20with-Rust%20%2B%20Slint%20%2B%20libmpv-18181b?style=for-the-badge&logo=rust&logoColor=f97316)](#why-rustystreams)
+[![Windows x64](https://img.shields.io/badge/Platform-Windows%20x64-0ea5e9?style=for-the-badge)](#quick-install-windows-x64)
+
+[Download Latest Release](https://github.com/HANDOFLORDD/rustystreams/releases/latest) · [Compare vs. Stremio](#rustystreams-vs-stremio) · [1-Click Stremio Migration](#switch-from-stremio-in-10-seconds) · [Build from Source](#building-on-windows)
 
 </div>
 
-RustyStreams is a Windows-first, open-source desktop client derived from [stremio-native](https://github.com/stremio-native/stremio-native) (GPL-3.0) and powered by [stremio-core](https://github.com/Stremio/stremio-core). It boots straight into your media library with **no login wall, no account requirement, and zero telemetry**, while keeping full compatibility with Stremio community addons, Debrid resolvers (Real-Debrid, AllDebrid, TorBox, Premiumize, etc.), subtitles, and `stremio://` / `magnet:` links.
+---
 
-> **Disclaimer:** RustyStreams ships with no content sources. You install addons yourself or import your existing local Stremio setup offline.
+**RustyStreams** is a free, open-source, pure-Rust desktop media client built with **Rust + Slint (Skia OpenGL) + `libmpv`**, derived from [stremio-native](https://github.com/stremio-native/stremio-native) (GPL-3.0) and powered by [stremio-core](https://github.com/Stremio/stremio-core).
+
+No Chromium. No Electron. No WebView2. No account login wall. No analytics or tracking.  
+Just open the app and start watching in **~0.2–0.3 seconds** with full support for all your Stremio addons, Real-Debrid / AllDebrid / TorBox / Premiumize resolvers, subtitles, and `stremio://` / `magnet:` links.
+
+> **Disclaimer:** RustyStreams ships completely bare with **zero content sources and zero bundled addons**. Install community addons yourself or import your existing local Stremio setup offline in one click.
+
+---
+
+## Quick Install (Windows x64)
+
+Head to the **[Latest Release](https://github.com/HANDOFLORDD/rustystreams/releases/latest)** and pick whichever you prefer:
+
+1. **Windows Installer (Recommended):** Download **`RustyStreamsSetup-v1.0.6-x64.exe`** → double-click → Next → Install.
+   - Installs per-user into `%LOCALAPPDATA%\Programs\RustyStreams` (**no admin rights required**).
+   - Bundles `libmpv-2.dll`, the MSVC runtime, Start Menu & optional Desktop shortcuts, and `stremio://` + `magnet:` protocol handlers.
+2. **Portable ZIP:** Download **`RustyStreams-v1.0.6-win64-portable.zip`** → extract anywhere → run **`rustystreams.exe`**.
+
+> **First-run note:** Release binaries are currently unsigned (free indie open-source project), so Windows SmartScreen may show a one-time *"More info → Run anyway"* prompt. You can verify every download against the published `SHA256SUMS.txt` or build directly from source below.
+
+---
+
+## Switch from Stremio in 10 Seconds
+
+Already use Stremio Desktop? You don't have to reconfigure a single addon or lose your watch progress:
+
+1. Keep **Stremio Desktop open** so your latest local state is synced.
+2. In RustyStreams, open **Addons → Import from Stremio** to pull every installed addon (including Real-Debrid, Torrentio, MediaFusion, Comet, etc.) in one click.
+3. Open **Library → Import from Stremio** to pull your bookmarks, watched episodes, and exact resume timestamps in one click.
+
+- **100% local & offline:** Reads Stremio's local LevelDB store in read-only shared mode — never modifies Stremio and **never touches, reads, or copies your Stremio account email or auth tokens**.
+
+---
+
+## RustyStreams vs. Stremio
+
+| Feature / Metric | Official Stremio Desktop (WebView2 / Electron) | Upstream `stremio-native` v1.0.6 | **RustyStreams** |
+| --- | --- | --- | --- |
+| **Core Stack** | Chromium / WebView2 + Node.js server | Rust + Slint + eager libmpv/libtorrent | **100% Native Rust + Slint (Skia GL) + Lazy `libmpv`** |
+| **Cold / Warm Launch** | ~1.3 s+ | ~329 ms warm | **~0.2–0.3 s (~191 ms warm, 3–4× faster than Stremio)** |
+| **Idle Memory (Working Set)** | ~814 MB | ~793 MB | **~61 MB (~92% lower)** |
+| **Account / Login Wall** | Required | Shown at startup | **Zero accounts — boots straight into the app** |
+| **Telemetry & Tracking** | Account sync & promotional calls | Promotional events check | **Zero telemetry, zero analytics, zero phone-home** |
+| **Torrent Engine (`libtorrent`)** | Always running in background | Always running in background | **Strictly on demand** (never starts for Debrid / HTTP streams; auto-parks when idle; toggleable off) |
+| **Migrate from Stremio** | — | Manual sign-in | **1-Click Offline Addon & Library Importer** |
+| **Shutdown Hygiene** | Background server lingers | ~331 ms | **~20 ms clean exit, 0 leftover processes** |
+| **Visual Design** | Purple web UI | Classic Stremio theme | **Obsidian Forge + True Zero OLED (`#000000`) + Live Theme Studio** |
+
+*(Benchmarks measured on Windows 11 x64 using [`scripts/measure_app.ps1`](scripts/measure_app.ps1) with 12 s idle settle. Real-world idle Private Commit settles around ~233 MB because of the GPU-accelerated Skia/OpenGL driver context; Working Set trims to ~61 MB while browsing.)*
 
 ---
 
 ## Why RustyStreams?
 
-- **Zero accounts, zero login wall, zero telemetry** — opens straight into the app; no Stremio sign-in required, no analytics, and no unsolicited startup calls to Stremio promotional APIs.
-- **1-Click Offline Stremio Migration** — import your configured Stremio addons (including Debrid keys) and your full Stremio library (bookmarks, watched episodes, and exact playback progress) directly from Stremio Desktop (v4/v5) or Stremio Web's local storage **100% offline** — never touches or copies account tokens or emails.
-- **Ultra-Low Idle Footprint (~61 MB Working Set)** — `libmpv-2.dll`, the Skia/OpenGL video render targets, timeline thumbnails, hover trailer previews, Windows SMTC, and the embedded `stream-server` (libtorrent) are all loaded **strictly on demand** and torn down when idle.
-- **Direct HTTP(S) First** — Debrid and direct HTTP(S) streams go straight to `libmpv` without ever starting the local torrent engine. The embedded torrent server spins up only for magnet/torrent/archive streams (and can be disabled completely in Settings).
-- **Obsidian Forge & True Zero OLED UI** — ships with an original forged Rust-orange & pitch-black OLED default theme (`Obsidian Forge`), a pure `#000000` monochrome `True Zero OLED` preset, a full live Theme Studio, and a refined edge-to-edge cinema player HUD.
-- **Smart Stream Ranking & Clean Details Drawer** — rank streams by Smart, Quality, Smallest, or Seeders with crisp Debrid/resolution/codec metadata and zero UI overlap.
-- **Hardened & Production-Ready Playback Engine** —
-  - Embedded `libmpv` with `spline36`/`mitchell` scaling, perceptual HDR gamut mapping, 200% audio headroom, spatial audio/Omniphony support, and `demuxer-donate-buffer=no` bounded caches.
-  - **TheIntroDB v4 + MKV/MP4 chapter skip** for Skip Intro, Skip Recap, Skip Credits, and Skip Preview.
-  - **Software OpenGL safety fallback** (`gpu-dumb-mode=yes`) for VMs, RDP, and older GPUs.
-  - **Untrusted addon hardening**: strict `http://`/`https://` validation on external links and `ytdl` restricted exclusively to verified YouTube URLs.
-- **1-Click Local Backup & Restore** — export your addons, library, watch progress, and settings to a local ZIP archive under `%LOCALAPPDATA%\RustyStreams\backups\` (with optional Argon2 + XChaCha20-Poly1305 encrypted secrets).
-- **Clean Windows Hygiene** — zero console flashes (`CREATE_NO_WINDOW` on every helper subprocess), opt-in tray icon (disabled by default), Windows SMTC media controls, Picture-in-Picture, sleep timer, and instant clean shutdown with zero leftover processes.
+### Built for Speed & Low Resource Usage
+- **Lazy Everything:** `libmpv-2.dll`, Skia/OpenGL video textures, timeline thumbnail workers, hover-trailer decoders, Windows SMTC, and the embedded `libtorrent` stream server stay completely unloaded until the exact moment you need them — and tear down cleanly when you finish watching.
+- **Direct HTTP(S) / Debrid First:** Real-Debrid, AllDebrid, TorBox, Premiumize, and direct HTTP(S) streams go straight into `libmpv` without ever starting the local torrent engine.
+- **Zero Console Flashes & Clean Exit:** Every helper subprocess uses `CREATE_NO_WINDOW`, the system tray icon is opt-in (off by default), and closing the window shuts down cleanly in ~20 ms with zero zombie background processes.
 
----
+### Cinema-Grade `libmpv` Playback Engine
+- **High-Precision Rendering:** `spline36`/`mitchell` scaling, perceptual HDR gamut mapping, hardware acceleration with automatic **software OpenGL safety fallback** (`gpu-dumb-mode=yes`) for VMs, RDP, and older GPUs.
+- **Built-in Upscalers & Spatial Audio:** Six Anime4K modes + AMD FSR shaders, 200% audio volume headroom, and Omniphony 3D / Binaural HRTF / 7.1 Virtual Surround support.
+- **Smart Skip Buttons:** **TheIntroDB v4 + MKV/MP4 embedded chapter detection** for one-click **Skip Intro**, **Skip Recap**, **Skip Credits**, and **Skip Preview**.
+- **Power-User Player Controls:** Picture-in-Picture, A-B loop, sleep timer, subtitle-inclusive frame capture, primary + secondary subtitles, timeline hover thumbnails, and remappable hotkeys.
+- **Hardened Against Untrusted Addons:** Strict `http://`/`https://` validation on external links (blocking `file:`, `javascript:`, `data:`, `ms-*`, and local path execution), `demuxer-donate-buffer=no` bounded memory caches, and `ytdl` isolated strictly to verified YouTube URLs.
 
-## Benchmarks (Windows 11 x64)
-
-Measured on warm launches with 12 s idle wait (`scripts/measure_app.ps1`):
-
-| Metric | Upstream `stremio-native` v1.0.6 | **RustyStreams** | Improvement |
-| --- | --- | --- | --- |
-| Warm startup (`log start` → ready) | 328.8 ms | **~191 ms** | **−42%** |
-| Window visible | 154 ms | **~150 ms** | Faster |
-| Idle Working Set (process tree) | 793.4 MB | **~62.7 MB** | **−92%** |
-| Idle Private Commit (process tree) | 780.1 MB | **~240.5 MB** | **−69%** |
-| Graceful shutdown (`WM_CLOSE`) | 331 ms | **~215 ms** | **−35%** |
-| Leftover processes after exit | 0 | **0** | Clean |
-
----
-
-## Install
-
-Download the latest Windows x64 build from **GitHub Releases**:
-
-- **Installer (`RustyStreamsSetup-v1.0.6-x64.exe`)** — per-user install into `%LOCALAPPDATA%\Programs\RustyStreams` (no admin rights required; bundles `libmpv-2.dll`, MSVC runtime, and mpv licenses).
-- **Portable (`.zip`)** — extract anywhere and run `rustystreams.exe`.
-
-> Builds are currently unsigned, so Windows SmartScreen may show an initial warning on first run.
+### Crafted for OLED & Modern Desktops
+- **Obsidian Forge & True Zero OLED:** Ships with a forged Rust-orange & obsidian default palette, a pure `#000000` `True Zero OLED` preset for OLED monitors, and a full live **Theme Studio**.
+- **Accurate Smart Stream Ranking:** Sort streams by **Smart**, **Quality**, **Smallest**, or **Seeders** with clean Debrid/resolution/HDR/codec pills and zero layout overlap.
+- **1-Click Offline Backup & Restore:** Export your addons, library, watch progress, and settings into a local ZIP archive under `%LOCALAPPDATA%\RustyStreams\backups\` (with optional Argon2id + XChaCha20-Poly1305 encrypted secrets).
 
 ---
 
@@ -64,10 +95,10 @@ Download the latest Windows x64 build from **GitHub Releases**:
 
 ### Prerequisites
 
-1. **Rust toolchain** pinned by `rust-toolchain.toml` (`nightly-2026-07-31`) via `rustup`.
+1. **Rust toolchain** pinned by [`rust-toolchain.toml`](rust-toolchain.toml) (`nightly-2026-07-31`) via `rustup`.
 2. **Visual Studio 2022 Build Tools** (Desktop development with C++ workload + Windows SDK).
 3. **LLVM (`libclang.dll`)** for `autocxx-bindgen`. Set `LIBCLANG_PATH` to your LLVM `bin` folder (e.g. `C:\Program Files\LLVM\bin`).
-4. **vcpkg** at the baseline commit pinned in `vcpkg.json`:
+4. **vcpkg** at the baseline commit pinned in [`vcpkg.json`](vcpkg.json):
 
 ```powershell
 $env:VCPKG_ROOT = "C:\path\to\vcpkg"
@@ -82,17 +113,13 @@ $env:VCPKGRS_TRIPLET = "x64-windows-v3-static-md-release"
   --overlay-ports "$repo\vcpkg-overlays"
 ```
 
-### Build & Run
+### Compile & Package
 
 ```powershell
-cargo build --release
-```
+# Build release binary (auto-downloads & SHA-256-verifies pinned libmpv-2.dll)
+cargo build --release --package rustystreams
 
-The output binary is `target\release\rustystreams.exe`. `playback-mpv/build.rs` automatically downloads and SHA-256-verifies the pinned `libmpv-2.dll` and deploys mpv's license files beside the binary.
-
-To build the Inno Setup installer:
-
-```powershell
+# Optional: build Windows Installer via Inno Setup 6
 setup\create_setup.cmd
 ```
 
@@ -102,14 +129,14 @@ setup\create_setup.cmd
 
 | Path | Purpose |
 | --- | --- |
-| `app/` | Slint desktop UI (`app/ui/**`), Rust application logic (`app/src/**`), assets |
+| `app/` | Slint desktop UI (`app/ui/**`), Rust application logic (`app/src/**`), icons & assets |
 | `playback-mpv/` | Safe dynamic `libmpv` wrapper: playback actor, OpenGL render context, thumbnails, previews, spatial audio |
 | `core-env/` | `stremio-core` `Env` implementation: Turso SQLite storage, HTTP cache, credentials |
 | `stream-ranking/` | Deterministic stream quality/codec/Debrid parser & ranker (Smart / Quality / Smallest / Seeders) |
 | `server-connector/` | In-process/HTTP client for the on-demand local `stream-server` |
-| `credential-store/`, `debrid/`, `media-integrations/` | Local OS credential vault, Debrid helpers, and media integrations |
+| `credential-store/`, `debrid/`, `media-integrations/` | Local OS credential vault, Debrid helpers, and metadata/rating integrations |
 | `vendor/stream-server/` | Vendored `stream-server` workspace (MIT), patched for hidden Windows subprocesses |
-| `vendor/i-slint-core/`, `vendor/i-slint-renderer-skia/` | Vendored Slint scroll physics & highest-desktop-OpenGL patches |
+| `vendor/i-slint-core/`, `vendor/i-slint-renderer-skia/` | Vendored Slint scroll physics & desktop-OpenGL GPU cache patches |
 | `setup/` | Per-user Inno Setup 6 Windows installer (`RustyStreams.iss`) |
 | `mpv.lock.json` | SHA-256-pinned optimized `libmpv` runtime manifest |
 
@@ -123,11 +150,13 @@ setup\create_setup.cmd
 - OS credential vault service: `RustyStreams`
 - AppUserModelID: `com.rustystreams.desktop`
 
-RustyStreams never modifies official Stremio or `stremio-native` directories (the optional 1-click importer only reads local LevelDB snapshots in read-only shared mode).
+RustyStreams never modifies official Stremio or `stremio-native` directories.
 
 ---
 
-## License & Attribution
+## Contributing & License
 
-Licensed under **GNU General Public License v3.0 only (`GPL-3.0-only`)** — see [`LICENSE`](LICENSE).  
-Full upstream attribution and modification notices (including `stremio-native`, `stremio-core`, `stream-server`, `libmpv`, and `ThumbFast`) are documented in [`NOTICE`](NOTICE).
+Contributions, bug reports, and pull requests are welcome!
+
+Licensed under the **GNU General Public License v3.0 only (`GPL-3.0-only`)** — see [`LICENSE`](LICENSE).  
+Full upstream attribution and modification notices (`stremio-native`, `stremio-core`, `stream-server`, `libmpv`, `ThumbFast`, and security hardening references) are documented in [`NOTICE`](NOTICE).
