@@ -66,7 +66,7 @@ fn find_include_paths() -> Vec<PathBuf> {
 
     // 1. Find MSVC Includes
     let vs_editions = ["Enterprise", "Professional", "Community", "BuildTools"];
-    let vs_years = ["2022", "2019", "2017"];
+    let vs_years = ["18", "2022", "2019", "2017"];
     let mut msvc_path = None;
 
     for year in vs_years {
@@ -313,7 +313,11 @@ fn main() {
     let mut clang_args = vec!["-DRARDLL".to_string(), "-DSILENT".to_string()];
 
     if is_windows {
-        clang_args.extend(vec!["-D_WIN_ALL".to_string(), "-std=c++17".to_string()]);
+        clang_args.extend(vec![
+            "-D_WIN_ALL".to_string(),
+            "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH".to_string(),
+            "-std=c++17".to_string(),
+        ]);
     }
     if is_macos {
         clang_args.extend(vec!["-D_APPLE".to_string(), "-std=c++17".to_string()]);

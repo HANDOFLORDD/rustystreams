@@ -51,9 +51,10 @@ jobs:
         shell: pwsh
         run: |
           $roots = @(
-            'C:\Program Files\LLVM\bin',
+            'C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Tools\Llvm\x64\bin',
+            'C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\x64\bin',
             'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\Llvm\x64\bin',
-            'C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\x64\bin'
+            'C:\Program Files\LLVM\bin'
           )
           $llvmBin = $roots | Where-Object { Test-Path (Join-Path $_ 'libclang.dll') } | Select-Object -First 1
           if (-not $llvmBin) {
@@ -62,8 +63,9 @@ jobs:
           Write-Host "Using libclang from $llvmBin"
           "LIBCLANG_PATH=$llvmBin" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
-      - name: Cache vcpkg static libtorrent
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      - name: Restore vcpkg static libtorrent cache
+        id: vcpkg-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: vcpkg_installed
           key: Windows-vcpkg-x86-64-v3-static-md-release-v2-${{ hashFiles('vcpkg.json', 'triplets/**', 'vcpkg-overlays/**') }}
@@ -110,6 +112,13 @@ jobs:
           VCPKG_OVERLAY_TRIPLETS: ${{ github.workspace }}/triplets
           VCPKG_OVERLAY_PORTS: ${{ github.workspace }}/vcpkg-overlays
 
+      - name: Save vcpkg static libtorrent cache
+        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: vcpkg_installed
+          key: Windows-vcpkg-x86-64-v3-static-md-release-v2-${{ hashFiles('vcpkg.json', 'triplets/**', 'vcpkg-overlays/**') }}
+
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
@@ -120,6 +129,7 @@ jobs:
           VCPKG_INSTALLED_DIR: ${{ github.workspace }}/vcpkg_installed
           VCPKGRS_TRIPLET: x64-windows-v3-static-md-release
           PKG_CONFIG_PATH: ${{ github.workspace }}/vcpkg_installed/x64-windows-v3-static-md-release/lib/pkgconfig
+          BINDGEN_EXTRA_CLANG_ARGS: "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
         run: cargo build --locked --release --package rustystreams
 
       - name: Stage MSVC runtime & verify CLI flags

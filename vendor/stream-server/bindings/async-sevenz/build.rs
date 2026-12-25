@@ -57,7 +57,7 @@ fn find_include_paths() -> Vec<PathBuf> {
 
     // 1. Find MSVC Includes
     let vs_editions = ["Enterprise", "Professional", "Community", "BuildTools"];
-    let vs_years = ["2022", "2019", "2017"];
+    let vs_years = ["18", "2022", "2019", "2017"];
     let mut msvc_path = None;
 
     for year in vs_years {
@@ -275,6 +275,9 @@ fn main() {
 
     // Autocxx
     let mut clang_args = extra_includes;
+    if is_windows {
+        clang_args.push("-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH".to_string());
+    }
 
     if target_os == "android" {
         if let Ok(target) = env::var("TARGET") {
