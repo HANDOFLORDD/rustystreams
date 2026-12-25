@@ -36,7 +36,8 @@ function Find-CrtDirectory {
         Sort-Object -Property @{ Expression = {
             $runtime = Join-Path $_.FullName "vcruntime140.dll"
             if (Test-Path -LiteralPath $runtime -PathType Leaf) {
-                return [version](Get-Item -LiteralPath $runtime).VersionInfo.FileVersion
+                $vi = (Get-Item -LiteralPath $runtime).VersionInfo
+                return New-Object System.Version ($vi.FileMajorPart, $vi.FileMinorPart, $vi.FileBuildPart, $vi.FilePrivatePart)
             }
             return [version]"0.0"
         } } -Descending |
