@@ -28,7 +28,7 @@ function Find-CrtDirectory {
         if ([string]::IsNullOrWhiteSpace($root) -or -not (Test-Path -LiteralPath $root -PathType Container)) {
             continue
         }
-        Get-ChildItem -LiteralPath $root -Directory -Recurse -Filter "Microsoft.VC143.CRT" |
+        Get-ChildItem -LiteralPath $root -Directory -Recurse -Filter "Microsoft.VC14*.CRT" |
             Where-Object { $_.Parent.Name -eq "x64" }
     }
 
@@ -43,7 +43,7 @@ function Find-CrtDirectory {
         Select-Object -First 1
 
     if ($null -eq $selected) {
-        throw "Could not locate an x64 Microsoft.VC143.CRT redistributable directory. Install the Visual Studio 2022 C++ redistributables."
+        throw "Could not locate an x64 Microsoft.VC14*.CRT redistributable directory. Install the Visual Studio C++ redistributables."
     }
     return $selected.FullName
 }

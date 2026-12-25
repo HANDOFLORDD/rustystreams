@@ -307,26 +307,52 @@ fn download_verified(url: &str, destination: &Path, expected: &str) -> Result<()
         .timeout(Duration::from_secs(300))
         .build()
         .map_err(|error| io::Error::other(format!("failed to create HTTP client: {error}")))?;
-    let mut response = client
-        .get(url)
-        .send()
-        .and_then(reqwest::blocking::Response::error_for_status)
-        .map_err(|error| io::Error::other(format!("failed to download MPV runtime: {error}")))?;
-    let mut file = fs::File::create(&temporary)?;
-    io::copy(&mut response, &mut file)?;
-    file.flush()?;
-    drop(file);
-    if let Err(error) = validate_file_hash(&temporary, expected) {
-        let _ = fs::remove_file(&temporary);
-        return Err(error);
+
+    const MAX_ATTEMPTS: u32 = 5;
+    let mut last_error: Option<io::Error> = None;
+    for attempt in 1..=MAX_ATTEMPTS {
+        if temporary.exists() {
+            let _ = fs::remove_file(&temporary);
+        }
+        let attempt_result = (|| -> Result<(), io::Error> {
+            let mut response = client
+                .get(url)
+                .send()
+                .and_then(reqwest::blocking::Response::error_for_status)
+                .map_err(|error| {
+                    io::Error::other(format!("failed to download MPV runtime: {error}"))
+                })?;
+            let mut file = fs::File::create(&temporary)?;
+            io::copy(&mut response, &mut file)?;
+            file.flush()?;
+            drop(file);
+            validate_file_hash(&temporary, expected)
+        })();
+
+        match attempt_result {
+            Ok(()) => {
+                if destination.exists() {
+                    fs::remove_file(destination)?;
+                }
+                return fs::rename(&temporary, destination).inspect_err(|_| {
+                    let _ = fs::remove_file(&temporary);
+                });
+            }
+            Err(error) => {
+                let _ = fs::remove_file(&temporary);
+                if attempt < MAX_ATTEMPTS {
+                    let delay_secs = 2_u64.pow(attempt);
+                    println!(
+                        "cargo:warning=Download attempt {attempt}/{MAX_ATTEMPTS} failed for {url} ({error}); retrying in {delay_secs}s"
+                    );
+                    std::thread::sleep(Duration::from_secs(delay_secs));
+                }
+                last_error = Some(error);
+            }
+        }
     }
 
-    if destination.exists() {
-        fs::remove_file(destination)?;
-    }
-    fs::rename(&temporary, destination).inspect_err(|_| {
-        let _ = fs::remove_file(&temporary);
-    })
+    Err(last_error.unwrap_or_else(|| io::Error::other(format!("failed to download {url}"))))
 }
 
 fn deploy_runtime_library(source: &Path, destination_dir: &Path) -> Result<(), io::Error> {
