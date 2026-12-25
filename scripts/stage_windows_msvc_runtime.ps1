@@ -142,12 +142,23 @@ if ($missing.Count -gt 0) {
 }
 
 $manifestPath = Join-Path $stageDirectory "runtime-manifest.sha256"
-$manifest = $stagedDlls |
-    Sort-Object -Property Name |
-    ForEach-Object {
-        $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-        "$hash  $($_.Name)"
-    }
+$sha256 = [System.Security.Cryptography.SHA256]::Create()
+try {
+    $manifest = $stagedDlls |
+        Sort-Object -Property Name |
+        ForEach-Object {
+            $stream = [System.IO.File]::OpenRead($_.FullName)
+            try {
+                $hashBytes = $sha256.ComputeHash($stream)
+            } finally {
+                $stream.Dispose()
+            }
+            $hash = ([System.BitConverter]::ToString($hashBytes) -replace '-', '').ToLowerInvariant()
+            "$hash  $($_.Name)"
+        }
+} finally {
+    $sha256.Dispose()
+}
 Set-Content -LiteralPath $manifestPath -Value $manifest -Encoding ascii
 
 Write-Host "Staged $($stagedDlls.Count) MSVC runtime DLLs from $crtDirectory"

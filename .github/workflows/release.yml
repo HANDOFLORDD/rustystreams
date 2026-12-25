@@ -163,10 +163,21 @@ jobs:
           ) | Where-Object { Test-Path $_ } | Select-Object -First 1
           if (-not $iscc) { throw "Inno Setup 6 (ISCC.exe) not found on runner." }
 
-          $env:ISCC_EXE = $iscc
-          $env:SKIP_BUILD = "1"
-          cmd.exe /c setup\create_setup.cmd
+          $buildRoot = Join-Path $env:GITHUB_WORKSPACE "target\release"
+          & $iscc "/DAppVersion=$ver" "/DBuildRoot=$buildRoot" "/DArtifactsDir=$art" "setup\RustyStreams.iss"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $installerExe = Join-Path $art "RustyStreamsSetup-v$ver-x64.exe"
+          if (-not (Test-Path $installerExe)) { throw "Expected installer missing: $installerExe" }
+
+          $updStage = Join-Path $art "updater-stage"
+          Remove-Item -Recurse -Force $updStage -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $updStage | Out-Null
+          Copy-Item $installerExe (Join-Path $updStage "rustystreams-installer.exe")
+          $updZip = Join-Path $art "rustystreams-v$ver-x86_64-pc-windows-msvc.zip"
+          Remove-Item -Force $updZip -ErrorAction SilentlyContinue
+          Compress-Archive -Path (Join-Path $updStage "rustystreams-installer.exe") -DestinationPath $updZip -CompressionLevel Optimal -Force
+          Remove-Item -Recurse -Force $updStage
 
           # 2. Portable ZIP (single clean top-level folder)
           $stageRoot = Join-Path $art "portable-stage"
