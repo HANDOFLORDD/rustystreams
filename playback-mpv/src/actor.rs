@@ -8,7 +8,7 @@ use std::{
         mpsc::{self, Receiver, SyncSender, TryRecvError},
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crate::{
@@ -447,7 +447,7 @@ fn needs_ytdl(url: &str) -> bool {
         return false;
     }
     let host = authority.split(':').next().unwrap_or_default();
-    HOSTS.iter().any(|allowed| host == *allowed)
+    HOSTS.contains(&host)
 }
 
 /// Remote HTTP(S) URLs outside localhost benefit strongly from libmpv's demuxer
@@ -463,6 +463,36 @@ fn is_remote_http_stream(url: &str) -> bool {
     };
     let host = rest.split(['/', ':', '?']).next().unwrap_or_default();
     !matches!(host, "" | "localhost" | "127.0.0.1" | "[::1]" | "::1")
+}
+
+const HTTP_RECONNECT_LAVF_OPTS: &str = "reconnect=1,reconnect_streamed=1,reconnect_delay_max=2";
+
+/// Bounded fast-start demuxer and network options applied on libmpv startup.
+fn network_and_demuxer_options() -> &'static [(&'static str, &'static str)] {
+    &[
+        ("cache-secs", "20"),
+        ("demuxer-max-bytes", "100663296"),
+        ("demuxer-max-back-bytes", "33554432"),
+        // Prevent unused forward cache from spilling into the back-buffer and bloating RAM.
+        ("demuxer-donate-buffer", "no"),
+        ("demuxer-readahead-secs", "15"),
+        // 2 MiB / 1.5s probe cuts stream startup latency while still detecting
+        // HDR10, Dolby Vision, and multi-audio MKV tracks reliably.
+        ("demuxer-lavf-probesize", "2097152"),
+        ("demuxer-lavf-analyzeduration", "1.5"),
+        ("network-timeout", "12"),
+        ("tls-verify", "yes"),
+    ]
+}
+
+/// FFmpeg HTTP reconnect options applied strictly for remote HTTP(S) streams
+/// (never for local files or the embedded `127.0.0.1` torrent engine).
+fn remote_http_lavf_options(url: &str) -> &'static str {
+    if is_remote_http_stream(url) || needs_ytdl(url) {
+        HTTP_RECONNECT_LAVF_OPTS
+    } else {
+        ""
+    }
 }
 
 /// Per-file `loadfile` options, or [`None`] when the defaults already suffice.
@@ -578,13 +608,9 @@ impl PlaybackRuntime {
         client.set_option("cache-pause", "yes")?;
         client.set_option("cache-pause-initial", "no")?;
         client.set_option("cache-pause-wait", "0.4")?;
-        client.set_option("cache-secs", "25")?;
-        client.set_option("demuxer-max-bytes", "167772160")?;
-        set_best_effort_option(&client, "demuxer-max-back-bytes", "52428800");
-        // Prevent unused forward cache from spilling into the back-buffer and bloating RAM.
-        set_best_effort_option(&client, "demuxer-donate-buffer", "no");
-        set_best_effort_option(&client, "demuxer-readahead-secs", "20");
-        set_best_effort_option(&client, "network-timeout", "15");
+        for &(name, value) in network_and_demuxer_options() {
+            set_best_effort_option(&client, name, value);
+        }
         // High-precision video scaling, seeking & color accuracy
         set_best_effort_option(&client, "scale", "spline36");
         set_best_effort_option(&client, "cscale", "spline36");
@@ -1288,6 +1314,24 @@ fn observe_properties(client: &MpvClient) -> Result<(), MpvError> {
     Ok(())
 }
 
+#[derive(Default)]
+struct LoadTiming {
+    started_at: Option<Instant>,
+    first_restart_logged: bool,
+}
+
+impl LoadTiming {
+    fn begin(&mut self) {
+        self.started_at = Some(Instant::now());
+        self.first_restart_logged = false;
+    }
+
+    fn reset(&mut self) {
+        self.started_at = None;
+        self.first_restart_logged = false;
+    }
+}
+
 fn actor_loop(
     client: Arc<MpvClient>,
     receiver: Receiver<PlaybackCommand>,
@@ -1296,6 +1340,7 @@ fn actor_loop(
     mut spatial_audio: SpatialAudioRuntime,
 ) {
     let mut state = PlaybackState::default();
+    let mut load_timing = LoadTiming::default();
     let mut running = true;
 
     while running {
@@ -1303,8 +1348,14 @@ fn actor_loop(
         loop {
             match receiver.try_recv() {
                 Ok(command) => {
-                    running =
-                        handle_command(&client, command, &mut state, &sink, &mut spatial_audio);
+                    running = handle_command(
+                        &client,
+                        command,
+                        &mut state,
+                        &sink,
+                        &mut spatial_audio,
+                        &mut load_timing,
+                    );
                     if !running {
                         break;
                     }
@@ -1320,7 +1371,14 @@ fn actor_loop(
             break;
         }
 
-        drain_events(&client, &mut state, &sink, &mut running, &spatial_audio);
+        drain_events(
+            &client,
+            &mut state,
+            &sink,
+            &mut running,
+            &spatial_audio,
+            &mut load_timing,
+        );
     }
 
     client.set_wakeup_callback(None, std::ptr::null_mut());
@@ -1413,11 +1471,13 @@ fn handle_command(
     state: &mut PlaybackState,
     sink: &Arc<dyn Fn(PlaybackEvent) + Send + Sync>,
     spatial_audio: &mut SpatialAudioRuntime,
+    load_timing: &mut LoadTiming,
 ) -> bool {
     let fatal_error = matches!(&command, PlaybackCommand::Load { .. });
     let label = command_label(&command);
     let result = match command {
         PlaybackCommand::Load { url, start_at } => {
+            load_timing.begin();
             let hdr_mode = state.hdr_mode;
             let hdr_passthrough_available = state.hdr_passthrough_available;
             let spatial_audio_requested = state.spatial_audio_requested;
@@ -1432,6 +1492,10 @@ fn handle_command(
                 ..PlaybackState::default()
             };
             sink(PlaybackEvent::State(Arc::new(state.clone())));
+            let lavf_opts = remote_http_lavf_options(&url);
+            if let Err(error) = client.set_string("demuxer-lavf-o", lavf_opts) {
+                tracing::debug!(%error, lavf_opts, "skipping per-stream demuxer-lavf-o");
+            }
             let file_options = load_file_options(&url, start_at);
             set_optional_double(client, "ab-loop-a", None)
                 .and_then(|()| set_optional_double(client, "ab-loop-b", None))
@@ -1441,6 +1505,7 @@ fn handle_command(
                 })
         }
         PlaybackCommand::Stop => {
+            load_timing.reset();
             client.abort_async_command(ADD_SUBTITLE_COMMAND_REPLY_ID);
             client.command(&["stop"])
         }
@@ -1722,6 +1787,7 @@ fn drain_events(
     sink: &Arc<dyn Fn(PlaybackEvent) + Send + Sync>,
     running: &mut bool,
     spatial_audio: &SpatialAudioRuntime,
+    load_timing: &mut LoadTiming,
 ) {
     loop {
         let event = client.wait_event(0.0);
@@ -1754,6 +1820,12 @@ fn drain_events(
             EVENT_FILE_LOADED => {
                 state.loading = false;
                 state.loaded = true;
+                if let Some(started_at) = load_timing.started_at {
+                    tracing::info!(
+                        mpv_load_to_file_loaded_ms = started_at.elapsed().as_millis(),
+                        "MPV actor file loaded"
+                    );
+                }
                 if state.spatial_audio_applied == SpatialAudioMode::OmniphonySpatial {
                     spatial_audio.send_live_controls();
                 }
@@ -1762,6 +1834,15 @@ fn drain_events(
             }
             EVENT_PLAYBACK_RESTART => {
                 state.buffering = false;
+                if !load_timing.first_restart_logged
+                    && let Some(started_at) = load_timing.started_at
+                {
+                    load_timing.first_restart_logged = true;
+                    tracing::info!(
+                        mpv_load_to_first_frame_ms = started_at.elapsed().as_millis(),
+                        "MPV actor playback restart ready"
+                    );
+                }
                 sink(PlaybackEvent::State(Arc::new(state.clone())));
             }
             EVENT_PROPERTY_CHANGE => {
@@ -2337,6 +2418,45 @@ mod logic_tests {
         assert_eq!(
             super::load_file_options("http://127.0.0.1:11470/hash/0", Some(42.5)),
             Some("ytdl=no,start=42.500".to_owned())
+        );
+    }
+
+    #[test]
+    fn network_and_demuxer_options_are_well_formed_and_bounded() {
+        let options = super::network_and_demuxer_options();
+        assert!(!options.is_empty());
+        for &(key, value) in options {
+            assert!(!key.trim().is_empty(), "option key must not be empty");
+            assert!(!value.trim().is_empty(), "option {key} must not be empty");
+            assert!(!key.contains('='), "option key must not contain '='");
+        }
+        assert!(options.contains(&("network-timeout", "12")));
+        assert!(options.contains(&("demuxer-lavf-probesize", "2097152")));
+        assert!(options.contains(&("demuxer-lavf-analyzeduration", "1.5")));
+        assert!(options.contains(&("tls-verify", "yes")));
+    }
+
+    #[test]
+    fn remote_http_lavf_options_apply_reconnect_only_to_remote_http() {
+        let remote =
+            super::remote_http_lavf_options("https://fra1.download.real-debrid.com/d/abc/vid.mkv");
+        assert_eq!(remote, "reconnect=1,reconnect_streamed=1,reconnect_delay_max=2");
+        assert!(
+            remote
+                .split(',')
+                .all(|pair| pair.split_once('=').is_some_and(|(k, v)| !k.is_empty() && !v.is_empty()))
+        );
+        assert_eq!(
+            super::remote_http_lavf_options("http://127.0.0.1:11470/hash/0"),
+            ""
+        );
+        assert_eq!(
+            super::remote_http_lavf_options("http://localhost:11470/hash/0"),
+            ""
+        );
+        assert_eq!(
+            super::remote_http_lavf_options(r"C:\Videos\movie.mkv"),
+            ""
         );
     }
 }

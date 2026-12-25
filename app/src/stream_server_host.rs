@@ -78,6 +78,7 @@ pub struct LocalServerHost {
 
 impl LocalServerHost {
     pub fn new(enabled: bool) -> Self {
+        core_env::set_local_server_available(false);
         Self {
             inner: Arc::new(Inner {
                 enabled: AtomicBool::new(enabled),
@@ -221,6 +222,7 @@ impl LocalServerHost {
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
             LOCAL_SERVER_RUNNING.store(false, Ordering::Release);
+            core_env::set_local_server_available(false);
             (handle, idle_shutdown_delay().as_secs())
         };
         tracing::info!(
@@ -372,6 +374,7 @@ impl LocalServerHost {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(url.clone());
         LOCAL_SERVER_RUNNING.store(true, Ordering::Release);
+        core_env::set_local_server_available(true);
         tracing::info!(%url, "embedded stream-server is ready");
         Ok(url)
     }
@@ -392,6 +395,7 @@ impl LocalServerHost {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         LOCAL_SERVER_RUNNING.store(false, Ordering::Release);
+        core_env::set_local_server_available(false);
         let Some(handle) = handle else {
             return Ok(());
         };

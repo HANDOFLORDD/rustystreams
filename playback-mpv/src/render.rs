@@ -1239,6 +1239,21 @@ impl Drop for RenderContext {
     }
 }
 
+fn is_software_gl_renderer(renderer: &str) -> bool {
+    let lower = renderer.to_ascii_lowercase();
+    [
+        "llvmpipe",
+        "softpipe",
+        "swrast",
+        "software rasterizer",
+        "swiftshader",
+        "gdi generic",
+        "microsoft basic render",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1346,19 +1361,4 @@ mod tests {
             assert!(!super::is_software_gl_renderer(hw), "expected hardware: {hw}");
         }
     }
-}
-
-fn is_software_gl_renderer(renderer: &str) -> bool {
-    let lower = renderer.to_ascii_lowercase();
-    [
-        "llvmpipe",
-        "softpipe",
-        "swrast",
-        "software rasterizer",
-        "swiftshader",
-        "gdi generic",
-        "microsoft basic render",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
 }

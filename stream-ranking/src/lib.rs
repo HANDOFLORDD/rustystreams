@@ -1052,7 +1052,7 @@ pub fn parse_seeders_from_text(text: &str) -> Option<u32> {
 }
 
 fn parse_leading_seeder_number(raw: &str) -> Option<u32> {
-    let trimmed = raw.trim_start_matches(|c: char| matches!(c, ':' | ' ' | '\t' | '\u{fe0f}'));
+    let trimmed = raw.trim_start_matches([':', ' ', '\t', '\u{fe0f}']);
     let first_tok = trimmed.split_whitespace().next()?;
     // Support comma-formatted thousands like `1,420` while rejecting `N/A` or `14.2GB`
     if !first_tok.chars().next().is_some_and(|c| c.is_ascii_digit()) {

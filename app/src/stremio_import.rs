@@ -80,8 +80,20 @@ pub fn discover_local_stremio_library() -> Option<DiscoveredStremioLibrary> {
     discover_library_from_sources(&sources)
 }
 
+type BestLibraryCandidate = ((usize, usize, Reverse<u8>, u64), DiscoveredStremioLibrary);
+type BestAddonsCandidate = (
+    (bool, bool, Reverse<u8>, usize, usize, u64),
+    DiscoveredStremioAddons,
+);
+type BestProfileCandidate = (
+    (bool, bool, usize, usize, u64),
+    ParsedProfileAddons,
+    u64,
+    bool,
+);
+
 fn discover_library_from_sources(sources: &[CandidateSource]) -> Option<DiscoveredStremioLibrary> {
-    let mut best: Option<((usize, usize, Reverse<u8>, u64), DiscoveredStremioLibrary)> = None;
+    let mut best: Option<BestLibraryCandidate> = None;
 
     for source in sources {
         if !source.leveldb_dir.is_dir() {
@@ -161,8 +173,7 @@ pub fn format_library_import_summary(
 }
 
 fn discover_from_sources(sources: &[CandidateSource]) -> Option<DiscoveredStremioAddons> {
-    let mut best: Option<((bool, bool, Reverse<u8>, usize, usize, u64), DiscoveredStremioAddons)> =
-        None;
+    let mut best: Option<BestAddonsCandidate> = None;
 
     for source in sources {
         if !source.leveldb_dir.is_dir() {
@@ -347,16 +358,13 @@ fn candidate_sources() -> Vec<CandidateSource> {
         }
 
         if let Some(ref roaming) = roaming {
-            for rel in [
-                r"stremio-shell-ng\EBWebView\Default\Local Storage\leveldb",
-            ] {
-                sources.push(CandidateSource {
-                    label: "Stremio Desktop",
-                    priority: 0,
-                    require_stremio_origin: false,
-                    leveldb_dir: roaming.join(rel),
-                });
-            }
+            sources.push(CandidateSource {
+                label: "Stremio Desktop",
+                priority: 0,
+                require_stremio_origin: false,
+                leveldb_dir: roaming
+                    .join(r"stremio-shell-ng\EBWebView\Default\Local Storage\leveldb"),
+            });
             for rel in [
                 r"Smart Code ltd\Stremio\QtWebEngine\Default\Local Storage\leveldb",
                 r"stremio\Local Storage\leveldb",
@@ -537,7 +545,7 @@ fn read_latest_profile_from_leveldb(
         }
     }
 
-    let mut best: Option<((bool, bool, usize, usize, u64), ParsedProfileAddons, u64, bool)> = None;
+    let mut best: Option<BestProfileCandidate> = None;
 
     for (_key, (seq, _file_num, is_put, raw_val)) in latest_by_key {
         if !is_put || raw_val.is_empty() {
@@ -765,8 +773,10 @@ fn decode_chromium_storage_value(raw: &[u8]) -> Option<String> {
                 return None;
             }
             let units: Vec<u16> = payload
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
                 .collect();
             Some(String::from_utf16_lossy(&units))
         }

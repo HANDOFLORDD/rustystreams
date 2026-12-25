@@ -137,6 +137,7 @@ export component CalendarPage inherits Rectangle {
     in property <string> previous-month: "";
     in property <string> next-month: "";
     in property <[CalendarRow]> rows: [];
+    in property <bool> has-items: true;
 
     callback previous;
     callback next;
@@ -257,6 +258,26 @@ export component CalendarPage inherits Rectangle {
                     cell: cell;
                     item-selected(id, media-type, video-id) => {
                         root.item-selected(id, media-type, video-id);
+                    }
+                }
+            }
+
+            if (root.rows.length > 0 && !root.has-items) : Rectangle {
+                height: 2.75 * root.unit;
+                border-radius: Theme.border-radius;
+                background: Theme.overlay;
+                HorizontalLayout {
+                    padding-left: root.unit;
+                    padding-right: root.unit;
+                    alignment: center;
+                    Text {
+                        text: @tr("No scheduled episodes for this month — use ‹ / › to browse other months or add ongoing series to your Library.");
+                        color: Theme.text-muted;
+                        font-size: 0.9 * root.unit;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        wrap: word-wrap;
+                        overflow: elide;
                     }
                 }
             }

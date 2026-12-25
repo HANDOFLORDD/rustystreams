@@ -19,7 +19,8 @@ PROJECT_DESCRIPTION = (
 )
 
 ASSET_PATTERNS = (
-    ("StremioSetup-v*-x64.exe", "Windows installer"),
+    ("RustyStreamsSetup-v*-x64.exe", "Windows installer"),
+    ("RustyStreams-v*-win64-portable.zip", "Windows x64 portable"),
     (
         "rustystreams-v*-x86_64-pc-windows-msvc.zip",
         "Windows automatic updater",

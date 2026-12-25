@@ -125,9 +125,7 @@ fn ensure_panel() -> Option<TrayPanel> {
     {
         return Some(panel);
     }
-    let Some(actions) = ACTIONS.with(|slot| slot.borrow_mut().take()) else {
-        return None;
-    };
+    let actions = ACTIONS.with(|slot| slot.borrow_mut().take())?;
     let panel = match TrayPanel::new() {
         Ok(panel) => panel,
         Err(error) => {

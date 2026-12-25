@@ -294,8 +294,10 @@ export component EpisodeRow inherits Rectangle {
         y: 0px;
         width: parent.width;
         height: 6 * root.unit;
-        enabled: !root.upcoming;
-        opacity: root.upcoming ? 0.45 : 1;
+        // Keep upcoming episodes clickable (matching Stremio) so early
+        // streaming/debrid releases and timezone-shifted air dates can still
+        // open their stream list.
+        opacity: root.upcoming && !self.has-hover && !self.has-focus && !root.selected-row ? 0.78 : 1;
         border-radius: Theme.border-radius;
         border-width: 0.15 * root.unit;
         border-color: root.selection-highlight ? Theme.primary-accent : transparent;
@@ -397,8 +399,7 @@ export component EpisodeRow inherits Rectangle {
                 x: parent.width - self.width;
                 y: 3.2 * root.unit;
                 width: (root.upcoming && !root.watched ? 6.5 * root.unit : 0px)
-                    + (root.watched ? 7.5 * root.unit : 0px)
-                    + (root.upcoming && root.watched ? 0.5 * root.unit : 0px);
+                    + (root.watched ? 7.5 * root.unit : 0px);
                 height: 1.6 * root.unit;
                 background: transparent;
 

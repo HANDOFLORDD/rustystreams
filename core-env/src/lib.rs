@@ -2,13 +2,15 @@ use chrono::{DateTime, Utc};
 use futures::{FutureExt, future};
 use http::Request;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{
-    Arc, LazyLock, OnceLock, RwLock,
-    atomic::{AtomicBool, Ordering},
+    Arc, LazyLock, Mutex, OnceLock, RwLock,
+    atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc::{Receiver, SyncSender, TrySendError},
 };
+use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 use tokio::sync::{
     MappedMutexGuard as AsyncMappedMutexGuard, Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard,
@@ -23,6 +25,7 @@ use stremio_core::{
 mod http_cache;
 
 static HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+static LOOPBACK_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 static TOKIO_HANDLE: OnceLock<Handle> = OnceLock::new();
 #[cfg(feature = "in-process")]
 static IN_PROCESS_ROUTER: OnceLock<axum::Router> = OnceLock::new();
@@ -31,6 +34,135 @@ const SEQUENTIAL_QUEUE_CAPACITY: usize = 64;
 const SEQUENTIAL_WORKER_STACK_BYTES: usize = 512 * 1024;
 static SEQUENTIAL_EXECUTOR: OnceLock<SyncSender<SequentialFuture>> = OnceLock::new();
 static SEQUENTIAL_SATURATED: AtomicBool = AtomicBool::new(false);
+static LOCAL_SERVER_AVAILABLE: AtomicBool = AtomicBool::new(true);
+static LOOPBACK_CIRCUIT_GENERATION: AtomicU64 = AtomicU64::new(0);
+static LOOPBACK_CIRCUIT_FAILURES: LazyLock<Mutex<HashMap<String, Instant>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+const LOOPBACK_CIRCUIT_BREAK_DURATION: Duration = Duration::from_secs(3);
+const LOOPBACK_CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
+const LOOPBACK_REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// Updates whether the lazily-started local streaming server is currently
+/// available. The default is `true` so callers that never invoke this hook
+/// keep working. Marking the server available again also immediately clears
+/// any negative loopback circuit-breaker state.
+pub fn set_local_server_available(available: bool) {
+    LOCAL_SERVER_AVAILABLE.store(available, Ordering::Release);
+    if available {
+        LOOPBACK_CIRCUIT_GENERATION.fetch_add(1, Ordering::AcqRel);
+        LOOPBACK_CIRCUIT_FAILURES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+}
+
+fn default_http_headers() -> reqwest::header::HeaderMap {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        "Origin",
+        reqwest::header::HeaderValue::from_static("https://app.strem.io"),
+    );
+    headers.insert(
+        "Referer",
+        reqwest::header::HeaderValue::from_static("https://app.strem.io/"),
+    );
+    headers
+}
+
+fn http_client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Stremio/4.4.168 Chrome/110.0.0.0 Safari/537.36")
+        .default_headers(default_http_headers())
+        .tcp_nodelay(true)
+        .tcp_keepalive(Some(Duration::from_secs(15)))
+        .pool_max_idle_per_host(4)
+        // Cloudflare and residential NAT gateways often drop idle keep-alive
+        // sockets after 15-30s; expiring pooled sockets after 10s avoids
+        // reusing half-open connections that stall until the request timeout.
+        .pool_idle_timeout(Duration::from_secs(10))
+        .http2_keep_alive_interval(Some(Duration::from_secs(10)))
+        .http2_keep_alive_timeout(Duration::from_secs(5))
+        .http2_keep_alive_while_idle(false)
+}
+
+fn build_http_client(connect_timeout: Duration, request_timeout: Duration) -> reqwest::Client {
+    match http_client_builder()
+        .connect_timeout(connect_timeout)
+        .timeout(request_timeout)
+        .build()
+    {
+        Ok(client) => client,
+        Err(error) => {
+            tracing::error!(%error, "failed to build HTTP client; using default client");
+            reqwest::Client::new()
+        }
+    }
+}
+
+fn get_http_client() -> &'static reqwest::Client {
+    HTTP_CLIENT
+        .get_or_init(|| build_http_client(Duration::from_secs(3), Duration::from_secs(8)))
+}
+
+fn get_loopback_http_client() -> &'static reqwest::Client {
+    LOOPBACK_HTTP_CLIENT.get_or_init(|| {
+        build_http_client(LOOPBACK_CONNECT_TIMEOUT, LOOPBACK_REQUEST_TIMEOUT)
+    })
+}
+
+fn loopback_authority_key(uri: &http::Uri) -> Option<String> {
+    let host = uri.host()?;
+    let normalized = host.trim_matches(['[', ']']);
+    let is_loopback = host.eq_ignore_ascii_case("localhost")
+        || normalized
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback());
+    if !is_loopback {
+        return None;
+    }
+    let default_port = if uri.scheme_str() == Some("https") {
+        443
+    } else {
+        80
+    };
+    Some(format!(
+        "{}:{}",
+        host.to_ascii_lowercase(),
+        uri.port_u16().unwrap_or(default_port)
+    ))
+}
+
+fn loopback_circuit_open(authority: &str) -> bool {
+    let mut failures = LOOPBACK_CIRCUIT_FAILURES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(failed_at) = failures.get(authority).copied() else {
+        return false;
+    };
+    if failed_at.elapsed() < LOOPBACK_CIRCUIT_BREAK_DURATION {
+        return true;
+    }
+    failures.remove(authority);
+    false
+}
+
+fn record_loopback_failure(authority: &str, generation: u64) {
+    if LOOPBACK_CIRCUIT_GENERATION.load(Ordering::Acquire) != generation {
+        return;
+    }
+    let now = Instant::now();
+    let mut failures = LOOPBACK_CIRCUIT_FAILURES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if LOOPBACK_CIRCUIT_GENERATION.load(Ordering::Acquire) != generation {
+        return;
+    }
+    failures.retain(|_, failed_at| {
+        now.saturating_duration_since(*failed_at) < LOOPBACK_CIRCUIT_BREAK_DURATION
+    });
+    failures.insert(authority.to_owned(), now);
+}
 
 /// Registers the application runtime so core work can be scheduled safely from
 /// native callback threads such as the libmpv actor.
@@ -104,22 +236,6 @@ fn submit_sequential(
     }
 }
 
-fn get_http_client() -> &'static reqwest::Client {
-    HTTP_CLIENT.get_or_init(|| {
-        let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert("Origin", "https://app.strem.io".parse().unwrap());
-        headers.insert("Referer", "https://app.strem.io/".parse().unwrap());
-
-        reqwest::Client::builder()
-            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Stremio/4.4.168 Chrome/110.0.0.0 Safari/537.36")
-            .default_headers(headers)
-            .timeout(std::time::Duration::from_secs(15))
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .build()
-            .expect("Failed to build HTTP client")
-    })
-}
-
 pub(crate) fn sanitized_url_for_log(raw: &str) -> String {
     let Ok(parsed) = url::Url::parse(raw) else {
         return "<invalid-url>".to_owned();
@@ -161,6 +277,12 @@ impl DesktopEnv {
                 .oneshot(axum_req)
                 .await
                 .map_err(|e| EnvError::Fetch(e.to_string()))?;
+            let status = response.status();
+            if !status.is_success() {
+                return Err(EnvError::Fetch(http_cache::http_status_message(
+                    status.as_u16(),
+                )));
+            }
 
             // Extract the body
             let body_data = axum::body::to_bytes(response.into_body(), usize::MAX)
@@ -186,7 +308,27 @@ impl DesktopEnv {
         for<'de> OUT: Deserialize<'de> + Send + 'static,
     {
         let (parts, body) = request.into_parts();
-        let client = get_http_client();
+        let loopback_authority = loopback_authority_key(&parts.uri);
+        if let Some(authority) = loopback_authority.as_deref() {
+            if !LOCAL_SERVER_AVAILABLE.load(Ordering::Acquire) {
+                return Err(EnvError::Fetch(format!(
+                    "local server at {authority} is unavailable"
+                )));
+            }
+            if loopback_circuit_open(authority) {
+                return Err(EnvError::Fetch(format!(
+                    "local server at {authority} is temporarily unavailable after a recent connection refusal"
+                )));
+            }
+        }
+        let loopback_generation = loopback_authority
+            .as_ref()
+            .map(|_| LOOPBACK_CIRCUIT_GENERATION.load(Ordering::Acquire));
+        let client = if loopback_authority.is_some() {
+            get_loopback_http_client()
+        } else {
+            get_http_client()
+        };
         if let Some(cache_request) = http_cache::CacheRequest::classify(&parts) {
             return http_cache::fetch(cache_request, client.clone()).await;
         }
@@ -214,27 +356,49 @@ impl DesktopEnv {
         }
 
         let start = std::time::Instant::now();
-        let resp = req_builder.send().await.map_err(|error| {
-            let error = error.without_url();
-            tracing::error!(url = %log_url, error = %error, "Core API request failed");
-            EnvError::Fetch(error.to_string())
-        })?;
+        let resp = match req_builder.send().await {
+            Ok(resp) => resp,
+            Err(error) => {
+                if let (Some(authority), Some(generation)) =
+                    (loopback_authority.as_deref(), loopback_generation)
+                {
+                    record_loopback_failure(authority, generation);
+                }
+                let error = error.without_url();
+                tracing::error!(
+                    url = %log_url,
+                    is_timeout = error.is_timeout(),
+                    is_connect = error.is_connect(),
+                    error = %error,
+                    detail = ?error,
+                    "Core API request failed"
+                );
+                return Err(EnvError::Fetch(error.to_string()));
+            }
+        };
 
         let elapsed = start.elapsed().as_millis();
+        let status = resp.status();
         if elapsed > 300 {
             tracing::warn!(
                 url = %log_url,
-                status = %resp.status(),
+                %status,
                 elapsed_ms = elapsed,
                 "Core API request took longer than threshold"
             );
         } else {
             tracing::debug!(
                 url = %log_url,
-                status = %resp.status(),
+                %status,
                 elapsed_ms = elapsed,
                 "Core API request completed"
             );
+        }
+
+        if !status.is_success() {
+            return Err(EnvError::Fetch(http_cache::http_status_message(
+                status.as_u16(),
+            )));
         }
 
         let val: OUT = resp
@@ -527,8 +691,7 @@ impl Env for DesktopEnv {
         IN: Serialize + Send + 'static,
         for<'de> OUT: Deserialize<'de> + Send + 'static,
     {
-        let uri = request.uri().clone();
-        let is_local = uri.host() == Some("127.0.0.1") || uri.host() == Some("localhost");
+        let is_local = loopback_authority_key(request.uri()).is_some();
 
         if is_local && cfg!(feature = "in-process") {
             Self::fetch_in_process(request).boxed()
@@ -789,5 +952,112 @@ mod tests {
             sanitized_url_for_log("definitely not a URL"),
             "<invalid-url>"
         );
+    }
+
+    #[tokio::test]
+    async fn loopback_breaker_fails_fast_and_resets_on_local_server_available() {
+        use super::{DesktopEnv, set_local_server_available};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral port");
+        let address = listener.local_addr().expect("local address");
+        drop(listener);
+
+        set_local_server_available(true);
+        let url = format!("http://{address}/manifest.json");
+        let request = || {
+            http::Request::get(&url)
+                .body(())
+                .expect("valid test request")
+        };
+
+        let first: Result<serde_json::Value, _> =
+            DesktopEnv::fetch_http::<(), serde_json::Value>(request()).await;
+        assert!(first.is_err(), "closed loopback port must fail");
+
+        let start = std::time::Instant::now();
+        let second: Result<serde_json::Value, _> =
+            DesktopEnv::fetch_http::<(), serde_json::Value>(request()).await;
+        let elapsed = start.elapsed();
+        assert!(second.is_err(), "open circuit must still fail");
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "negative circuit breaker should fail fast, took {elapsed:?}"
+        );
+
+        set_local_server_available(true);
+        let listener = tokio::net::TcpListener::bind(address)
+            .await
+            .expect("rebind test port");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept request");
+            let mut buffer = [0_u8; 2048];
+            let _ = stream.read(&mut buffer).await;
+            let body = r#"{"id":"org.example.reset-test"}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream
+                .write_all(response.as_bytes())
+                .await
+                .expect("write response");
+        });
+
+        let third: serde_json::Value =
+            DesktopEnv::fetch_http::<(), serde_json::Value>(request())
+                .await
+                .expect("resetting the breaker permits a fresh request");
+        assert_eq!(
+            third.get("id").and_then(serde_json::Value::as_str),
+            Some("org.example.reset-test")
+        );
+        server.await.expect("server task");
+    }
+
+    #[tokio::test]
+    async fn non_success_http_status_is_reported_before_json_decoding() {
+        use super::DesktopEnv;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test server");
+        let address = listener.local_addr().expect("local address");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept request");
+            let mut buffer = [0_u8; 2048];
+            let _ = stream.read(&mut buffer).await;
+            let body = "<html>503 Service Unavailable</html>";
+            let response = format!(
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream
+                .write_all(response.as_bytes())
+                .await
+                .expect("write response");
+        });
+
+        let url = format!("http://{address}/manifest.json");
+        let result: Result<serde_json::Value, _> = DesktopEnv::fetch_http::<(), serde_json::Value>(
+            http::Request::get(&url)
+                .body(())
+                .expect("valid test request"),
+        )
+        .await;
+        let error = result.expect_err("non-success status must fail");
+        let message = error.to_string();
+        assert!(
+            message.contains("HTTP 503"),
+            "expected clear status error, got: {message}"
+        );
+        assert!(
+            !message.contains("expected value"),
+            "must not decode error HTML as JSON: {message}"
+        );
+        server.await.expect("server task");
     }
 }

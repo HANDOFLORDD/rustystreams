@@ -1,5 +1,7 @@
 use crate::models::{Fingerprint, SyncFingerprint};
-use crate::{AppModel, DetailsPresentation, EpisodeItem, MainWindow, NavigationController};
+use crate::{
+    AppModel, AppModelField, DetailsPresentation, EpisodeItem, MainWindow, NavigationController,
+};
 use core_env::DesktopEnv;
 use slint::ComponentHandle;
 use std::{
@@ -96,18 +98,97 @@ fn get_search_query() -> &'static Mutex<String> {
     EPISODE_SEARCH_QUERY.get_or_init(|| Mutex::new(String::new()))
 }
 
+pub(crate) fn find_ready_meta_item<'a>(
+    meta_details: &'a MetaDetails,
+    selected_id: &str,
+) -> Option<&'a MetaItem> {
+    meta_details
+        .meta_items
+        .iter()
+        .find_map(|resource| match &resource.content {
+            Some(Loadable::Ready(item)) if item.preview.id == selected_id => Some(item),
+            _ => None,
+        })
+        .or_else(|| {
+            meta_details
+                .meta_items
+                .iter()
+                .find_map(|resource| match &resource.content {
+                    Some(Loadable::Ready(item)) => Some(item),
+                    _ => None,
+                })
+        })
+}
+
+pub(crate) fn meta_details_is_loading(meta_details: &MetaDetails, selected_id: &str) -> bool {
+    if find_ready_meta_item(meta_details, selected_id).is_some() {
+        return false;
+    }
+    meta_details
+        .meta_items
+        .iter()
+        .any(|resource| matches!(resource.content, None | Some(Loadable::Loading)))
+}
+
+fn find_cached_preview(
+    model: &AppModel,
+    id: &str,
+) -> Option<(String, Option<url::Url>, String, String)> {
+    let from_preview = |item: &stremio_core::types::resource::MetaItemPreview| {
+        let year = item
+            .release_info
+            .clone()
+            .or_else(|| item.released.map(|date| date.format("%Y").to_string()))
+            .unwrap_or_default();
+        (
+            item.name.clone(),
+            item.poster.clone(),
+            year,
+            item.description.clone().unwrap_or_default(),
+        )
+    };
+    for page in &model.discover.catalog {
+        if let Some(Loadable::Ready(items)) = &page.content
+            && let Some(item) = items.iter().find(|item| item.id == id)
+        {
+            return Some(from_preview(item));
+        }
+    }
+    for catalog in &model.board.catalogs {
+        for page in catalog {
+            if let Some(Loadable::Ready(items)) = &page.content
+                && let Some(item) = items.iter().find(|item| item.id == id)
+            {
+                return Some(from_preview(item));
+            }
+        }
+    }
+    for catalog in &model.search.catalogs {
+        for page in catalog {
+            if let Some(Loadable::Ready(items)) = &page.content
+                && let Some(item) = items.iter().find(|item| item.id == id)
+            {
+                return Some(from_preview(item));
+            }
+        }
+    }
+    model.ctx.library.items.get(id).map(|item| {
+        (
+            item.name.clone(),
+            item.poster.clone(),
+            String::new(),
+            String::new(),
+        )
+    })
+}
+
 fn selected_details_are_ready(model: &AppModel, id: &str) -> bool {
     model
         .meta_details
         .selected
         .as_ref()
         .is_some_and(|selected| selected.meta_path.id == id)
-        && model.meta_details.meta_items.iter().any(|resource| {
-            matches!(
-                &resource.content,
-                Some(Loadable::Ready(item)) if item.preview.id == id
-            )
-        })
+        && find_ready_meta_item(&model.meta_details, id).is_some()
 }
 
 /// Opens the full details route and immediately reprojects a matching cached
@@ -131,27 +212,71 @@ pub fn open_details_route(
         },
     );
 
-    let ready = rt.model().ok().is_some_and(|model| {
-        if !selected_details_are_ready(&model, id) {
-            return false;
-        }
-        let is_in_library = model
-            .ctx
-            .library
-            .items
-            .get(id)
-            .is_some_and(|item| !item.removed);
-        sync(
-            ui,
-            &model.meta_details,
-            is_in_library,
-            &ui.as_weak(),
-            rt,
-            navigation,
-        );
-        true
-    });
-    ui.set_details_loading(!ready);
+    let (ready, still_loading) = rt
+        .model()
+        .ok()
+        .map(|model| {
+            if selected_details_are_ready(&model, id) {
+                let is_in_library = model
+                    .ctx
+                    .library
+                    .items
+                    .get(id)
+                    .is_some_and(|item| !item.removed);
+                sync(
+                    ui,
+                    &model.meta_details,
+                    is_in_library,
+                    &ui.as_weak(),
+                    rt,
+                    navigation,
+                );
+                return (true, false);
+            }
+            // Pre-populate immediately from any loaded catalog/library entry so
+            // the Details route never looks blank or flashes the previous title.
+            let ui_weak = ui.as_weak();
+            if let Some((name, poster, year, description)) = find_cached_preview(&model, id) {
+                ui.set_detail_title(name.into());
+                ui.set_detail_year(year.into());
+                ui.set_detail_description(description.into());
+                ui.set_detail_poster_url(
+                    poster
+                        .as_ref()
+                        .map(url::Url::as_str)
+                        .unwrap_or_default()
+                        .into(),
+                );
+                ui.set_detail_poster(crate::image_cache::get_poster_image(&poster, &ui_weak));
+            } else {
+                ui.set_detail_title("".into());
+                ui.set_detail_year("".into());
+                ui.set_detail_description("".into());
+                ui.set_detail_poster_url("".into());
+                ui.set_detail_poster(slint::Image::default());
+            }
+            ui.set_detail_runtime("".into());
+            ui.set_detail_rating("".into());
+            ui.set_detail_logo_url("".into());
+            ui.set_detail_logo(slint::Image::default());
+            ui.set_detail_background_url("".into());
+            ui.set_detail_background(slint::Image::default());
+            ui.set_detail_genres(slint::ModelRc::default());
+            ui.set_detail_cast(slint::ModelRc::default());
+            ui.set_detail_directors(slint::ModelRc::default());
+            ui.set_stream_links(slint::ModelRc::default());
+            ui.set_detail_stream_providers(slint::ModelRc::default());
+            ui.set_detail_stream_loading_count(0);
+            let same_selected = model
+                .meta_details
+                .selected
+                .as_ref()
+                .is_some_and(|selected| selected.meta_path.id == id);
+            let loading = !same_selected || meta_details_is_loading(&model.meta_details, id);
+            (false, loading)
+        })
+        .unwrap_or((false, true));
+    ui.set_details_loading(!ready && still_loading);
 }
 
 pub fn load_meta_details_for_video(
@@ -181,7 +306,7 @@ pub fn load_meta_details_for_video(
     };
 
     rt.dispatch(RuntimeAction {
-        field: None,
+        field: Some(AppModelField::MetaDetails),
         action: Action::Load(ActionLoad::MetaDetails(details_selection(
             meta_path, video_id,
         ))),
@@ -743,7 +868,7 @@ fn reload_stream_for_video(rt: &Arc<Runtime<DesktopEnv, AppModel>>, video_id: St
 
     if let Some(meta_path) = meta_path {
         rt.dispatch(RuntimeAction {
-            field: None,
+            field: Some(AppModelField::MetaDetails),
             action: Action::Load(ActionLoad::MetaDetails(details_selection(
                 meta_path,
                 Some(video_id),
@@ -1028,15 +1153,20 @@ pub fn sync(
     };
 
     let _span = tracing::info_span!("extract_meta_resource").entered();
-    let Some(meta_item) =
-        meta_details
-            .meta_items
-            .iter()
-            .find_map(|resource| match &resource.content {
-                Some(Loadable::Ready(item)) if item.preview.id == selected_id => Some(item),
-                _ => None,
-            })
-    else {
+    let Some(meta_item) = find_ready_meta_item(meta_details, selected_id) else {
+        drop(_span);
+        let still_loading = meta_details_is_loading(meta_details, selected_id);
+        ui.set_details_loading(still_loading);
+        if !still_loading && presentation == DetailsPresentation::Full {
+            if ui.get_detail_title().is_empty() {
+                ui.set_detail_title(selected_id.into());
+            }
+            if ui.get_detail_description().is_empty() {
+                ui.set_detail_description(
+                    "Metadata could not be loaded from your installed addons.".into(),
+                );
+            }
+        }
         return;
     };
     let detail_title = meta_item.preview.name.as_str();
@@ -1472,5 +1602,117 @@ mod tests {
         assert_eq!(adjacent_series_season(&seasons, 3, 1), 0);
         assert_eq!(adjacent_series_season(&seasons, 0, 1), 0);
         assert_eq!(adjacent_series_season(&seasons, 1, -1), 1);
+    }
+
+    fn meta_resource(
+        id: &str,
+        content: Option<Loadable<MetaItem, stremio_core::models::common::ResourceError>>,
+    ) -> stremio_core::models::common::ResourceLoadable<MetaItem> {
+        stremio_core::models::common::ResourceLoadable {
+            request: stremio_core::types::addon::ResourceRequest {
+                base: url::Url::parse("https://example.com/manifest.json").expect("valid URL"),
+                path: ResourcePath {
+                    resource: "meta".to_owned(),
+                    r#type: "movie".to_owned(),
+                    id: id.to_owned(),
+                    extra: Vec::new(),
+                },
+            },
+            content,
+        }
+    }
+
+    fn ready_meta(id: &str, name: &str) -> MetaItem {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "type": "movie",
+            "name": name
+        }))
+        .expect("valid meta item")
+    }
+
+    #[test]
+    fn find_ready_meta_item_falls_back_when_preview_id_differs() {
+        let details = MetaDetails {
+            meta_items: vec![
+                meta_resource(
+                    "addon:123",
+                    Some(Loadable::Ready(ready_meta("tt0133093", "The Matrix"))),
+                ),
+                meta_resource(
+                    "addon:123",
+                    Some(Loadable::Ready(ready_meta("addon:123", "Exact Match"))),
+                ),
+            ],
+            ..MetaDetails::default()
+        };
+
+        assert_eq!(
+            find_ready_meta_item(&details, "addon:123").map(|m| m.preview.name.as_str()),
+            Some("Exact Match")
+        );
+        assert_eq!(
+            find_ready_meta_item(&details, "different:id").map(|m| m.preview.name.as_str()),
+            Some("The Matrix")
+        );
+    }
+
+    #[test]
+    fn meta_details_is_loading_clears_when_all_resources_settle_or_error() {
+        use stremio_core::models::common::ResourceError;
+
+        let mut details = MetaDetails::default();
+        assert!(!meta_details_is_loading(&details, "tt1"));
+
+        details.meta_items = vec![meta_resource("tt1", Some(Loadable::Loading))];
+        assert!(meta_details_is_loading(&details, "tt1"));
+
+        details.meta_items = vec![meta_resource("tt1", None)];
+        assert!(meta_details_is_loading(&details, "tt1"));
+
+        details.meta_items = vec![
+            meta_resource("tt1", Some(Loadable::Err(ResourceError::EmptyContent))),
+            meta_resource(
+                "tt1",
+                Some(Loadable::Err(ResourceError::UnexpectedResponse(
+                    "timeout".to_owned(),
+                ))),
+            ),
+        ];
+        assert!(!meta_details_is_loading(&details, "tt1"));
+
+        details.meta_items = vec![
+            meta_resource("tt1", Some(Loadable::Loading)),
+            meta_resource("tt1", Some(Loadable::Ready(ready_meta("tt_alt", "Ready")))),
+        ];
+        assert!(!meta_details_is_loading(&details, "tt1"));
+    }
+
+    #[test]
+    fn projection_fingerprint_changes_across_loading_error_and_ready_states() {
+        use stremio_core::models::common::ResourceError;
+
+        let mut details = MetaDetails {
+            selected: Some(details_selection(meta_path(), None)),
+            meta_items: vec![meta_resource("series-id", Some(Loadable::Loading))],
+            ..MetaDetails::default()
+        };
+        let loading_fp = projection_fingerprint(&details, false, DetailsPresentation::Full);
+
+        details.meta_items = vec![meta_resource(
+            "series-id",
+            Some(Loadable::Err(ResourceError::EmptyContent)),
+        )];
+        let err_fp = projection_fingerprint(&details, false, DetailsPresentation::Full);
+
+        details.meta_items = vec![meta_resource(
+            "series-id",
+            Some(Loadable::Ready(ready_meta("series-id", "Show"))),
+        )];
+        let ready_fp = projection_fingerprint(&details, false, DetailsPresentation::Full);
+
+        assert_ne!(loading_fp, err_fp);
+        assert_ne!(err_fp, ready_fp);
+        assert_ne!(loading_fp, ready_fp);
     }
 }

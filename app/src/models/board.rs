@@ -4,20 +4,25 @@ use crate::models::{
     library_details_video_id, project_catalog_section, queue_visible_catalog,
     spawn_catalog_visibility_loader, sync_fingerprint_changed,
 };
-use crate::{AppModel, MainWindow, NavigationController};
+use crate::{AppModel, AppModelField, MainWindow, NavigationController};
 use crate::{BoardSection, MediaCardItem};
 use core_env::DesktopEnv;
 use slint::{ComponentHandle, Model};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
-static SECTION_FINGERPRINTS: OnceLock<Mutex<Vec<SyncFingerprint>>> = OnceLock::new();
+static SECTION_FINGERPRINTS: OnceLock<Mutex<Vec<Option<SyncFingerprint>>>> = OnceLock::new();
+static LAST_PROACTIVE_LOAD: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+const PROACTIVE_LOAD_COOLDOWN: Duration = Duration::from_millis(1_500);
+const PROACTIVE_LOAD_WINDOW: usize = 6;
+const INITIAL_BOARD_LOAD_RANGE: std::ops::Range<usize> = 0..6;
 use stremio_core::{
     models::{
         catalogs_with_extra::CatalogsWithExtra, continue_watching_preview::ContinueWatchingPreview,
     },
     runtime::{
         Runtime, RuntimeAction,
-        msg::{Action, ActionCtx, ActionLoad},
+        msg::{Action, ActionCatalogsWithExtra, ActionCtx, ActionLoad},
     },
     types::addon::Descriptor,
     types::streams::StreamsItemKey,
@@ -25,6 +30,49 @@ use stremio_core::{
 use url::Url;
 
 static LAST_SYNC_STATE: OnceLock<Mutex<Option<SyncFingerprint>>> = OnceLock::new();
+
+/// Resets both the whole-board projection cache and the in-place per-section
+/// fingerprints so the next sync writes every row from scratch.
+pub fn clear_sync_state() {
+    crate::models::clear_sync_fingerprint(&LAST_SYNC_STATE);
+    if let Some(cache) = SECTION_FINGERPRINTS.get() {
+        cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+    }
+    if let Some(cache) = LAST_PROACTIVE_LOAD.get() {
+        *cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+}
+
+fn proactive_load_allowed() -> bool {
+    let now = Instant::now();
+    let cache = LAST_PROACTIVE_LOAD.get_or_init(|| Mutex::new(None));
+    let mut previous = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let allowed = previous.is_none_or(|previous| now.duration_since(previous) >= PROACTIVE_LOAD_COOLDOWN);
+    if allowed {
+        *previous = Some(now);
+    }
+    allowed
+}
+
+fn needs_proactive_board_load(board: &CatalogsWithExtra) -> bool {
+    board.selected.is_some()
+        && board
+            .catalogs
+            .iter()
+            .take(PROACTIVE_LOAD_WINDOW.min(board.catalogs.len()))
+            .any(|catalog| {
+                catalog
+                    .first()
+                    .is_some_and(|page| page.content.is_none())
+            })
+}
 
 pub fn setup(
     ui: &MainWindow,
@@ -100,7 +148,7 @@ pub fn setup(
                 return;
             };
             runtime.dispatch(RuntimeAction {
-                field: None,
+                field: Some(AppModelField::Discover),
                 action: Action::Load(ActionLoad::CatalogWithFilters(Some(
                     stremio_core::models::catalog_with_filters::Selected { request },
                 ))),
@@ -238,6 +286,20 @@ pub fn sync(
     _ui_weak: &slint::Weak<MainWindow>,
     runtime: &Arc<Runtime<DesktopEnv, AppModel>>,
 ) {
+    // A Slint ListView delegate's `init` callback can run before the Board
+    // selection exists (or row recycling can skip it), which would leave
+    // CatalogsWithExtra entries with `content: None` and no pending request.
+    // Proactively request the visible window; the cooldown prevents a loop if
+    // a request fails to load any of these entries.
+    if needs_proactive_board_load(board) && proactive_load_allowed() {
+        tracing::debug!("board rows still unloaded; dispatching proactive LoadRange");
+        runtime.dispatch(RuntimeAction {
+            field: Some(AppModelField::Board),
+            action: Action::CatalogsWithExtra(ActionCatalogsWithExtra::LoadRange(
+                INITIAL_BOARD_LOAD_RANGE,
+            )),
+        });
+    }
     if let Ok(model) = runtime.model() {
         // The embedded stream-server is lazy: in "On demand" mode it is
         // normally stopped while browsing, and in "Direct only" mode it is
@@ -413,21 +475,18 @@ pub fn sync(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if existing.row_count() == board_sections.len() {
+        cached_fps.resize(board_sections.len(), None);
         for (index, section) in board_sections.into_iter().enumerate() {
             let fp = section_data_fingerprint(&section);
-            if cached_fps.get(index) != Some(&fp) {
+            if cached_fps[index] != Some(fp) {
                 existing.set_row_data(index, section);
-                if index < cached_fps.len() {
-                    cached_fps[index] = fp;
-                } else {
-                    cached_fps.push(fp);
-                }
+                cached_fps[index] = Some(fp);
             }
         }
     } else {
         *cached_fps = board_sections
             .iter()
-            .map(section_data_fingerprint)
+            .map(|section| Some(section_data_fingerprint(section)))
             .collect();
         let sections_model = slint::VecModel::from(board_sections);
         ui.set_board_sections(slint::ModelRc::new(sections_model));
@@ -437,6 +496,10 @@ pub fn sync(
 fn section_data_fingerprint(section: &BoardSection) -> SyncFingerprint {
     let mut fp = Fingerprint::new();
     fp.str(section.title.as_str());
+    fp.str(section.r_type.as_str());
+    fp.str(section.catalog_id.as_str());
+    fp.str(section.addon_base.as_str());
+    fp.u64(section.catalog_index as u64);
     fp.bool(section.loading);
     fp.str(section.error_message.as_str());
     fp.bool(section.is_continue_watching);
@@ -457,4 +520,96 @@ fn section_data_fingerprint(section: &BoardSection) -> SyncFingerprint {
         }
     }
     fp.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn card(id: &str) -> MediaCardItem {
+        MediaCardItem {
+            id: id.into(),
+            media_type: "movie".into(),
+            video_id: "".into(),
+            title: id.into(),
+            poster_url: "".into(),
+            poster: slint::Image::default(),
+            description: "".into(),
+            show_checkmark: false,
+            show_progress: false,
+            progress_value: 0.0,
+            new_videos: 0,
+            can_play: false,
+        }
+    }
+
+    fn section(catalog_index: i32, loading: bool, cards: Vec<MediaCardItem>) -> BoardSection {
+        BoardSection {
+            title: "Popular – Movie".into(),
+            r_type: "movie".into(),
+            catalog_id: "popular".into(),
+            addon_base: "https://example.com/manifest.json".into(),
+            catalog_index,
+            loading,
+            error_message: "".into(),
+            items: slint::ModelRc::new(slint::VecModel::from(cards)),
+            is_continue_watching: false,
+            poster_shape: "poster".into(),
+        }
+    }
+
+    #[test]
+    fn section_fingerprint_tracks_catalog_index_loading_and_items() {
+        let base = section(0, false, vec![card("tt1")]);
+        let shifted = section(1, false, vec![card("tt1")]);
+        let loading = section(0, true, vec![card("tt1")]);
+        let changed_items = section(0, false, vec![card("tt2")]);
+
+        let base_fp = section_data_fingerprint(&base);
+        assert_ne!(base_fp, section_data_fingerprint(&shifted));
+        assert_ne!(base_fp, section_data_fingerprint(&loading));
+        assert_ne!(base_fp, section_data_fingerprint(&changed_items));
+    }
+
+    #[test]
+    fn clear_sync_state_resets_global_and_section_fingerprints() {
+        assert!(sync_fingerprint_changed(&LAST_SYNC_STATE, [7_u8; 32]));
+        SECTION_FINGERPRINTS
+            .get_or_init(|| Mutex::new(Vec::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(Some([9_u8; 32]));
+        *LAST_PROACTIVE_LOAD
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Instant::now());
+
+        clear_sync_state();
+
+        assert!(
+            LAST_SYNC_STATE
+                .get()
+                .expect("sync state initialized")
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_none()
+        );
+        assert!(
+            SECTION_FINGERPRINTS
+                .get()
+                .expect("section fingerprints initialized")
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty()
+        );
+        assert!(
+            LAST_PROACTIVE_LOAD
+                .get()
+                .expect("proactive load cooldown initialized")
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_none()
+        );
+        assert!(sync_fingerprint_changed(&LAST_SYNC_STATE, [7_u8; 32]));
+    }
 }

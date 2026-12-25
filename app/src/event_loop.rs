@@ -93,6 +93,9 @@ pub(crate) fn project_stream_selection_views(
     }
 }
 
+const MAX_DEBRID_ANNOTATION_CANDIDATES: usize = 20;
+const DEBRID_AVAILABILITY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
+
 fn schedule_debrid_annotations(
     runtime: Arc<Runtime<DesktopEnv, AppModel>>,
     playback_selections: Arc<PlaybackSelections>,
@@ -114,31 +117,33 @@ fn schedule_debrid_annotations(
         if providers.is_empty() {
             return;
         }
-        let checks = candidates.into_iter().map(|(selection_id, hash)| {
-            let providers = providers.clone();
-            async move {
-                let results = futures::future::join_all(
-                    providers
-                        .iter()
-                        .map(|provider| provider.availability(&hash)),
-                )
-                .await;
-                let available = if results
-                    .iter()
-                    .any(|result| matches!(result, Ok(debrid::DebridAvailability::Cached)))
-                {
-                    Some(stream_ranking::DebridAvailability::Cached)
-                } else if results
-                    .iter()
-                    .any(|result| matches!(result, Ok(debrid::DebridAvailability::Uncached)))
-                {
-                    Some(stream_ranking::DebridAvailability::Uncached)
-                } else {
-                    None
-                };
-                available.map(|available| (selection_id, available))
-            }
-        });
+        let checks = candidates
+            .into_iter()
+            .take(MAX_DEBRID_ANNOTATION_CANDIDATES)
+            .map(|(selection_id, hash)| {
+                let providers = providers.clone();
+                async move {
+                    let results = futures::future::join_all(providers.iter().map(|provider| {
+                        tokio::time::timeout(
+                            DEBRID_AVAILABILITY_TIMEOUT,
+                            provider.availability(&hash),
+                        )
+                    }))
+                    .await;
+                    let available = if results.iter().any(|result| {
+                        matches!(result, Ok(Ok(debrid::DebridAvailability::Cached)))
+                    }) {
+                        Some(stream_ranking::DebridAvailability::Cached)
+                    } else if results.iter().any(|result| {
+                        matches!(result, Ok(Ok(debrid::DebridAvailability::Uncached)))
+                    }) {
+                        Some(stream_ranking::DebridAvailability::Uncached)
+                    } else {
+                        None
+                    };
+                    available.map(|available| (selection_id, available))
+                }
+            });
         let availability = futures::future::join_all(checks)
             .await
             .into_iter()
@@ -148,7 +153,9 @@ fn schedule_debrid_annotations(
             return;
         }
         let views = {
-            let model = runtime.model().expect("model read failed");
+            let Ok(model) = runtime.model() else {
+                return;
+            };
             playback_selections.rebuild(&model.meta_details, &model.ctx.profile.addons)
         };
         let _ = slint::invoke_from_event_loop(move || {
@@ -295,9 +302,12 @@ pub fn start_event_loop(
         let mut last_profile_addons_fingerprint = None;
         let mut last_auth_projection: Option<(String, Option<String>)> = None;
         let mut last_calendar_fingerprint = None;
+        let mut last_details_projection_key: Option<(u64, String, crate::DetailsPresentation)> =
+            None;
         let mut last_details_projection_fingerprint = None;
         let last_stream_fingerprint = Arc::new(std::sync::Mutex::new(None));
-        let last_details_id = Arc::new(std::sync::Mutex::new(None));
+        let last_details_id: Arc<std::sync::Mutex<Option<(u64, String)>>> =
+            Arc::new(std::sync::Mutex::new(None));
         while let Some(event) = rx.next().await {
             match event {
                 RuntimeEvent::NewState(mut fields, ..) => {
@@ -352,7 +362,8 @@ pub fn start_event_loop(
                     }
                     let ui_weak_clone = ui_weak.clone();
 
-                    let active_tab = navigation.active_tab_index();
+                    let nav_snapshot = navigation.snapshot();
+                    let active_tab = nav_snapshot.active_tab_index();
                     let profile_sync_needed = first_render || fields.contains(&AppModelField::Ctx);
                     let profile_catalogs_changed = if profile_sync_needed {
                         let fingerprint =
@@ -456,6 +467,14 @@ pub fn start_event_loop(
                     let details_route_id = details_route
                         .as_ref()
                         .map(|(media_id, _presentation)| media_id.clone());
+                    let current_details_key = details_route.as_ref().map(|(media_id, presentation)| {
+                        (nav_snapshot.revision, media_id.clone(), *presentation)
+                    });
+                    if current_details_key != last_details_projection_key {
+                        last_details_projection_key = current_details_key;
+                        last_details_projection_fingerprint = None;
+                    }
+                    let details_route_revision = nav_snapshot.revision;
                     let (details_is_in_library, details_is_watched, details_notifications_enabled) =
                         details_route_id
                             .as_deref()
@@ -666,7 +685,7 @@ pub fn start_event_loop(
                                 .streams
                                 .iter()
                                 .filter(|resource| {
-                                    matches!(resource.content, Some(Loadable::Loading))
+                                    matches!(resource.content, None | Some(Loadable::Loading))
                                 })
                                 .count(),
                         )
@@ -694,8 +713,9 @@ pub fn start_event_loop(
                     drop(_clone_span);
                     // Drop the model guard before invoking event loop
                     drop(model);
-                    let calendar_refresh_started = calendar_context_refresh_needed
-                        && models::calendar::ensure_loaded(&runtime);
+                    if calendar_context_refresh_needed {
+                        models::calendar::ensure_loaded(&runtime);
+                    }
                     if let (Some(playback), Some((player, streams, addon_names))) =
                         (&native_playback_bridge, player_cloned.as_ref())
                         && navigation.is_player_visible()
@@ -850,10 +870,13 @@ pub fn start_event_loop(
                                 ui.set_detail_trailer_selection_id(
                                     trailer_selection_id.as_deref().unwrap_or_default().into(),
                                 );
+                                let stream_route_key = details_route_id
+                                    .as_ref()
+                                    .map(|id| (details_route_revision, id.clone()));
                                 if let Ok(mut last_id_guard) = last_details_id_clone.lock()
-                                    && *last_id_guard != details_route_id
+                                    && *last_id_guard != stream_route_key
                                 {
-                                    *last_id_guard = details_route_id.clone();
+                                    *last_id_guard = stream_route_key;
                                     if let Ok(mut fingerprint) =
                                         last_stream_fingerprint_clone.lock()
                                     {
@@ -1013,12 +1036,11 @@ pub fn start_event_loop(
                                 );
                             }
 
-                            if calendar_refresh_started
-                                && navigation_for_sync.active_tab_index() == 5
-                            {
-                                ui.set_calendar_loading(true);
-                            }
-
+                            // `calendar::sync` already set calendar-loading from
+                            // the authoritative core state above. Never force it
+                            // back to `true` after sync, or a calendar whose
+                            // metadata request resolves without emitting another
+                            // projection update stays on the skeleton forever.
                             if details_sync_needed
                                 && details_patch_allowed
                                 && let Some(det) = &meta_details_cloned

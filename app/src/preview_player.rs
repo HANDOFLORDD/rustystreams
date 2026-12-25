@@ -123,10 +123,10 @@ impl PreviewPlayer {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
         *lock_controller(&self.shared.controller) = None;
-        if let Some(runtime) = runtime {
-            if let Err(error) = runtime.shutdown() {
-                tracing::debug!(%error, "hover preview worker did not stop cleanly");
-            }
+        if let Some(runtime) = runtime
+            && let Err(error) = runtime.shutdown()
+        {
+            tracing::debug!(%error, "hover preview worker did not stop cleanly");
         }
         lock_state(&self.shared.state).worker_ready = false;
     }
@@ -175,10 +175,12 @@ impl PreviewPlayer {
         }
         let enabled = lock_state(&self.shared.state).enabled;
         let mut decoder_error = None;
-        if enabled && trailer.stream_url.is_some() && self.controller().is_none() {
-            if let Err(error) = self.ensure_runtime() {
-                decoder_error = Some(error);
-            }
+        if enabled
+            && trailer.stream_url.is_some()
+            && self.controller().is_none()
+            && let Err(error) = self.ensure_runtime()
+        {
+            decoder_error = Some(error);
         }
         let (source, projection) = {
             let mut state = lock_state(&self.shared.state);

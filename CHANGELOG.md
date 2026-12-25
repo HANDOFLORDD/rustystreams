@@ -2,6 +2,16 @@
 
 This file records notable changes to RustyStreams (and retains the upstream Stremio Native history below for GPL-3.0 transparency).
 
+## RustyStreams 1.0.7 - 2026-12-25
+
+### Catalog, Playback & Reliability Overhaul
+
+- **Instant Board, Discover & Calendar loading:** Fixed stale catalog caching, empty Discover/Calendar views, and filter-switching races across Cinemeta, IMDB, Featured, and community addon catalogs, with in-page error recovery and one-click Retry buttons.
+- **Unlocked upcoming / early-release episodes:** Episodes with future Cinemeta air dates (such as early Real-Debrid / addon releases) are now clickable right into their stream list while retaining their subtle `Upcoming` indicator badge.
+- **Faster playback startup & smoother MPV lifecycle:** Reduced time-to-first-frame on TV shows and movies, hardened MPV render/actor shutdown and stream switching, and eliminated stale-request contention across Details and Player transitions.
+- **Zero-timeout relaunch & clean shutdown:** Aborted the single-instance TCP listener immediately when the UI event loop exits, detached lingering background HTTP tasks cleanly on shutdown, and updated instance-forwarding error messages to RustyStreams.
+- **CLI flags & verified provenance:** Added instant `--help` and `--version` CLI flags (zero network/GUI/filesystem side effects), standardized `LICENSE` to verbatim FSF GPL-3.0-only text for GitHub/Rustyard SPDX detection, and added GitHub Actions build provenance attestation.
+
 ## RustyStreams 1.0.6 - 2026-12-24
 
 ### Initial Public Release

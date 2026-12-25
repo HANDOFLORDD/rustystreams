@@ -77,6 +77,7 @@ pub fn setup_ui_callbacks(
     });
 
     // Play stream action
+    const EXPLICIT_RESOLVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12);
     let play_request_generation = Arc::new(std::sync::atomic::AtomicU64::new(0));
     ui.on_play_stream({
         let ui_weak = ui_weak.clone();
@@ -86,11 +87,11 @@ pub fn setup_ui_callbacks(
         let navigation = navigation.clone();
         let play_request_generation = play_request_generation.clone();
         move |selection_id| {
+            let click_started_at = std::time::Instant::now();
             let switching_in_player = navigation.is_player_visible();
             let request_gen = play_request_generation
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
                 + 1;
-            let route_revision = navigation.snapshot().revision;
             tracing::info!(
                 selection_id = %selection_id,
                 native_playback_available = native_playback_bridge.is_some(),
@@ -107,109 +108,129 @@ pub fn setup_ui_callbacks(
                 return;
             };
 
-            if let Some(bridge) = native_playback_bridge.as_ref() {
-                if switching_in_player {
-                    bridge.prepare_stream_switch();
-                } else if let Some(ui) = ui_weak.upgrade() {
-                    // Kick off D3D11 + libmpv initialization in parallel with
-                    // Debrid unrestriction so first frame arrives in milliseconds.
-                    bridge.prewarm_for_playback(&ui);
+            // Open the Player UI and pre-warm D3D11 + libmpv IMMEDIATELY on click
+            // so the user gets instant visual feedback while Debrid/URL resolution
+            // runs in parallel off the UI thread.
+            if let Some(ui) = ui_weak.upgrade() {
+                let detail_title = ui.get_detail_title().to_string();
+                let is_series = ui.get_detail_is_series();
+                let player_title = if is_series {
+                    let active_ep = ui.get_detail_active_episode_idx();
+                    let episodes = ui.get_detail_episodes();
+                    if let Some(ep) = episodes.iter().nth(active_ep as usize) {
+                        let ep_title = ep.title.to_string();
+                        let season = ui.get_detail_active_season();
+                        let ep_num = ep.episode_num;
+                        if !ep_title.is_empty() && ep_title != detail_title {
+                            if ep_num > 0 && season > 0 {
+                                format!("{detail_title} - {ep_title} ({season}x{ep_num})")
+                            } else {
+                                format!("{detail_title} - {ep_title}")
+                            }
+                        } else if ep_num > 0 && season > 0 {
+                            format!("{detail_title} ({season}x{ep_num})")
+                        } else {
+                            detail_title.clone()
+                        }
+                    } else {
+                        detail_title.clone()
+                    }
+                } else {
+                    detail_title.clone()
+                };
+
+                ui.set_player_title(player_title.into());
+                ui.set_player_stream_name(stream_name.into());
+                ui.set_player_poster_image(ui.get_detail_poster());
+                ui.set_player_video_frame(slint::Image::default());
+                ui.set_player_has_video_frame(false);
+                ui.set_player_error("".into());
+                ui.set_player_loading(true);
+                ui.set_player_buffering(false);
+                ui.set_player_buffering_percent(0.0);
+                ui.set_player_progress(0.0);
+                ui.set_player_elapsed_time_str("00:00".into());
+                ui.set_player_total_time_str("00:00".into());
+                ui.set_player_duration_seconds(0.0);
+                ui.set_player_buffered_percent(0.0);
+                ui.set_player_show_skip_button(false);
+                ui.set_player_controls_visible(true);
+                ui.set_player_is_series(is_series);
+                if is_series {
+                    ui.set_player_seasons(ui.get_detail_seasons());
+                    ui.set_player_active_season(ui.get_detail_active_season());
+                    ui.set_player_episodes(ui.get_detail_episodes());
+                    ui.set_player_active_episode_idx(ui.get_detail_active_episode_idx());
+                    ui.set_player_active_video_id(
+                        selected
+                            .stream_request
+                            .as_ref()
+                            .map(|request| request.path.id.as_str())
+                            .unwrap_or_default()
+                            .into(),
+                    );
+                } else {
+                    ui.set_player_seasons(Default::default());
+                    ui.set_player_episodes(Default::default());
+                    ui.set_player_active_video_id("".into());
+                    ui.set_player_active_episode_idx(0);
                 }
+                ui.set_player_has_next_episode(false);
+                ui.invoke_close_player_menus();
+                ui.invoke_focus_app_shortcuts();
+                if !switching_in_player {
+                    navigation.dispatch_and_project(&ui, NavigationIntent::OpenPlayer);
+                }
+                if let Some(bridge) = native_playback_bridge.as_ref() {
+                    if switching_in_player {
+                        bridge.prepare_stream_switch();
+                    } else {
+                        bridge.prewarm_for_playback(&ui);
+                    }
+                }
+            } else if let Some(bridge) = native_playback_bridge.as_ref()
+                && switching_in_player
+            {
+                bridge.prepare_stream_switch();
             }
 
-            let ui_weak = ui_weak.clone();
+            let opened_revision = navigation.snapshot().revision;
+            let fallback_selected = selected.clone();
             let runtime = runtime.clone();
             let navigation = navigation.clone();
             let play_request_generation = play_request_generation.clone();
             tokio::spawn(async move {
                 // Debrid unrestriction only happens after this explicit click.
-                // Any provider failure leaves the original source untouched.
-                let selected = crate::integrations::resolve_explicit_selection(selected).await;
+                // Any provider failure or timeout falls back to the original source.
+                let selected = match tokio::time::timeout(
+                    EXPLICIT_RESOLVE_TIMEOUT,
+                    crate::integrations::resolve_explicit_selection(selected),
+                )
+                .await
+                {
+                    Ok(resolved) => resolved,
+                    Err(_) => {
+                        tracing::warn!(
+                            timeout_secs = EXPLICIT_RESOLVE_TIMEOUT.as_secs(),
+                            "explicit stream resolution timed out; falling back to original stream"
+                        );
+                        fallback_selected
+                    }
+                };
                 if play_request_generation.load(std::sync::atomic::Ordering::Acquire) != request_gen
-                    || (!switching_in_player && navigation.snapshot().revision != route_revision)
+                    || !navigation.is_player_visible()
+                    || navigation.snapshot().revision != opened_revision
                 {
                     tracing::debug!(request_gen, "ignoring superseded playback selection");
                     return;
                 }
-                let _ = slint::invoke_from_event_loop(move || {
-                    if play_request_generation.load(std::sync::atomic::Ordering::Acquire)
-                        != request_gen
-                    {
-                        return;
-                    }
-                    if let Some(ui) = ui_weak.upgrade() {
-                        let detail_title = ui.get_detail_title().to_string();
-                        let is_series = ui.get_detail_is_series();
-                        let player_title = if is_series {
-                            let active_ep = ui.get_detail_active_episode_idx();
-                            let episodes = ui.get_detail_episodes();
-                            if let Some(ep) = episodes.iter().nth(active_ep as usize) {
-                                let ep_title = ep.title.to_string();
-                                let season = ui.get_detail_active_season();
-                                let ep_num = ep.episode_num;
-                                if !ep_title.is_empty() && ep_title != detail_title {
-                                    if ep_num > 0 && season > 0 {
-                                        format!("{detail_title} - {ep_title} ({season}x{ep_num})")
-                                    } else {
-                                        format!("{detail_title} - {ep_title}")
-                                    }
-                                } else if ep_num > 0 && season > 0 {
-                                    format!("{detail_title} ({season}x{ep_num})")
-                                } else {
-                                    detail_title.clone()
-                                }
-                            } else {
-                                detail_title.clone()
-                            }
-                        } else {
-                            detail_title.clone()
-                        };
-
-                        ui.set_player_title(player_title.into());
-                        ui.set_player_stream_name(stream_name.into());
-                        ui.set_player_poster_image(ui.get_detail_poster());
-                        ui.set_player_video_frame(slint::Image::default());
-                        ui.set_player_has_video_frame(false);
-                        ui.set_player_error("".into());
-                        ui.set_player_loading(true);
-                        ui.set_player_buffering(false);
-                        ui.set_player_buffering_percent(0.0);
-                        ui.set_player_progress(0.0);
-                        ui.set_player_elapsed_time_str("00:00".into());
-                        ui.set_player_total_time_str("00:00".into());
-                        ui.set_player_duration_seconds(0.0);
-                        ui.set_player_buffered_percent(0.0);
-                        ui.set_player_show_skip_button(false);
-                        ui.set_player_controls_visible(true);
-                        ui.set_player_is_series(is_series);
-                        if is_series {
-                            ui.set_player_seasons(ui.get_detail_seasons());
-                            ui.set_player_active_season(ui.get_detail_active_season());
-                            ui.set_player_episodes(ui.get_detail_episodes());
-                            ui.set_player_active_episode_idx(ui.get_detail_active_episode_idx());
-                            ui.set_player_active_video_id(
-                                selected
-                                    .stream_request
-                                    .as_ref()
-                                    .map(|request| request.path.id.as_str())
-                                    .unwrap_or_default()
-                                    .into(),
-                            );
-                        } else {
-                            ui.set_player_seasons(Default::default());
-                            ui.set_player_episodes(Default::default());
-                            ui.set_player_active_video_id("".into());
-                            ui.set_player_active_episode_idx(0);
-                        }
-                        ui.set_player_has_next_episode(false);
-                        ui.invoke_close_player_menus();
-                        ui.invoke_focus_app_shortcuts();
-                        navigation.dispatch_and_project(&ui, NavigationIntent::OpenPlayer);
-                    }
-                    runtime.dispatch(RuntimeAction {
-                        field: None,
-                        action: Action::Load(ActionLoad::Player(Box::new(selected))),
-                    });
+                tracing::info!(
+                    playback_click_to_dispatch_ms = click_started_at.elapsed().as_millis(),
+                    "dispatching resolved stream to player"
+                );
+                runtime.dispatch(RuntimeAction {
+                    field: None,
+                    action: Action::Load(ActionLoad::Player(Box::new(selected))),
                 });
             });
         }
@@ -528,10 +549,20 @@ fn download_filename(title: &str, link: &str) -> String {
 }
 
 pub fn trigger_initial_load(runtime: &Arc<Runtime<DesktopEnv, AppModel>>) {
+    // Boot and profile switches both rebuild the Board, Discover, and Calendar
+    // projections from scratch. Clearing first prevents a cached fingerprint
+    // from suppressing the fresh profile's initial state.
+    models::board::clear_sync_state();
+    models::discover::clear_sync_state();
+    models::calendar::clear_sync_state();
     let rt = runtime.clone();
     tokio::spawn(async move {
         rt.dispatch(RuntimeAction {
-            field: None,
+            field: Some(AppModelField::Discover),
+            action: Action::Load(ActionLoad::CatalogWithFilters(None)),
+        });
+        rt.dispatch(RuntimeAction {
+            field: Some(AppModelField::RemoteAddons),
             action: Action::Load(ActionLoad::CatalogWithFilters(None)),
         });
         rt.dispatch(RuntimeAction {
@@ -542,6 +573,12 @@ pub fn trigger_initial_load(runtime: &Arc<Runtime<DesktopEnv, AppModel>>) {
                     extra: vec![],
                 },
             )),
+        });
+        rt.dispatch(RuntimeAction {
+            field: Some(AppModelField::Board),
+            action: Action::CatalogsWithExtra(
+                stremio_core::runtime::msg::ActionCatalogsWithExtra::LoadRange(0..6),
+            ),
         });
         rt.dispatch(RuntimeAction {
             field: Some(AppModelField::LocalSearch),

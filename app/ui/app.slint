@@ -450,6 +450,7 @@ export component MainWindow inherits Window {
     in-out property <string> calendar-next-month: "";
     in-out property <[CalendarRow]> calendar-rows: [];
     in-out property <bool> calendar-loading: false;
+    in-out property <bool> calendar-has-items: true;
     in-out property <[DownloadItem]> download-items: [];
     in-out property <bool> downloads-loading: false;
     in-out property <string> downloads-error: "";
@@ -464,6 +465,8 @@ export component MainWindow inherits Window {
     in-out property <[DiscoverFilterOption]> discover-extra-options: [];
     in-out property <bool> discover-selected-addon-installed: true;
     in-out property <string> discover-selected-addon-name: "";
+    in-out property <bool> discover-loading: false;
+    in-out property <string> discover-error: "";
     in-out property <length> discover-scroll-y: 0px;
 
     // Discover preview drawer parameters
@@ -974,6 +977,7 @@ export component MainWindow inherits Window {
     callback discover-extra-changed(string, string);
     callback discover-install-selected-addon();
     callback discover-metadata-filter-selected(string);
+    callback discover-retry();
     callback play-preview();
     callback toggle-library-preview();
     
@@ -1730,7 +1734,10 @@ export component MainWindow inherits Window {
                         has-next-page: discover-has-next-page;
                         loading: root.debug-preview-enabled && root.debug-preview-page == 1
                             ? root.debug-preview-state == "loading"
-                            : loading;
+                            : discover-loading;
+                        error-message: root.debug-preview-enabled && root.debug-preview-page == 1
+                            ? (root.debug-preview-state == "error" ? "Unable to load catalog." : "")
+                            : discover-error;
 
                         available-types: discover-types;
                         active-type: discover-active-type;
@@ -1794,6 +1801,7 @@ export component MainWindow inherits Window {
                         extra-changed(name, value) => { discover-extra-changed(name, value); }
                         install-selected-addon => { discover-install-selected-addon(); }
                         metadata-filter-selected(value) => { discover-metadata-filter-selected(value); }
+                        retry => { discover-retry(); }
                         poster-requested(url) => { request-poster(url); }
                         play-preview => { play-preview(); }
                         toggle-library-preview => { toggle-library-preview(); }
@@ -2154,6 +2162,8 @@ export component MainWindow inherits Window {
                         next-month: calendar-next-month;
                         rows: root.debug-preview-enabled && root.debug-preview-page == 5
                             && root.debug-preview-state == "empty" ? [] : calendar-rows;
+                        has-items: root.debug-preview-enabled && root.debug-preview-page == 5
+                            && root.debug-preview-state == "empty" ? false : calendar-has-items;
                         previous => { calendar-previous(); }
                         next => { calendar-next(); }
                         item-selected(id, media-type, video-id) => {

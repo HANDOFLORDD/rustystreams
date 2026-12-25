@@ -4,10 +4,13 @@ use crate::{
     AppModel, CalendarCell, CalendarMediaItem, CalendarRow, MainWindow, NavigationController,
 };
 use core_env::DesktopEnv;
-use slint::ComponentHandle;
+use slint::{ComponentHandle, Model};
 use std::sync::{Arc, Mutex, OnceLock};
 use stremio_core::{
-    models::calendar::{Calendar, YearMonthDate},
+    models::{
+        calendar::{Calendar, YearMonthDate},
+        common::Loadable,
+    },
     runtime::{
         Runtime, RuntimeAction,
         msg::{Action, ActionLoad},
@@ -32,6 +35,32 @@ const MONTH_NAMES: [&str; 12] = [
 
 static LAST_SYNC_STATE: OnceLock<Mutex<Option<SyncFingerprint>>> = OnceLock::new();
 static LAST_SOURCE_STATE: OnceLock<Mutex<Option<SyncFingerprint>>> = OnceLock::new();
+
+pub fn clear_sync_state() {
+    crate::models::clear_sync_fingerprint(&LAST_SYNC_STATE);
+}
+
+/// The calendar only stays in its skeleton state while the selected month has
+/// no resolved metadata at all. An empty library/addon set and any Ready
+/// resource both let the real month grid render immediately.
+pub(crate) fn is_calendar_loading(calendar: &Calendar) -> bool {
+    if calendar.selected.is_none() {
+        return true;
+    }
+    if calendar.meta_items.is_empty() {
+        return false;
+    }
+    if calendar
+        .meta_items
+        .iter()
+        .any(|resource| matches!(resource.content, Some(Loadable::Ready(_))))
+    {
+        return false;
+    }
+    calendar.meta_items.iter().any(|resource| {
+        matches!(resource.content, None | Some(Loadable::Loading))
+    })
+}
 
 fn month_name(month: u32) -> &'static str {
     month
@@ -103,12 +132,19 @@ pub fn setup(
         let runtime = runtime.clone();
         let ui_weak = ui_weak.clone();
         move || {
-            let selected = runtime
+            let (selected, show_loading) = runtime
                 .model()
                 .ok()
-                .map(|model| model.calendar.selectable.prev.clone());
+                .map(|model| {
+                    (
+                        Some(model.calendar.selectable.prev.clone()),
+                        is_calendar_loading(&model.calendar),
+                    )
+                })
+                .unwrap_or((None, false));
             if let Some(selected) = selected
                 && dispatch_calendar(&runtime, Some(selected))
+                && show_loading
                 && let Some(ui) = ui_weak.upgrade()
             {
                 ui.set_calendar_loading(true);
@@ -120,12 +156,19 @@ pub fn setup(
         let runtime = runtime.clone();
         let ui_weak = ui_weak.clone();
         move || {
-            let selected = runtime
+            let (selected, show_loading) = runtime
                 .model()
                 .ok()
-                .map(|model| model.calendar.selectable.next.clone());
+                .map(|model| {
+                    (
+                        Some(model.calendar.selectable.next.clone()),
+                        is_calendar_loading(&model.calendar),
+                    )
+                })
+                .unwrap_or((None, false));
             if let Some(selected) = selected
                 && dispatch_calendar(&runtime, Some(selected))
+                && show_loading
                 && let Some(ui) = ui_weak.upgrade()
             {
                 ui.set_calendar_loading(true);
@@ -151,20 +194,24 @@ pub fn setup(
 
 #[tracing::instrument(skip_all)]
 pub fn sync(ui: &MainWindow, calendar: &Calendar, ui_weak: &slint::Weak<MainWindow>) {
-    let loading = calendar.selected.is_none()
-        || calendar
-            .meta_items
-            .iter()
-            .any(|resource| matches!(resource.content, None | Some(stremio_core::models::common::Loadable::Loading)));
+    let loading = is_calendar_loading(calendar);
     ui.set_calendar_loading(loading);
-    if !sync_fingerprint_changed(&LAST_SYNC_STATE, state_fingerprint(calendar)) {
+    let needs_rows = calendar.selected.is_some() && ui.get_calendar_rows().row_count() == 0;
+    if !sync_fingerprint_changed(&LAST_SYNC_STATE, state_fingerprint(calendar)) && !needs_rows {
         return;
     }
 
     let Some(selected) = calendar.selected.as_ref() else {
+        ui.set_calendar_has_items(false);
         ui.set_calendar_rows(slint::ModelRc::default());
         return;
     };
+
+    let has_items = calendar
+        .items
+        .iter()
+        .any(|day| !day.items.is_empty());
+    ui.set_calendar_has_items(has_items);
 
     ui.set_calendar_selected_year(selected.year);
     ui.set_calendar_selected_month(month_name(selected.month).into());
@@ -255,6 +302,21 @@ pub(crate) fn state_fingerprint(calendar: &Calendar) -> SyncFingerprint {
     fingerprint.u64(u64::from(calendar.month_info.first_weekday));
     fingerprint.u64(u64::from(calendar.month_info.days));
     fingerprint.u64(u64::from(calendar.month_info.today.unwrap_or_default()));
+    // `meta_items` transitions (Loading -> Ready([]), Loading -> Err, ...)
+    // must invalidate the projection even when the resolved schedule for the
+    // month happens to be empty.
+    fingerprint.usize(calendar.meta_items.len());
+    for resource in &calendar.meta_items {
+        match &resource.content {
+            None => fingerprint.u64(0),
+            Some(Loadable::Loading) => fingerprint.u64(1),
+            Some(Loadable::Ready(items)) => {
+                fingerprint.u64(2);
+                fingerprint.usize(items.len());
+            }
+            Some(Loadable::Err(_)) => fingerprint.u64(3),
+        }
+    }
     for day in &calendar.items {
         fingerprint.u64(day.date.year as u64);
         fingerprint.u64(u64::from(day.date.month));
@@ -309,4 +371,94 @@ pub(crate) fn source_fingerprint(
         }
     }
     fingerprint.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use stremio_core::{
+        models::common::{ResourceError, ResourceLoadable},
+        types::{
+            addon::{ResourcePath, ResourceRequest},
+            resource::MetaItem,
+        },
+    };
+
+    fn resource(
+        content: Option<Loadable<Vec<MetaItem>, ResourceError>>,
+    ) -> ResourceLoadable<Vec<MetaItem>> {
+        ResourceLoadable {
+            request: ResourceRequest {
+                base: url::Url::parse("https://example.com/manifest.json")
+                    .expect("valid base URL"),
+                path: ResourcePath {
+                    resource: "catalog".to_owned(),
+                    r#type: "series".to_owned(),
+                    id: "calendar-videos".to_owned(),
+                    extra: Vec::new(),
+                },
+            },
+            content,
+        }
+    }
+
+    fn selected_calendar() -> Calendar {
+        Calendar {
+            selected: Some(YearMonthDate {
+                month: 12,
+                year: 2026,
+            }),
+            ..Calendar::default()
+        }
+    }
+
+    #[test]
+    fn calendar_fingerprint_changes_when_meta_items_finish_empty() {
+        let mut calendar = selected_calendar();
+        calendar.meta_items = vec![resource(Some(Loadable::Loading))];
+        let loading_fp = state_fingerprint(&calendar);
+
+        calendar.meta_items = vec![resource(Some(Loadable::Ready(Vec::new())))];
+        let ready_fp = state_fingerprint(&calendar);
+        assert_ne!(loading_fp, ready_fp);
+
+        calendar.meta_items = vec![resource(Some(Loadable::Err(ResourceError::EmptyContent)))];
+        assert_ne!(ready_fp, state_fingerprint(&calendar));
+    }
+
+    #[test]
+    fn is_calendar_loading_settles_for_empty_and_partially_ready_months() {
+        let mut calendar = Calendar::default();
+        assert!(is_calendar_loading(&calendar));
+
+        calendar = selected_calendar();
+        calendar.meta_items = Vec::new();
+        assert!(!is_calendar_loading(&calendar));
+
+        calendar.meta_items = vec![resource(Some(Loadable::Ready(Vec::new())))];
+        assert!(!is_calendar_loading(&calendar));
+
+        calendar.meta_items = vec![
+            resource(Some(Loadable::Loading)),
+            resource(Some(Loadable::Ready(Vec::new()))),
+        ];
+        assert!(!is_calendar_loading(&calendar));
+
+        calendar.meta_items = vec![resource(None)];
+        assert!(is_calendar_loading(&calendar));
+
+        calendar.meta_items = vec![
+            resource(Some(Loadable::Loading)),
+            resource(Some(Loadable::Err(ResourceError::EmptyContent))),
+        ];
+        assert!(is_calendar_loading(&calendar));
+
+        calendar.meta_items = vec![
+            resource(Some(Loadable::Err(ResourceError::EmptyContent))),
+            resource(Some(Loadable::Err(ResourceError::UnexpectedResponse(
+                "failed".to_owned(),
+            )))),
+        ];
+        assert!(!is_calendar_loading(&calendar));
+    }
 }

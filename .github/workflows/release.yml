@@ -1,7 +1,15 @@
-name: Desktop release builds
+name: Release (Verified Build)
 
 on:
+  push:
+    tags:
+      - 'v*'
   workflow_dispatch:
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
 
 env:
   CARGO_TERM_COLOR: always
@@ -9,106 +17,87 @@ env:
   CARGO_HTTP_MULTIPLEXING: false
 
 jobs:
-  windows:
-    name: Windows x64
+  build-windows:
+    name: Build & Attest Windows x64
     runs-on: windows-latest
-    env:
-      VCPKG_BINARY_SOURCES: "clear;x-gha,readwrite"
     steps:
-      - uses: actions/checkout@v7
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           submodules: recursive
-      - uses: dtolnay/rust-toolchain@master
+
+      - name: Setup pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: nightly-2026-07-31
           targets: x86_64-pc-windows-msvc
-      - name: Provide libclang for autocxx bindings
+
+      - name: Resolve release metadata
+        id: meta
         shell: pwsh
         run: |
-          # async-sevenz and async-rar run autocxx-bindgen, which needs
-          # libclang. The Linux job gets it from libclang-dev; on Windows it is
-          # only there when the runner image happens to ship LLVM, and the
-          # Blacksmith image does not. Prefer a copy already on the image (VS
-          # Build Tools bundles one), install LLVM only as a fallback, and pin
-          # LIBCLANG_PATH so clang-sys does not have to guess.
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $tag = $env:GITHUB_REF_NAME
+          } else {
+            $cargoVer = (Select-String -Path app/Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+            $tag = "v$cargoVer"
+          }
+          $ver = $tag.TrimStart('v')
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Building RustyStreams $tag (version $ver)"
+
+      - name: Locate bundled libclang for autocxx bindings
+        shell: pwsh
+        run: |
           $roots = @(
             'C:\Program Files\LLVM\bin',
             'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\Llvm\x64\bin',
             'C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\x64\bin'
           )
-          function Find-LibClang {
-            foreach ($root in $roots) {
-              if (Test-Path (Join-Path $root 'libclang.dll')) { return $root }
-            }
-            return $null
-          }
-
-          $llvmBin = Find-LibClang
+          $llvmBin = $roots | Where-Object { Test-Path (Join-Path $_ 'libclang.dll') } | Select-Object -First 1
           if (-not $llvmBin) {
-            Write-Output 'libclang.dll not present on the image; installing LLVM'
-            choco install llvm --no-progress --yes
-            $llvmBin = Find-LibClang
+            throw "libclang.dll not found on runner image; searched: $($roots -join '; ')"
           }
-          if (-not $llvmBin) {
-            throw "libclang.dll not found after installing LLVM; searched: $($roots -join '; ')"
-          }
-          Write-Output "Using libclang from $llvmBin"
+          Write-Host "Using libclang from $llvmBin"
           "LIBCLANG_PATH=$llvmBin" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-      - name: Export GitHub Actions cache environment for vcpkg
-        uses: actions/github-script@v9
-        with:
-          script: |
-            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL);
-            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN);
-      - name: Restore vcpkg cache
-        id: vcpkg-cache
-        uses: actions/cache/restore@v6
+
+      - name: Cache vcpkg static libtorrent
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: vcpkg_installed
-          key: Windows-vcpkg-x86-64-v3-static-md-release-v1-${{ hashFiles('vcpkg.json', 'triplets/**', 'vcpkg-overlays/**') }}
+          key: Windows-vcpkg-x86-64-v3-static-md-release-v2-${{ hashFiles('vcpkg.json', 'triplets/**', 'vcpkg-overlays/**') }}
           restore-keys: |
-            Windows-vcpkg-x86-64-v3-static-md-release-v1-
-      - name: Prepare vcpkg with retries
+            Windows-vcpkg-x86-64-v3-static-md-release-v2-
+
+      - name: Prepare pinned vcpkg
         shell: pwsh
         run: |
-          # Reaching github.com from the Windows runners times out
-          # intermittently: both run-vcpkg's clone and its bootstrap download of
-          # vcpkg.exe have died on a ~21s connect timeout, failing a whole
-          # release build. run-vcpkg has no retry of its own, so do the two
-          # network steps here and hand it a directory already at the pinned
-          # commit with vcpkg.exe built -- it then skips straight to install.
           $ErrorActionPreference = 'Continue'
-          $PSNativeCommandUseErrorActionPreference = $false
           $dir = Join-Path $env:GITHUB_WORKSPACE 'vcpkg'
           $commit = '84bab45d415d22042bd0b9081aea57f362da3f35'
-
           function Invoke-WithRetry {
             param([string] $What, [scriptblock] $Action)
             for ($attempt = 1; $attempt -le 5; $attempt++) {
               & $Action
               if ($LASTEXITCODE -eq 0) { return }
-              Write-Output "$What failed with exit $LASTEXITCODE (attempt $attempt of 5)"
+              Write-Host "$What failed with exit $LASTEXITCODE (attempt $attempt of 5)"
               Start-Sleep -Seconds (5 * $attempt)
             }
             throw "$What did not succeed after 5 attempts"
           }
-
           if (-not (Test-Path (Join-Path $dir '.git'))) {
             Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
             New-Item -ItemType Directory -Force $dir | Out-Null
-            Invoke-WithRetry 'vcpkg clone' {
-              git clone https://github.com/microsoft/vcpkg.git -n $dir
-            }
+            Invoke-WithRetry 'vcpkg clone' { git clone https://github.com/microsoft/vcpkg.git -n $dir }
           }
           Invoke-WithRetry 'vcpkg checkout' { git -C $dir checkout --force $commit }
           if (-not (Test-Path (Join-Path $dir 'vcpkg.exe'))) {
-            Invoke-WithRetry 'vcpkg bootstrap' {
-              & (Join-Path $dir 'bootstrap-vcpkg.bat')
-            }
+            Invoke-WithRetry 'vcpkg bootstrap' { & (Join-Path $dir 'bootstrap-vcpkg.bat') }
           }
-          Write-Output "vcpkg ready at $commit"
-      - name: Install optimized static libtorrent
-        uses: lukka/run-vcpkg@v11
+
+      - name: Install static libtorrent via vcpkg
+        uses: lukka/run-vcpkg@c44e6faf1a63061f4191a7cca2814d3873963165 # v11
         with:
           vcpkgGitCommitId: "84bab45d415d22042bd0b9081aea57f362da3f35"
           vcpkgDirectory: "${{ github.workspace }}/vcpkg"
@@ -120,344 +109,130 @@ jobs:
           VCPKG_DEFAULT_TRIPLET: x64-windows-v3-static-md-release
           VCPKG_OVERLAY_TRIPLETS: ${{ github.workspace }}/triplets
           VCPKG_OVERLAY_PORTS: ${{ github.workspace }}/vcpkg-overlays
-      - name: Save vcpkg cache
-        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
-        with:
-          path: vcpkg_installed
-          key: Windows-vcpkg-x86-64-v3-static-md-release-v1-${{ hashFiles('vcpkg.json', 'triplets/**', 'vcpkg-overlays/**') }}
-      - uses: Swatinem/rust-cache@v2
-      - name: Build release
-        run: cargo build --locked --release --package rustystreams
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Build release binary
+        shell: pwsh
         env:
           VCPKG_ROOT: ${{ github.workspace }}/vcpkg
           VCPKG_INSTALLED_DIR: ${{ github.workspace }}/vcpkg_installed
           VCPKGRS_TRIPLET: x64-windows-v3-static-md-release
           PKG_CONFIG_PATH: ${{ github.workspace }}/vcpkg_installed/x64-windows-v3-static-md-release/lib/pkgconfig
-      - name: Stage app-local MSVC runtime
-        shell: pwsh
-        run: ./scripts/stage_windows_msvc_runtime.ps1 -BuildRoot ./target/release
-      - name: Verify runtime bundle
-        shell: pwsh
-        run: |
-          $root = "target/release"
-          @("rustystreams.exe", "libmpv-2.dll", "licenses/mpv/LICENSE.GPL", "licenses/mpv/LICENSE.LGPL") | ForEach-Object {
-            if (-not (Test-Path (Join-Path $root $_))) { throw "Missing release artifact: $_" }
-          }
-      - name: Provide Inno Setup for the installer
-        shell: pwsh
-        run: |
-          # create_setup.cmd needs ISCC.exe. GitHub's Windows images ship Inno
-          # Setup; the Blacksmith one does not, so install it when missing and
-          # hand the script an explicit ISCC_EXE instead of letting it probe.
-          $roots = @(
-            "${env:ProgramFiles(x86)}\Inno Setup 6",
-            "$env:ProgramFiles\Inno Setup 6"
-          )
-          function Find-Iscc {
-            foreach ($root in $roots) {
-              $candidate = Join-Path $root 'ISCC.exe'
-              if (Test-Path $candidate) { return $candidate }
-            }
-            return $null
-          }
-
-          $iscc = Find-Iscc
-          if (-not $iscc) {
-            Write-Output 'Inno Setup not present on the image; installing'
-            choco install innosetup --no-progress --yes
-            $iscc = Find-Iscc
-          }
-          if (-not $iscc) {
-            throw "ISCC.exe not found after installing Inno Setup; searched: $($roots -join '; ')"
-          }
-          Write-Output "Using Inno Setup at $iscc"
-          "ISCC_EXE=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-      - name: Build installer and updater archive
-        shell: cmd
-        run: |
-          set "SKIP_BUILD=1"
-          call setup\create_setup.cmd
-      - uses: actions/upload-artifact@v7
-        with:
-          name: rustystreams-windows-x64
-          path: |
-            target/release/rustystreams.exe
-            target/release/libmpv-2.dll
-            target/release/msvc-runtime
-            target/release/licenses/mpv
-            artifacts/RustyStreamsSetup-v*-x64.exe
-            artifacts/rustystreams-v*-x86_64-pc-windows-msvc.zip
-          if-no-files-found: error
-
-  linux:
-    name: Linux x64
-    runs-on: ubuntu-24.04
-    env:
-      VCPKG_ROOT: ${{ github.workspace }}/vcpkg
-      VCPKG_INSTALLED_DIR: ${{ github.workspace }}/vcpkg_installed
-      VCPKG_DEFAULT_TRIPLET: x64-linux-v3-static-release
-      VCPKGRS_TRIPLET: x64-linux-v3-static-release
-      VCPKG_OVERLAY_TRIPLETS: ${{ github.workspace }}/triplets
-      VCPKG_OVERLAY_PORTS: ${{ github.workspace }}/vcpkg-overlays
-      PKG_CONFIG_PATH: ${{ github.workspace }}/vcpkg_installed/x64-linux-v3-static-release/lib/pkgconfig
-      LIBTORRENT_STATIC: "1"
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          submodules: recursive
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: nightly-2026-07-31
-      - uses: Swatinem/rust-cache@v2
-      - name: Restore apt cache
-        id: apt-cache
-        uses: actions/cache/restore@v6
-        with:
-          path: /var/cache/apt/archives
-          key: linux-apt-deps-v2
-      - name: Install native dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential clang cmake ninja-build pkg-config libssl-dev libclang-dev libgtk-3-dev libayatana-appindicator3-dev libmpv-dev libfontconfig1-dev libfreetype6-dev libxkbcommon-dev libwayland-dev libx11-xcb-dev libxcb-shape0-dev libxcb-xfixes0-dev libgl1-mesa-dev libegl1-mesa-dev
-      - name: Save apt cache
-        if: steps.apt-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
-        with:
-          path: /var/cache/apt/archives
-          key: linux-apt-deps-v2
-      - name: Restore libtorrent cache
-        id: libtorrent-cache
-        uses: actions/cache/restore@v6
-        with:
-          path: vcpkg_installed
-          key: Linux-vcpkg-x64-linux-v3-static-release-v1-${{ hashFiles('vcpkg.json', 'triplets/**', 'vcpkg-overlays/**') }}
-          restore-keys: |
-            Linux-vcpkg-x64-linux-v3-static-release-v1-
-      - name: Install static libtorrent 2.1.1
-        uses: lukka/run-vcpkg@v11
-        with:
-          vcpkgGitCommitId: "84bab45d415d22042bd0b9081aea57f362da3f35"
-          vcpkgDirectory: "${{ github.workspace }}/vcpkg"
-          vcpkgJsonGlob: "vcpkg.json"
-          runVcpkgInstall: true
-      - name: Save libtorrent cache
-        if: steps.libtorrent-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
-        with:
-          path: vcpkg_installed
-          key: Linux-vcpkg-x64-linux-v3-static-release-v1-${{ hashFiles('vcpkg.json', 'triplets/**', 'vcpkg-overlays/**') }}
-      - name: Build release
         run: cargo build --locked --release --package rustystreams
-      - name: Install cargo-deb
-        uses: taiki-e/install-action@v2.85.4
-        with:
-          tool: cargo-deb
-      - name: Build DEB Package
-        run: cargo deb --package rustystreams --no-build
-      - uses: actions/upload-artifact@v7
-        with:
-          name: rustystreams-linux-x64
-          path: target/release/rustystreams
-          if-no-files-found: error
-      - uses: actions/upload-artifact@v7
-        with:
-          name: rustystreams-linux-deb
-          path: target/debian/*.deb
-          if-no-files-found: error
 
-  arch:
-    name: Arch Linux x64
-    needs: linux
-    runs-on: ubuntu-24.04
-    container: archlinux:latest
-    steps:
-      - uses: actions/checkout@v7
-      - name: Download Linux binary
-        uses: actions/download-artifact@v8
-        with:
-          name: rustystreams-linux-x64
-          path: target/release
-      - name: Install packaging dependencies
+      - name: Stage MSVC runtime & verify CLI flags
+        shell: pwsh
         run: |
-          pacman -Syu --noconfirm
-          pacman -S --needed --noconfirm base-devel
-      - name: Create PKGBUILD
-        run: |
-          pkgver=$(grep -m1 'version = ' app/Cargo.toml | cut -d '"' -f2)
-          mkdir -p pkg
-          cat > pkg/PKGBUILD << EOF
-          # Maintainer: RustyStreams contributors (upstream: perpetus <perpetus.github@gmail.com>)
-          pkgname=rustystreams
-          pkgver=${pkgver}
-          pkgrel=1
-          pkgdesc="Windows-first low-memory desktop media client derived from stremio-native (Rust + Slint)"
-          arch=('x86_64')
-          url="https://github.com/HANDOFLORDD/rustystreams"
-          license=('GPL-3.0')
-          depends=('openssl' 'mpv' 'gtk3' 'libayatana-appindicator' 'fontconfig' 'freetype2' 'libxkbcommon' 'libxcursor' 'libx11' 'wayland')
-          options=('!strip' '!debug')
-          source=("rustystreams")
-          sha256sums=('SKIP')
-
-          package() {
-              install -Dm755 "\$srcdir/rustystreams" "\$pkgdir/usr/bin/rustystreams"
+          ./scripts/stage_windows_msvc_runtime.ps1 -BuildRoot ./target/release
+          @("rustystreams.exe", "libmpv-2.dll", "licenses/mpv/LICENSE.GPL", "licenses/mpv/LICENSE.LGPL") | ForEach-Object {
+            if (-not (Test-Path (Join-Path "target/release" $_))) { throw "Missing release artifact: $_" }
           }
-          EOF
-          cp target/release/rustystreams pkg/rustystreams
-      - name: Build package
-        run: |
-          cd pkg
-          mapfile -t runtime_deps < <(bash -c 'source ./PKGBUILD; printf "%s\n" "${depends[@]}"')
-          pacman -S --needed --noconfirm "${runtime_deps[@]}"
-          useradd -m builder
-          chown -R builder:builder .
-          su builder -c "makepkg --noconfirm"
-      - name: Upload Arch Package
-        uses: actions/upload-artifact@v7
-        with:
-          name: rustystreams-arch-pkg
-          path: pkg/*.pkg.tar.zst
-          if-no-files-found: error
-
-  fedora:
-    name: Fedora x64
-    needs: linux
-    runs-on: ubuntu-24.04
-    container: fedora:latest
-    steps:
-      - uses: actions/checkout@v7
-      - name: Download Linux binary
-        uses: actions/download-artifact@v8
-        with:
-          name: rustystreams-linux-x64
-          path: target/release
-      - name: Restore dnf cache
-        id: dnf-cache
-        uses: actions/cache/restore@v6
-        with:
-          path: /var/cache/dnf
-          key: fedora-dnf-rpm-build
-      - name: Install packaging dependencies
-        run: |
-          dnf install -y rpm-build
-      - name: Save dnf cache
-        if: steps.dnf-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
-        with:
-          path: /var/cache/dnf
-          key: fedora-dnf-rpm-build
-      - name: Create RPM Spec
-        run: |
-          pkgver=$(grep -m1 'version = ' app/Cargo.toml | cut -d '"' -f2)
-          mkdir -p rpmbuild/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
-          cp target/release/rustystreams rpmbuild/SOURCES/
-          cat > rpmbuild/SPECS/rustystreams.spec << 'SPEC'
-          Name:           rustystreams
-          Version:        __VERSION__
-          Release:        1%{?dist}
-          Summary:        Windows-first low-memory desktop media client derived from stremio-native (Rust + Slint)
-          License:        GPLv3
-          URL:            https://github.com/HANDOFLORDD/rustystreams
-          Source0:        rustystreams
-          Requires:       openssl mpv-libs gtk3 libayatana-appindicator-gtk3 fontconfig freetype libxkbcommon libXcursor libX11 libwayland-client
-
-          %description
-          Windows-first low-memory desktop media client derived from stremio-native (Rust + Slint).
-
-          %install
-          rm -rf %{buildroot}
-          mkdir -p %{buildroot}%{_bindir}
-          install -p -m 755 %{_sourcedir}/rustystreams %{buildroot}%{_bindir}/rustystreams
-
-          %files
-          %{_bindir}/rustystreams
-
-          %changelog
-          * Sun Jul 19 2026 perpetus <perpetus.github@gmail.com> - __VERSION__-1
-          - Initial release
-          SPEC
-          sed -i "s/__VERSION__/$pkgver/g" rpmbuild/SPECS/rustystreams.spec
-      - name: Validate RPM runtime dependencies
-        run: |
-          read -r -a runtime_deps <<< "$(sed -n 's/^Requires:[[:space:]]*//p' rpmbuild/SPECS/rustystreams.spec)"
-          dnf install -y "${runtime_deps[@]}"
-      - name: Build RPM Package
-        run: |
-          rpmbuild -bb rpmbuild/SPECS/rustystreams.spec --define "_topdir $(pwd)/rpmbuild"
-      - name: Upload RPM Package
-        uses: actions/upload-artifact@v7
-        with:
-          name: rustystreams-fedora-rpm
-          path: rpmbuild/RPMS/x86_64/*.rpm
-          if-no-files-found: error
-
-  release:
-    name: Publish tagged release
-    needs: [windows, linux, arch, fedora]
-    runs-on: ubuntu-24.04
-    if: startsWith(github.ref, 'refs/tags/v')
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-      - name: Download release artifacts
-        uses: actions/download-artifact@v8
-        with:
-          path: artifacts
-      - name: Prepare release assets
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p release
-
-          copy_latest() {
-            local pattern="$1"
-            local source
-            source="$(find artifacts -type f -name "$pattern" | sort -V | tail -n 1)"
-            if [[ -z "$source" ]]; then
-              echo "Missing required release asset: $pattern" >&2
-              exit 1
-            fi
-            cp "$source" release/
+          $verOut = (& ./target/release/rustystreams.exe --version | Out-String).Trim()
+          Write-Host "CLI --version: $verOut"
+          if ($LASTEXITCODE -ne 0 -or $verOut -notlike "RustyStreams *") {
+            throw "--version check failed (exit=$LASTEXITCODE, out=$verOut)"
           }
 
-          copy_latest "RustyStreamsSetup-v*-x64.exe"
-          copy_latest "rustystreams-v*-x86_64-pc-windows-msvc.zip"
-          copy_latest "*.deb"
-          copy_latest "rustystreams-[0-9]*.pkg.tar.zst"
-          copy_latest "*.rpm"
-
-          linux_binary="$(find artifacts/rustystreams-linux-x64 -type f -name rustystreams | head -n 1)"
-          if [[ -z "$linux_binary" ]]; then
-            echo "Missing required Linux release binary" >&2
-            exit 1
-          fi
-          linux_asset="release/rustystreams-${GITHUB_REF_NAME}-x86_64-unknown-linux-gnu"
-          cp "$linux_binary" "$linux_asset"
-          chmod +x "$linux_asset"
-
-          (cd release && sha256sum * > SHA256SUMS.txt)
-          find release -maxdepth 1 -type f -printf '%f\n' | sort
-      - name: Prepare release notes
-        shell: bash
+      - name: Package portable ZIP, Inno Setup installer, and SHA256SUMS
+        shell: pwsh
+        env:
+          APP_VERSION: ${{ steps.meta.outputs.version }}
         run: |
-          previous_tag="$(git describe --tags --abbrev=0 "${GITHUB_REF_NAME}^" 2>/dev/null || true)"
-          python scripts/generate_release_notes.py \
-            --repo "${GITHUB_REPOSITORY}" \
-            --tag "${GITHUB_REF_NAME}" \
-            --previous-tag "${previous_tag}" \
-            --asset-dir release \
-            --changelog CHANGELOG.md \
-            --output "${GITHUB_WORKSPACE}/RELEASE_BODY.md"
-          cat "${GITHUB_WORKSPACE}/RELEASE_BODY.md"
-      - name: Create GitHub release
-        uses: softprops/action-gh-release@v3
+          $ver = $env:APP_VERSION
+          $art = Join-Path $env:GITHUB_WORKSPACE "artifacts"
+          New-Item -ItemType Directory -Force -Path $art | Out-Null
+
+          # 1. Inno Setup Installer & Updater archive (uses pre-installed ISCC on windows-latest)
+          $iscc = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) { throw "Inno Setup 6 (ISCC.exe) not found on runner." }
+
+          $env:ISCC_EXE = $iscc
+          $env:SKIP_BUILD = "1"
+          cmd.exe /c setup\create_setup.cmd
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # 2. Portable ZIP (single clean top-level folder)
+          $stageRoot = Join-Path $art "portable-stage"
+          $innerDir = Join-Path $stageRoot "RustyStreams-v$ver-win64"
+          Remove-Item -Recurse -Force $stageRoot -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $innerDir | Out-Null
+          Copy-Item "target/release/rustystreams.exe" $innerDir
+          Copy-Item "target/release/libmpv-2.dll" $innerDir
+          Copy-Item "target/release/msvc-runtime/*.dll" $innerDir
+          Copy-Item "LICENSE" $innerDir
+          Copy-Item "NOTICE" $innerDir
+          Copy-Item -Recurse "target/release/licenses" $innerDir
+
+          $portableZip = Join-Path $art "RustyStreams-v$ver-win64-portable.zip"
+          Remove-Item -Force $portableZip -ErrorAction SilentlyContinue
+          Compress-Archive -Path $innerDir -DestinationPath $portableZip -CompressionLevel Optimal -Force
+          Remove-Item -Recurse -Force $stageRoot
+
+          # 3. SHA256SUMS.txt
+          $files = @(
+            "RustyStreamsSetup-v$ver-x64.exe",
+            "RustyStreams-v$ver-win64-portable.zip",
+            "rustystreams-v$ver-x86_64-pc-windows-msvc.zip"
+          )
+          $lines = foreach ($f in $files) {
+            $p = Join-Path $art $f
+            if (-not (Test-Path $p)) { throw "Missing packaged asset: $p" }
+            $h = (Get-FileHash -Algorithm SHA256 $p).Hash.ToLowerInvariant()
+            "$h  $f"
+          }
+          [System.IO.File]::WriteAllText(
+            (Join-Path $art "SHA256SUMS.txt"),
+            (($lines -join "`n") + "`n"),
+            (New-Object System.Text.UTF8Encoding($false))
+          )
+          Get-ChildItem $art
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
-          files: release/*
-          body_path: RELEASE_BODY.md
-          fail_on_unmatched_files: true
-          generate_release_notes: false
-          prerelease: ${{ contains(github.ref, 'beta') || contains(github.ref, 'alpha') || contains(github.ref, 'rc') }}
+          subject-path: |
+            artifacts/RustyStreamsSetup-v*-x64.exe
+            artifacts/RustyStreams-v*-win64-portable.zip
+            artifacts/rustystreams-v*-x86_64-pc-windows-msvc.zip
+            artifacts/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REL_TAG: ${{ steps.meta.outputs.tag }}
+          REL_VER: ${{ steps.meta.outputs.version }}
+        run: |
+          $tag = $env:REL_TAG
+          $ver = $env:REL_VER
+          $notes = @(
+            "## RustyStreams $tag — Verified GitHub Actions Build",
+            "",
+            'Built and attested directly from source on GitHub Actions (`x86_64-pc-windows-msvc`).',
+            "",
+            "### Quick Install (Windows x64)",
+            "- **Windows Installer (Recommended):** ``RustyStreamsSetup-v$ver-x64.exe`` — per-user install (no admin rights), bundles ``libmpv-2.dll`` + MSVC runtime, shortcuts & ``stremio://`` / ``magnet:`` protocol handlers.",
+            "- **Portable ZIP:** ``RustyStreams-v$ver-win64-portable.zip`` — extract anywhere and run ``rustystreams.exe``.",
+            "- **Verification:** ``SHA256SUMS.txt`` + GitHub Build Provenance Attestation.",
+            "",
+            "See [CHANGELOG.md](https://github.com/HANDOFLORDD/rustystreams/blob/main/CHANGELOG.md) for the full list of changes.",
+            "",
+            "> **License:** Free & open source under ``GPL-3.0-only``. Zero login, zero telemetry, zero bundled addons."
+          ) -join "`n"
+          $notesPath = "artifacts\release-notes.md"
+          [System.IO.File]::WriteAllText($notesPath, $notes, (New-Object System.Text.UTF8Encoding($false)))
+
+          gh release create $tag `
+            "artifacts/RustyStreamsSetup-v$ver-x64.exe" `
+            "artifacts/RustyStreams-v$ver-win64-portable.zip" `
+            "artifacts/rustystreams-v$ver-x86_64-pc-windows-msvc.zip" `
+            "artifacts/SHA256SUMS.txt" `
+            --title "RustyStreams $tag" `
+            --notes-file $notesPath `
+            --latest

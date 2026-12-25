@@ -150,6 +150,13 @@ export component BoardPage inherits Rectangle {
             height: 3 * root.unit + section-card-height + 2 * root.unit;
             background: transparent;
 
+            property <int> bound-catalog-index: section.catalog-index;
+            changed bound-catalog-index => {
+                if (self.bound-catalog-index >= 0) {
+                    root.catalog-visible(self.bound-catalog-index);
+                }
+            }
+
             init => {
                 if (section.catalog-index >= 0) {
                     root.catalog-visible(section.catalog-index);

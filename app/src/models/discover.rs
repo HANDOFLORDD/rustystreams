@@ -7,18 +7,23 @@ use crate::models::{
 use crate::{AppModel, AppModelField, MainWindow, NavigationController, NavigationIntent};
 use crate::{DiscoverFilterOption, DiscoverRow};
 use core_env::DesktopEnv;
-use slint::ComponentHandle;
+use slint::{ComponentHandle, Model};
 use std::sync::{Arc, Mutex, OnceLock};
 use stremio_core::{
     models::{
-        catalog_with_filters::{CatalogWithFilters, Selected as CatalogSelected},
-        common::Loadable,
+        catalog_with_filters::{
+            CatalogWithFilters, SelectableCatalog, SelectableType, Selected as CatalogSelected,
+        },
+        common::{Loadable, ResourceError},
     },
     runtime::{
         Runtime, RuntimeAction,
         msg::{Action, ActionCatalogWithFilters, ActionCtx, ActionLoad},
     },
-    types::{addon::ExtraValue, resource::MetaItemPreview},
+    types::{
+        addon::{Descriptor, ExtraValue},
+        resource::MetaItemPreview,
+    },
 };
 
 static LAST_SYNC_STATE: OnceLock<Mutex<Option<SyncFingerprint>>> = OnceLock::new();
@@ -26,6 +31,149 @@ static LAST_SYNC_STATE: OnceLock<Mutex<Option<SyncFingerprint>>> = OnceLock::new
 pub fn clear_sync_state() {
     clear_sync_fingerprint(&LAST_SYNC_STATE);
     pagination_gate().reset(PaginationScope::Discover);
+}
+
+fn mark_discover_loading(ui_weak: &slint::Weak<MainWindow>) {
+    if let Some(ui) = ui_weak.upgrade() {
+        ui.set_discover_has_next_page(false);
+        ui.set_discover_scroll_y(0.0);
+        ui.set_discover_loading(true);
+        ui.set_discover_error("".into());
+        ui.set_discover_rows(slint::ModelRc::default());
+        ui.set_discover_has_preview(false);
+    }
+}
+
+/// Resolves the UI type label back to a core `SelectableType`. Core stores
+/// lowercase manifest types such as `movie`, `series`, `tv`, `sport`, and
+/// `channel`; the dropdown may hand back display labels or translated aliases.
+pub(crate) fn resolve_selectable_type<'a>(
+    types: &'a [SelectableType],
+    input: &str,
+) -> Option<&'a SelectableType> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(exact) = types
+        .iter()
+        .find(|t| t.r#type.eq_ignore_ascii_case(trimmed))
+    {
+        return Some(exact);
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    let candidates: &[&str] = match lowered.as_str() {
+        "movies" | "movie" => &["movie"],
+        "series" | "shows" | "show" | "tv shows" | "tv show" => &["series"],
+        "tv" => &["tv"],
+        "tv channel" | "tv channels" | "tv-channel" | "tv-channels" => &["tv", "channel"],
+        "channel" | "channels" => &["channel", "tv"],
+        "sport" | "sports" => &["sport"],
+        "anime" => &["anime"],
+        "other" | "others" => &["other"],
+        _ => &[],
+    };
+    candidates.iter().find_map(|candidate| {
+        types
+            .iter()
+            .find(|t| t.r#type.eq_ignore_ascii_case(candidate))
+    })
+}
+
+/// Builds the catalog dropdown labels. Duplicate catalog names from different
+/// addons are disambiguated as `"{catalog} · {addon}"`; even identical addon
+/// names get a stable `#n` suffix so every entry remains selectable.
+pub(crate) fn format_catalog_labels(
+    catalogs: &[SelectableCatalog],
+    addons: &[Descriptor],
+) -> Vec<String> {
+    let mut catalog_name_counts: std::collections::HashMap<&str, usize> =
+        std::collections::HashMap::new();
+    for catalog in catalogs {
+        *catalog_name_counts
+            .entry(catalog.catalog.as_str())
+            .or_default() += 1;
+    }
+    let base_labels: Vec<String> = catalogs
+        .iter()
+        .map(|catalog| {
+            let duplicate = catalog_name_counts
+                .get(catalog.catalog.as_str())
+                .copied()
+                .unwrap_or_default()
+                > 1;
+            if duplicate {
+                let addon_name = addons
+                    .iter()
+                    .find(|addon| addon.transport_url == catalog.request.base)
+                    .map(|addon| addon.manifest.name.as_str())
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| catalog.request.base.as_str());
+                format!("{} · {addon_name}", catalog.catalog)
+            } else {
+                catalog.catalog.clone()
+            }
+        })
+        .collect();
+    let mut base_label_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for label in &base_labels {
+        *base_label_counts.entry(label.clone()).or_default() += 1;
+    }
+    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    base_labels
+        .into_iter()
+        .map(|label| {
+            let duplicate = base_label_counts
+                .get(&label)
+                .copied()
+                .unwrap_or_default()
+                > 1;
+            if duplicate {
+                let count = seen.entry(label.clone()).or_default();
+                *count += 1;
+                format!("{label} #{count}")
+            } else {
+                label
+            }
+        })
+        .collect()
+}
+
+/// Computes Discover's dedicated loading/error presentation state from the
+/// core catalog model.
+pub(crate) fn discover_loading_and_error(
+    discover: &CatalogWithFilters<MetaItemPreview>,
+) -> (bool, String) {
+    let has_options = discover.selected.is_some()
+        || !discover.selectable.types.is_empty()
+        || !discover.selectable.catalogs.is_empty();
+    if !has_options {
+        return (false, String::new());
+    }
+    let is_loading = discover.selected.is_none()
+        || discover.catalog.is_empty()
+        || discover
+            .catalog
+            .iter()
+            .any(|page| matches!(page.content, None | Some(Loadable::Loading)));
+    if is_loading {
+        return (true, String::new());
+    }
+    let has_items = discover.catalog.iter().any(|page| {
+        matches!(&page.content, Some(Loadable::Ready(items)) if !items.is_empty())
+    });
+    if has_items {
+        return (false, String::new());
+    }
+    let error_message = discover
+        .catalog
+        .iter()
+        .filter_map(|page| page.content.as_ref().and_then(|content| content.err()))
+        .find(|error| !matches!(error, ResourceError::EmptyContent))
+        .map(ToString::to_string)
+        .unwrap_or_default();
+    (false, error_message)
 }
 
 pub fn setup(
@@ -70,32 +218,27 @@ pub fn setup(
         let runtime = runtime.clone();
         let ui_weak = ui_weak.clone();
         move |r_type| {
-            if let Some(ui) = ui_weak.upgrade() {
-                ui.set_discover_has_next_page(false);
-                ui.set_discover_scroll_y(0.0);
-            }
-            clear_sync_state();
-            let rt = runtime.clone();
-            let r_type = r_type.to_string();
-            tokio::spawn(async move {
-                let model = rt.model().expect("model read failed");
-                if let Some(selectable_type) = model
-                    .discover
-                    .selectable
-                    .types
-                    .iter()
-                    .find(|t| t.r#type.eq_ignore_ascii_case(&r_type))
-                {
-                    let request = selectable_type.request.clone();
-                    drop(model);
-                    rt.dispatch(RuntimeAction {
-                        field: None,
-                        action: Action::Load(ActionLoad::CatalogWithFilters(Some(
-                            CatalogSelected { request },
-                        ))),
-                    });
-                }
+            let request = runtime.model().ok().and_then(|model| {
+                resolve_selectable_type(&model.discover.selectable.types, r_type.as_str())
+                    .map(|selectable_type| selectable_type.request.clone())
             });
+            if let Some(request) = request {
+                mark_discover_loading(&ui_weak);
+                clear_sync_state();
+                tracing::info!(
+                    r_type = %r_type,
+                    catalog_id = %request.path.id,
+                    "discover type changed"
+                );
+                runtime.dispatch(RuntimeAction {
+                    field: Some(AppModelField::Discover),
+                    action: Action::Load(ActionLoad::CatalogWithFilters(Some(CatalogSelected {
+                        request,
+                    }))),
+                });
+            } else {
+                tracing::warn!(r_type = %r_type, "discover type selection did not match any type");
+            }
         }
     });
 
@@ -104,32 +247,47 @@ pub fn setup(
         let runtime = runtime.clone();
         let ui_weak = ui_weak.clone();
         move |cat_name| {
-            if let Some(ui) = ui_weak.upgrade() {
-                ui.set_discover_has_next_page(false);
-                ui.set_discover_scroll_y(0.0);
-            }
-            clear_sync_state();
-            let rt = runtime.clone();
-            let cat_name = cat_name.to_string();
-            tokio::spawn(async move {
-                let model = rt.model().expect("model read failed");
-                if let Some(selectable_cat) = model
+            let request = runtime.model().ok().and_then(|model| {
+                let labels = format_catalog_labels(
+                    &model.discover.selectable.catalogs,
+                    &model.ctx.profile.addons,
+                );
+                let index = labels
+                    .iter()
+                    .position(|label| label == cat_name.as_str())
+                    .or_else(|| {
+                        model
+                            .discover
+                            .selectable
+                            .catalogs
+                            .iter()
+                            .position(|catalog| catalog.catalog == cat_name.as_str())
+                    })?;
+                model
                     .discover
                     .selectable
                     .catalogs
-                    .iter()
-                    .find(|c| c.catalog == cat_name)
-                {
-                    let request = selectable_cat.request.clone();
-                    drop(model);
-                    rt.dispatch(RuntimeAction {
-                        field: None,
-                        action: Action::Load(ActionLoad::CatalogWithFilters(Some(
-                            CatalogSelected { request },
-                        ))),
-                    });
-                }
+                    .get(index)
+                    .map(|catalog| catalog.request.clone())
             });
+            if let Some(request) = request {
+                mark_discover_loading(&ui_weak);
+                clear_sync_state();
+                tracing::info!(
+                    catalog = %cat_name,
+                    r_type = %request.path.r#type,
+                    catalog_id = %request.path.id,
+                    "discover catalog changed"
+                );
+                runtime.dispatch(RuntimeAction {
+                    field: Some(AppModelField::Discover),
+                    action: Action::Load(ActionLoad::CatalogWithFilters(Some(CatalogSelected {
+                        request,
+                    }))),
+                });
+            } else {
+                tracing::warn!(catalog = %cat_name, "discover catalog selection did not match any catalog");
+            }
         }
     });
 
@@ -138,39 +296,67 @@ pub fn setup(
         let runtime = runtime.clone();
         let ui_weak = ui_weak.clone();
         move |genre_val| {
-            if let Some(ui) = ui_weak.upgrade() {
-                ui.set_discover_has_next_page(false);
-                ui.set_discover_scroll_y(0.0);
-            }
-            clear_sync_state();
-            let rt = runtime.clone();
-            let genre_val = genre_val.to_string();
-            tokio::spawn(async move {
-                let model = rt.model().expect("model read failed");
-                if let Some(extra_field) = model
+            let request = runtime.model().ok().and_then(|model| {
+                let extra_field = model
                     .discover
                     .selectable
                     .extra
                     .iter()
-                    .find(|e| e.name == "genre")
-                {
-                    let val_opt = if genre_val == "Genre" || genre_val == "All Genres" {
-                        None
-                    } else {
-                        Some(genre_val.clone())
-                    };
-                    if let Some(opt) = extra_field.options.iter().find(|o| o.value == val_opt) {
-                        let request = opt.request.clone();
-                        drop(model);
-                        rt.dispatch(RuntimeAction {
-                            field: None,
-                            action: Action::Load(ActionLoad::CatalogWithFilters(Some(
-                                CatalogSelected { request },
-                            ))),
-                        });
-                    }
-                }
+                    .find(|extra| extra.name == "genre")?;
+                let trimmed = genre_val.trim();
+                let reset = trimmed.is_empty()
+                    || trimmed.eq_ignore_ascii_case("genre")
+                    || trimmed.eq_ignore_ascii_case("all genres")
+                    || trimmed.eq_ignore_ascii_case("all");
+                let matched = if reset {
+                    extra_field
+                        .options
+                        .iter()
+                        .find(|option| option.value.is_none())
+                        .or_else(|| {
+                            (extra_field.is_required)
+                                .then(|| extra_field.options.first())
+                                .flatten()
+                        })
+                } else {
+                    extra_field
+                        .options
+                        .iter()
+                        .find(|option| option.value.as_deref() == Some(trimmed))
+                        .or_else(|| {
+                            extra_field.options.iter().find(|option| {
+                                option
+                                    .value
+                                    .as_deref()
+                                    .is_some_and(|value| value.eq_ignore_ascii_case(trimmed))
+                            })
+                        })
+                        .or_else(|| {
+                            (extra_field.is_required)
+                                .then(|| extra_field.options.first())
+                                .flatten()
+                        })
+                };
+                matched.map(|option| option.request.clone())
             });
+            if let Some(request) = request {
+                mark_discover_loading(&ui_weak);
+                clear_sync_state();
+                tracing::info!(
+                    genre = %genre_val,
+                    r_type = %request.path.r#type,
+                    catalog_id = %request.path.id,
+                    "discover genre changed"
+                );
+                runtime.dispatch(RuntimeAction {
+                    field: Some(AppModelField::Discover),
+                    action: Action::Load(ActionLoad::CatalogWithFilters(Some(CatalogSelected {
+                        request,
+                    }))),
+                });
+            } else {
+                tracing::warn!(genre = %genre_val, "discover genre selection did not match any option");
+            }
         }
     });
 
@@ -178,11 +364,6 @@ pub fn setup(
         let runtime = runtime.clone();
         let ui_weak = ui_weak.clone();
         move |name, value| {
-            if let Some(ui) = ui_weak.upgrade() {
-                ui.set_discover_has_next_page(false);
-                ui.set_discover_scroll_y(0.0);
-            }
-            clear_sync_state();
             let request = runtime.model().ok().and_then(|model| {
                 model
                     .discover
@@ -198,12 +379,16 @@ pub fn setup(
                     .map(|option| option.request.clone())
             });
             if let Some(request) = request {
+                mark_discover_loading(&ui_weak);
+                clear_sync_state();
                 runtime.dispatch(RuntimeAction {
-                    field: None,
+                    field: Some(AppModelField::Discover),
                     action: Action::Load(ActionLoad::CatalogWithFilters(Some(CatalogSelected {
                         request,
                     }))),
                 });
+            } else {
+                tracing::warn!(extra = %name, "discover extra filter did not match any option");
             }
         }
     });
@@ -254,79 +439,74 @@ pub fn setup(
         let runtime = runtime.clone();
         let ui_weak = ui_weak.clone();
         move |query| {
-            if let Some(ui) = ui_weak.upgrade() {
-                ui.set_discover_has_next_page(false);
-                ui.set_discover_scroll_y(0.0);
-            }
-            clear_sync_state();
-            let rt = runtime.clone();
             let query = query.to_string();
-            tokio::spawn(async move {
-                let model = rt.model().expect("model read failed");
-                if query.is_empty() {
-                    let Some(mut request) = model
-                        .discover
-                        .selected
-                        .as_ref()
-                        .map(|s| s.request.clone())
-                        .or_else(|| {
-                            model
-                                .discover
-                                .selectable
-                                .types
-                                .first()
-                                .map(|t| t.request.clone())
-                        })
-                    else {
-                        return;
-                    };
-                    request.path.extra.retain(|e| e.name != "search");
-                    drop(model);
-                    rt.dispatch(RuntimeAction {
-                        field: None,
-                        action: Action::Load(ActionLoad::CatalogWithFilters(Some(
-                            CatalogSelected { request },
-                        ))),
-                    });
-                    return;
-                }
-                if let Some(_selectable_extra) = model
+            let request = runtime.model().ok().and_then(|model| {
+                let mut request = model
                     .discover
-                    .selectable
-                    .extra
-                    .iter()
-                    .find(|e| e.name == "search")
-                {
-                    let Some(mut request) = model
+                    .selected
+                    .as_ref()
+                    .map(|selected| selected.request.clone())
+                    .or_else(|| {
+                        model
+                            .discover
+                            .selectable
+                            .types
+                            .first()
+                            .map(|t| t.request.clone())
+                    })?;
+                request.path.extra.retain(|extra| extra.name != "search");
+                if !query.is_empty() {
+                    model
                         .discover
-                        .selected
-                        .as_ref()
-                        .map(|s| s.request.clone())
-                        .or_else(|| {
-                            model
-                                .discover
-                                .selectable
-                                .types
-                                .first()
-                                .map(|t| t.request.clone())
-                        })
-                    else {
-                        return;
-                    };
-                    request.path.extra.retain(|e| e.name != "search");
+                        .selectable
+                        .extra
+                        .iter()
+                        .find(|extra| extra.name == "search")?;
                     request.path.extra.push(ExtraValue {
                         name: "search".to_string(),
-                        value: query,
-                    });
-                    drop(model);
-                    rt.dispatch(RuntimeAction {
-                        field: None,
-                        action: Action::Load(ActionLoad::CatalogWithFilters(Some(
-                            CatalogSelected { request },
-                        ))),
+                        value: query.clone(),
                     });
                 }
+                Some(request)
             });
+            if let Some(request) = request {
+                mark_discover_loading(&ui_weak);
+                clear_sync_state();
+                runtime.dispatch(RuntimeAction {
+                    field: Some(AppModelField::Discover),
+                    action: Action::Load(ActionLoad::CatalogWithFilters(Some(CatalogSelected {
+                        request,
+                    }))),
+                });
+            } else {
+                tracing::warn!(query = %query, "discover search could not build a catalog request");
+            }
+        }
+    });
+
+    ui.on_discover_retry({
+        let runtime = runtime.clone();
+        let ui_weak = ui_weak.clone();
+        move || {
+            let request = runtime.model().ok().and_then(|model| {
+                model
+                    .discover
+                    .selected
+                    .as_ref()
+                    .map(|selected| selected.request.clone())
+            });
+            if let Some(request) = request {
+                mark_discover_loading(&ui_weak);
+                clear_sync_state();
+                runtime.dispatch(RuntimeAction {
+                    field: Some(AppModelField::Discover),
+                    action: Action::Load(ActionLoad::CatalogWithFilters(Some(CatalogSelected {
+                        request,
+                    }))),
+                });
+            } else {
+                tracing::warn!("discover retry requested without a selected catalog");
+            }
         }
     });
 
@@ -477,6 +657,10 @@ pub fn sync(
     pagination_gate().observe(PaginationScope::Discover, pagination_identity);
     ui.set_discover_has_next_page(pagination_identity.is_some());
 
+    let (is_loading, error_message) = discover_loading_and_error(discover);
+    ui.set_discover_loading(is_loading);
+    ui.set_discover_error(error_message.clone().into());
+
     // Calculate items count first to compute indices
     let estimated_count = {
         let _span = tracing::info_span!("compute_discover_metrics").entered();
@@ -521,14 +705,6 @@ pub fn sync(
         value
     };
 
-    let active_catalog = discover
-        .selectable
-        .catalogs
-        .iter()
-        .find(|c| c.selected)
-        .map(|c| c.catalog.clone())
-        .unwrap_or_else(|| "".to_string());
-
     let mut active_genre = String::new();
     if let Some(genre_extra) = discover.selectable.extra.iter().find(|e| e.name == "genre") {
         for opt in &genre_extra.options {
@@ -540,7 +716,7 @@ pub fn sync(
         }
     }
 
-    let (selected_addon_installed, selected_addon_name) = runtime
+    let (selected_addon_installed, selected_addon_name, installed_addons) = runtime
         .model()
         .ok()
         .map(|model| {
@@ -568,12 +744,24 @@ pub fn sync(
                         .map(|addon| addon.manifest.name.clone())
                 })
                 .unwrap_or_default();
-            (installed, name)
+            let addons = model.ctx.profile.addons.clone();
+            (installed, name, addons)
         })
-        .unwrap_or((true, String::new()));
+        .unwrap_or((true, String::new(), Vec::new()));
+
+    let catalog_labels = format_catalog_labels(&discover.selectable.catalogs, &installed_addons);
+    let active_catalog = discover
+        .selectable
+        .catalogs
+        .iter()
+        .position(|catalog| catalog.selected)
+        .and_then(|index| catalog_labels.get(index).cloned())
+        .unwrap_or_default();
 
     let mut fingerprint = Fingerprint::new();
     fingerprint.usize(columns);
+    fingerprint.bool(is_loading);
+    fingerprint.str(&error_message);
     fingerprint.str(&active_type);
     fingerprint.str(&active_catalog);
     fingerprint.str(&active_genre);
@@ -583,9 +771,15 @@ pub fn sync(
         fingerprint.str(&selectable_type.r#type);
         fingerprint.bool(selectable_type.selected);
     }
-    for catalog in &discover.selectable.catalogs {
+    for (index, catalog) in discover.selectable.catalogs.iter().enumerate() {
         fingerprint.str(&catalog.catalog);
+        fingerprint.str(catalog.request.base.as_str());
+        fingerprint.str(&catalog.request.path.id);
+        fingerprint.str(&catalog.request.path.r#type);
         fingerprint.bool(catalog.selected);
+        if let Some(label) = catalog_labels.get(index) {
+            fingerprint.str(label);
+        }
     }
     for extra in &discover.selectable.extra {
         fingerprint.str(&extra.name);
@@ -603,9 +797,19 @@ pub fn sync(
         fingerprint.optional_str(item.release_info.as_deref());
         fingerprint.optional_str(item.behavior_hints.default_video_id.as_deref());
     }
-    if !sync_fingerprint_changed(&LAST_SYNC_STATE, fingerprint.finish()) {
+    let needs_rows = !raw_items.is_empty() && ui.get_discover_rows().row_count() == 0;
+    if !sync_fingerprint_changed(&LAST_SYNC_STATE, fingerprint.finish()) && !needs_rows {
         return;
     }
+    tracing::info!(
+        active_type = %active_type,
+        active_catalog = %active_catalog,
+        active_genre = %active_genre,
+        loading = is_loading,
+        items = raw_items.len(),
+        has_error = !error_message.is_empty(),
+        "discover synced"
+    );
 
     // 1. Sync Selectable Types
     let types: Vec<slint::SharedString> = discover
@@ -625,11 +829,9 @@ pub fn sync(
     ui.set_discover_active_type(active_type.into());
 
     // 2. Sync Selectable Catalogs
-    let catalogs: Vec<slint::SharedString> = discover
-        .selectable
-        .catalogs
+    let catalogs: Vec<slint::SharedString> = catalog_labels
         .iter()
-        .map(|c| slint::SharedString::from(&c.catalog))
+        .map(|label| slint::SharedString::from(label.as_str()))
         .collect();
     let catalogs_model = slint::VecModel::from(catalogs);
     ui.set_discover_catalogs(slint::ModelRc::new(catalogs_model));
@@ -719,4 +921,267 @@ fn prettify_extra_name(name: &str) -> String {
         first.make_ascii_uppercase();
     }
     label
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use stremio_core::{
+        models::{
+            catalog_with_filters::{Selectable, SelectableExtra},
+            common::ResourceLoadable,
+        },
+        types::addon::{ResourcePath, ResourceRequest},
+    };
+
+    fn resource_request(base: &str, r_type: &str, id: &str) -> ResourceRequest {
+        ResourceRequest {
+            base: url::Url::parse(base).expect("valid base URL"),
+            path: ResourcePath {
+                resource: "catalog".to_owned(),
+                r#type: r_type.to_owned(),
+                id: id.to_owned(),
+                extra: Vec::new(),
+            },
+        }
+    }
+
+    fn selectable_type(r_type: &str) -> SelectableType {
+        SelectableType {
+            r#type: r_type.to_owned(),
+            selected: false,
+            request: resource_request("https://example.com/manifest.json", r_type, "popular"),
+        }
+    }
+
+    fn selectable_catalog(name: &str, base: &str, id: &str) -> SelectableCatalog {
+        SelectableCatalog {
+            catalog: name.to_owned(),
+            selected: false,
+            request: resource_request(base, "sport", id),
+        }
+    }
+
+    fn descriptor(id: &str, name: &str, base: &str) -> Descriptor {
+        serde_json::from_value(serde_json::json!({
+            "manifest": {
+                "id": id,
+                "version": "1.0.0",
+                "name": name,
+                "types": ["sport"],
+                "resources": ["catalog"]
+            },
+            "transportUrl": base
+        }))
+        .expect("valid addon descriptor")
+    }
+
+    fn meta_item(id: &str) -> MetaItemPreview {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "type": "movie",
+            "name": id
+        }))
+        .expect("valid meta preview")
+    }
+
+    fn catalog_page(
+        content: Option<Loadable<Vec<MetaItemPreview>, ResourceError>>,
+    ) -> ResourceLoadable<Vec<MetaItemPreview>> {
+        ResourceLoadable {
+            request: resource_request("https://example.com/manifest.json", "movie", "popular"),
+            content,
+        }
+    }
+
+    fn discover_model(
+        selected: Option<CatalogSelected>,
+        catalog: Vec<ResourceLoadable<Vec<MetaItemPreview>>>,
+        types: Vec<SelectableType>,
+    ) -> CatalogWithFilters<MetaItemPreview> {
+        CatalogWithFilters {
+            selected,
+            selectable: Selectable {
+                types,
+                catalogs: Vec::new(),
+                extra: Vec::<SelectableExtra>::new(),
+                next_page: None,
+            },
+            catalog,
+        }
+    }
+
+    #[test]
+    fn resolve_selectable_type_matches_core_types_and_aliases() {
+        let types = vec![
+            selectable_type("movie"),
+            selectable_type("series"),
+            selectable_type("tv"),
+            selectable_type("sport"),
+            selectable_type("channel"),
+            selectable_type("anime"),
+            selectable_type("other"),
+        ];
+        let resolved = |input: &str| {
+            resolve_selectable_type(&types, input).map(|selectable| selectable.r#type.as_str())
+        };
+
+        assert_eq!(resolved("Movie"), Some("movie"));
+        assert_eq!(resolved("  movie  "), Some("movie"));
+        assert_eq!(resolved("Movies"), Some("movie"));
+        assert_eq!(resolved("Series"), Some("series"));
+        assert_eq!(resolved("Sport"), Some("sport"));
+        assert_eq!(resolved("TV"), Some("tv"));
+        assert_eq!(resolved("TV channel"), Some("tv"));
+        assert_eq!(resolved("TV Channel"), Some("tv"));
+        assert_eq!(resolved("Channel"), Some("channel"));
+        assert_eq!(resolved("Anime"), Some("anime"));
+        assert_eq!(resolved("Others"), Some("other"));
+        assert_eq!(resolved("Not A Real Type"), None);
+        assert_eq!(resolved(""), None);
+    }
+
+    #[test]
+    fn format_catalog_labels_disambiguates_duplicate_names() {
+        let one = descriptor(
+            "com.example.one",
+            "Sports One",
+            "https://one.example/manifest.json",
+        );
+        let two = descriptor(
+            "com.example.two",
+            "Sports Two",
+            "https://two.example/manifest.json",
+        );
+        let addons = vec![one.clone(), two.clone()];
+
+        let unique = format_catalog_labels(
+            &[
+                selectable_catalog("Popular", "https://one.example/manifest.json", "popular"),
+                selectable_catalog("Featured", "https://two.example/manifest.json", "featured"),
+            ],
+            &addons,
+        );
+        assert_eq!(unique, vec!["Popular", "Featured"]);
+
+        let duplicates = format_catalog_labels(
+            &[
+                selectable_catalog("Live Now", "https://one.example/manifest.json", "live-one"),
+                selectable_catalog("Live Channels", "https://one.example/manifest.json", "channels"),
+                selectable_catalog("Live Now", "https://two.example/manifest.json", "live-two"),
+            ],
+            &addons,
+        );
+        assert_eq!(
+            duplicates,
+            vec![
+                "Live Now · Sports One",
+                "Live Channels",
+                "Live Now · Sports Two"
+            ]
+        );
+
+        // Two different addons sharing even the same display name still get
+        // distinct, selectable labels.
+        let same_name = vec![
+            descriptor(
+                "com.example.one",
+                "Sports",
+                "https://one.example/manifest.json",
+            ),
+            descriptor(
+                "com.example.two",
+                "Sports",
+                "https://two.example/manifest.json",
+            ),
+        ];
+        let identical = format_catalog_labels(
+            &[
+                selectable_catalog("Live Now", "https://one.example/manifest.json", "live-one"),
+                selectable_catalog("Live Now", "https://two.example/manifest.json", "live-two"),
+            ],
+            &same_name,
+        );
+        assert_eq!(
+            identical,
+            vec!["Live Now · Sports #1", "Live Now · Sports #2"]
+        );
+    }
+
+    #[test]
+    fn discover_loading_and_error_covers_all_states() {
+        let types = vec![selectable_type("movie")];
+        let selected = CatalogSelected {
+            request: resource_request("https://example.com/manifest.json", "movie", "popular"),
+        };
+
+        let (loading, error) =
+            discover_loading_and_error(&CatalogWithFilters::<MetaItemPreview>::default());
+        assert!(!loading);
+        assert_eq!(error, "");
+
+        let loading_model = discover_model(
+            Some(selected.clone()),
+            vec![catalog_page(Some(Loadable::Loading))],
+            types.clone(),
+        );
+        assert_eq!(discover_loading_and_error(&loading_model), (true, String::new()));
+
+        let pending_model = discover_model(
+            Some(selected.clone()),
+            vec![catalog_page(None)],
+            types.clone(),
+        );
+        assert_eq!(discover_loading_and_error(&pending_model), (true, String::new()));
+
+        let no_selection_model = discover_model(None, Vec::new(), types.clone());
+        assert_eq!(
+            discover_loading_and_error(&no_selection_model),
+            (true, String::new())
+        );
+
+        let error_model = discover_model(
+            Some(selected.clone()),
+            vec![catalog_page(Some(Loadable::Err(
+                ResourceError::UnexpectedResponse("boom".to_owned()),
+            )))],
+            types.clone(),
+        );
+        assert_eq!(
+            discover_loading_and_error(&error_model),
+            (
+                false,
+                "UnexpectedResponse: boom".to_owned()
+            )
+        );
+
+        let empty_content_model = discover_model(
+            Some(selected.clone()),
+            vec![catalog_page(Some(Loadable::Err(
+                ResourceError::EmptyContent,
+            )))],
+            types.clone(),
+        );
+        assert_eq!(
+            discover_loading_and_error(&empty_content_model),
+            (false, String::new())
+        );
+
+        let ready_empty_model = discover_model(
+            Some(selected.clone()),
+            vec![catalog_page(Some(Loadable::Ready(Vec::new())))],
+            types.clone(),
+        );
+        assert_eq!(
+            discover_loading_and_error(&ready_empty_model),
+            (false, String::new())
+        );
+
+        let ready_model = discover_model(
+            Some(selected),
+            vec![catalog_page(Some(Loadable::Ready(vec![meta_item("tt1")])))],
+            types,
+        );
+        assert_eq!(discover_loading_and_error(&ready_model), (false, String::new()));
+    }
 }

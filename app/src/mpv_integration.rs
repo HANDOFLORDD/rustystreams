@@ -46,6 +46,9 @@ use crate::{
 use core_env::DesktopEnv;
 
 const PLAYER_DEVICE: &str = "libmpv";
+/// Hard upper bound on waiting for a stream's first `FileLoaded` event before
+/// surfacing an actionable timeout error instead of an infinite spinner.
+const PLAYBACK_STARTUP_TIMEOUT: Duration = Duration::from_secs(18);
 
 type SharedPlaybackState = Arc<RwLock<Arc<PlaybackState>>>;
 type SharedShaderCoordinator = Arc<Mutex<crate::shaders::ShaderCoordinator>>;
@@ -1054,6 +1057,7 @@ struct SessionState {
     episode_selector_fingerprint: Option<SyncFingerprint>,
     recovery: crate::player_features::RecoveryState,
     recovery_task: Option<tokio::task::JoinHandle<()>>,
+    startup_watchdog_task: Option<tokio::task::JoinHandle<()>>,
     sleep_timer: Option<crate::player_features::SleepTimerState>,
     sleep_task: Option<tokio::task::JoinHandle<()>>,
     preserve_end_timer_for_next_load: bool,
@@ -1141,11 +1145,12 @@ impl SessionState {
             })
             .count();
         for subtitle in &self.subtitle_catalog {
-            if subtitle.origin == STREAM_SUBTITLE_ORIGIN && stream_added < 4 {
-                if self.loaded_subtitle_urls.insert(subtitle.url.clone()) {
-                    selected.push((subtitle.clone(), false));
-                    stream_added += 1;
-                }
+            if subtitle.origin == STREAM_SUBTITLE_ORIGIN
+                && stream_added < 4
+                && self.loaded_subtitle_urls.insert(subtitle.url.clone())
+            {
+                selected.push((subtitle.clone(), false));
+                stream_added += 1;
             }
         }
         // Auto-select at most 1 best matching addon subtitle for the user's
@@ -1157,19 +1162,18 @@ impl SessionState {
             && let Some(pref) = preferred_language
                 .map(str::trim)
                 .filter(|lang| !lang.is_empty() && !lang.eq_ignore_ascii_case("none"))
-        {
-            if let Some(best) = self.subtitle_catalog.iter().find(|subtitle| {
+            && let Some(best) = self.subtitle_catalog.iter().find(|subtitle| {
                 subtitle.origin != STREAM_SUBTITLE_ORIGIN
                     && !self.loaded_subtitle_urls.contains(&subtitle.url)
                     && subtitle
                         .language
                         .as_deref()
                         .is_some_and(|lang| languages_match(lang, pref))
-            }) {
-                self.auto_addon_subtitle_requested = true;
-                self.loaded_subtitle_urls.insert(best.url.clone());
-                selected.push((best.clone(), true));
-            }
+            })
+        {
+            self.auto_addon_subtitle_requested = true;
+            self.loaded_subtitle_urls.insert(best.url.clone());
+            selected.push((best.clone(), true));
         }
         selected
     }
@@ -2126,9 +2130,12 @@ impl NativePlaybackBridge {
             ui.set_error_message("The downloaded media file is no longer available.".into());
             return;
         }
-        {
+        let generation = {
             let mut session = lock_session(&self.session);
             if let Some(task) = session.recovery_task.take() {
+                task.abort();
+            }
+            if let Some(task) = session.startup_watchdog_task.take() {
                 task.abort();
             }
             if let Some(task) = session.tidb_task.take() {
@@ -2148,7 +2155,8 @@ impl NativePlaybackBridge {
             session.episode_selector_meta_id = None;
             session.episode_selector_video_id = None;
             session.episode_selector_fingerprint = None;
-        }
+            session.playback_generation
+        };
         self.ui_state_scheduler.reset_projection();
         self.core.dispatch(RuntimeAction {
             field: Some(AppModelField::Player),
@@ -2180,6 +2188,13 @@ impl NativePlaybackBridge {
             url,
             start_at: None,
         }));
+        schedule_startup_watchdog(
+            &self.session,
+            Some(self.controller.clone()),
+            &ui.as_weak(),
+            &self.runtime_handle,
+            generation,
+        );
     }
 
     /// Starts the embedded stream-server for a stream that needs a local URL,
@@ -2469,6 +2484,9 @@ impl NativePlaybackBridge {
                 if let Some(task) = session.recovery_task.take() {
                     task.abort();
                 }
+                if let Some(task) = session.startup_watchdog_task.take() {
+                    task.abort();
+                }
                 session.recovery.reset_for_source();
                 let preserve_end_timer = session.preserve_end_timer_for_next_load;
                 session.preserve_end_timer_for_next_load = false;
@@ -2516,6 +2534,13 @@ impl NativePlaybackBridge {
                 &self.controller,
                 PlaybackCommand::Load { url, start_at },
                 ui,
+            );
+            schedule_startup_watchdog(
+                &self.session,
+                Some(self.controller.clone()),
+                ui,
+                &self.runtime_handle,
+                generation,
             );
             let ui_for_update = ui.clone();
             let navigation_for_update = navigation.clone();
@@ -3970,11 +3995,58 @@ impl NativePlaybackBridge {
         if let Some(task) = session.recovery_task.take() {
             task.abort();
         }
+        if let Some(task) = session.startup_watchdog_task.take() {
+            task.abort();
+        }
         cancel_sleep_timer(&mut session);
         drop(session);
         if let Some(task) = lock_autohide_task(&self.autohide_task).take() {
             task.abort();
         }
+    }
+}
+
+/// Arms a non-blocking 18-second watchdog for the current playback generation.
+/// If libmpv neither loads the file nor emits an error in time, cancels the
+/// hung connection and surfaces an actionable error instead of spinning forever.
+fn schedule_startup_watchdog(
+    session: &Arc<Mutex<SessionState>>,
+    controller: Option<PlaybackController>,
+    ui: &slint::Weak<MainWindow>,
+    runtime_handle: &tokio::runtime::Handle,
+    generation: u64,
+) {
+    let task_session = session.clone();
+    let task_ui = ui.clone();
+    let task = runtime_handle.spawn(async move {
+        tokio::time::sleep(PLAYBACK_STARTUP_TIMEOUT).await;
+        let still_waiting = {
+            let mut current = lock_session(&task_session);
+            let waiting = current.playback_generation == generation && !current.media_loaded;
+            if waiting {
+                current.startup_watchdog_task = None;
+            }
+            waiting
+        };
+        if !still_waiting {
+            return;
+        }
+        tracing::warn!(
+            generation,
+            timeout_secs = PLAYBACK_STARTUP_TIMEOUT.as_secs(),
+            "playback startup timed out before first frame"
+        );
+        if let Some(controller) = controller {
+            log_command(controller.send(PlaybackCommand::Stop));
+        }
+        show_player_error(
+            &task_ui,
+            "Stream timed out while connecting. Try another source.".to_owned(),
+        );
+    });
+    let mut current = lock_session(session);
+    if let Some(previous) = current.startup_watchdog_task.replace(task) {
+        previous.abort();
     }
 }
 
@@ -4035,6 +4107,7 @@ fn schedule_automatic_recovery(
             tracing::debug!(generation, "discarded stale playback recovery callback");
             return;
         }
+        let ui_for_watchdog = task_ui.clone();
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(ui) = task_ui.upgrade() {
                 ui.set_player_error("".into());
@@ -4043,6 +4116,13 @@ fn schedule_automatic_recovery(
             }
         });
         log_command(controller.send(PlaybackCommand::Load { url, start_at }));
+        schedule_startup_watchdog(
+            &task_session,
+            Some(controller),
+            &ui_for_watchdog,
+            &tokio::runtime::Handle::current(),
+            generation,
+        );
     });
     lock_session(session).recovery_task = Some(task);
     RecoveryDisposition::Scheduled
@@ -4193,6 +4273,9 @@ fn handle_event(
                 subtitle_auto_prefs(core, &snapshot);
             let (load_elapsed_ms, thumbnail_source, pause_restore, auto_subtitles) = {
                 let mut session = lock_session(session);
+                if let Some(task) = session.startup_watchdog_task.take() {
+                    task.abort();
+                }
                 session.media_loaded = true;
                 (
                     session
@@ -4245,6 +4328,9 @@ fn handle_event(
             }
         }
         PlaybackEvent::Ended { reason, error } => {
+            if let Some(task) = lock_session(session).startup_watchdog_task.take() {
+                task.abort();
+            }
             tracing::info!(?reason, error = error.as_deref(), "MPV playback ended");
             if reason == EndReason::Eof {
                 dispatch_player(core, ActionPlayer::Ended);
@@ -4418,6 +4504,9 @@ fn handle_event(
         }
         PlaybackEvent::Warning(error) => tracing::warn!(%error, "MPV command failed"),
         PlaybackEvent::Error(error) => {
+            if let Some(task) = lock_session(session).startup_watchdog_task.take() {
+                task.abort();
+            }
             tracing::error!(%error, "MPV playback error");
             match schedule_automatic_recovery(
                 &read_state(state_slot),
@@ -6205,6 +6294,9 @@ fn unload_player(
         task.abort();
     }
     if let Some(task) = current.recovery_task.take() {
+        task.abort();
+    }
+    if let Some(task) = current.startup_watchdog_task.take() {
         task.abort();
     }
     cancel_sleep_timer(&mut current);

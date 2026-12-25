@@ -325,10 +325,13 @@ pub(crate) fn project_catalog_section(
 ) -> Option<BoardSection> {
     let first_page = catalog.first()?;
     let request = &first_page.request;
+    // Keep the section even when a catalog legitimately returns empty content:
+    // dropping it mid-load shrinks the section list, resets the virtualized
+    // board model, and snaps the user's scroll position back to the top.
     let (loading, error_message, project_items) = match &first_page.content {
         None | Some(Loadable::Loading) => (true, String::new(), false),
         Some(Loadable::Ready(_)) => (false, String::new(), true),
-        Some(Loadable::Err(ResourceError::EmptyContent)) => return None,
+        Some(Loadable::Err(ResourceError::EmptyContent)) => (false, String::new(), false),
         Some(Loadable::Err(error)) => (false, error.to_string(), false),
     };
 

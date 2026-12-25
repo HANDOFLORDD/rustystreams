@@ -99,6 +99,40 @@ pub use discord::DiscordRpc;
 pub use navigation::{DetailsPresentation, NavigationController, NavigationIntent, Tab};
 
 fn main() {
+    if let Some(arg) = std::env::args().nth(1) {
+        use std::io::Write as _;
+        match arg.as_str() {
+            "--version" | "-V" => {
+                let mut out = std::io::stdout().lock();
+                let _ = writeln!(out, "RustyStreams {}", env!("CARGO_PKG_VERSION"));
+                let _ = out.flush();
+                return;
+            }
+            "--help" | "-h" => {
+                let mut out = std::io::stdout().lock();
+                let _ = writeln!(
+                    out,
+                    "RustyStreams {} — Native Rust desktop client for Stremio addons (GPL-3.0-only)\n\
+                     \n\
+                     USAGE:\n\
+                       rustystreams [OPTIONS] [URL]\n\
+                     \n\
+                     OPTIONS:\n\
+                       -h, --help          Print this help message and exit\n\
+                       -V, --version       Print version information and exit\n\
+                           --start-hidden  Start minimized to the system tray\n\
+                     \n\
+                     ARGS:\n\
+                       [URL]               Optional stremio:// or magnet: link to open",
+                    env!("CARGO_PKG_VERSION")
+                );
+                let _ = out.flush();
+                return;
+            }
+            _ => {}
+        }
+    }
+
     match crash_handler::run_helper_from_args() {
         Ok(true) => return,
         Ok(false) => {}
@@ -121,13 +155,15 @@ fn main() {
         }
     };
     let result = runtime.block_on(run_application());
-    // Never let a lingering blocking task keep the process alive on exit.
-    runtime.shutdown_timeout(Duration::from_secs(2));
+    // Detach any lingering background HTTP/addon tasks instead of letting them
+    // wake up after `rx` has been dropped and panic inside `stremio-core`.
+    runtime.shutdown_background();
     if let Err(error) = result {
         tracing::error!(error = ?error, "RustyStreams exited with an error");
         report_fatal_startup_error(&format!("{error:#}"));
         std::process::exit(1);
     }
+    std::process::exit(0);
 }
 
 /// Last-resort startup error reporting: the tracing logger may not be running
@@ -220,6 +256,7 @@ async fn run_app(
         initial_command,
         commands,
         start_hidden,
+        listener_task,
     } = primary_instance;
 
     slint::BackendSelector::new()
@@ -322,6 +359,9 @@ async fn run_app(
 
     tracing::info!("RustyStreams GUI loop starting...");
     let ui_result = tokio::task::block_in_place(slint::run_event_loop);
+    // Stop accepting single-instance activation requests as soon as the UI
+    // loop exits so a relaunch never races with teardown on port 35984.
+    listener_task.abort();
     if let Some(reporter) = performance_reporter {
         reporter.abort();
     }
@@ -405,15 +445,11 @@ impl AppSession {
         if let Err(error) = self.local_server.shutdown_blocking(SHUTDOWN_SERVER_TIMEOUT) {
             tracing::warn!(%error, "embedded stream-server did not stop in time; continuing exit");
         }
-        let db_closed = tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(async {
-                tokio::time::timeout(SHUTDOWN_DB_TIMEOUT, db::close_and_checkpoint_db())
-                    .await
-                    .is_ok()
-            })
-        });
-        if !db_closed {
-            tracing::warn!("database checkpoint exceeded the shutdown timeout");
+        let runtime_handle = tokio::runtime::Handle::current();
+        if let Err(error) = join_with_timeout("database", SHUTDOWN_DB_TIMEOUT, move || {
+            runtime_handle.block_on(db::close_and_checkpoint_db());
+        }) {
+            tracing::warn!(%error, "database checkpoint exceeded the shutdown timeout");
         }
         tracing::info!("RustyStreams shutdown complete");
         Ok(())
@@ -714,6 +750,9 @@ async fn finish_startup(
             if let Some(ui) = ui_weak_tab.upgrade() {
                 navigation_tab.dispatch_and_project(&ui, NavigationIntent::SelectTab(selected_tab));
                 ui.set_loading(false);
+                if selected_tab == Tab::Calendar {
+                    models::calendar::ensure_loaded(&rt);
+                }
                 sync_tab_from_model(selected_tab, &rt, &ui, &ui_weak_tab, &navigation_tab);
                 match selected_tab {
                     Tab::Movies => ui.invoke_discover_type_changed("movie".into()),
@@ -732,12 +771,6 @@ async fn finish_startup(
                         });
                     }
                     _ => {}
-                }
-            }
-            if selected_tab == Tab::Calendar {
-                let loading = models::calendar::ensure_loaded(&rt);
-                if loading && let Some(ui) = ui_weak_tab.upgrade() {
-                    ui.set_calendar_loading(true);
                 }
             }
         });
@@ -2170,6 +2203,7 @@ fn sync_tab_from_model(
 
     match tab {
         Tab::Board => {
+            models::board::clear_sync_state();
             let snapshot = runtime.model().ok().map(|model| {
                 (
                     model.continue_watching_preview.clone(),
@@ -2183,6 +2217,18 @@ fn sync_tab_from_model(
         }
         Tab::Discover | Tab::Movies | Tab::Shows | Tab::Anime | Tab::Kids => {
             crate::models::discover::clear_sync_state();
+            let needs_load = tab == Tab::Discover
+                && runtime.model().ok().is_some_and(|model| {
+                    model.discover.selected.is_none() || model.discover.catalog.is_empty()
+                });
+            if needs_load {
+                runtime.dispatch(stremio_core::runtime::RuntimeAction {
+                    field: Some(AppModelField::Discover),
+                    action: stremio_core::runtime::msg::Action::Load(
+                        stremio_core::runtime::msg::ActionLoad::CatalogWithFilters(None),
+                    ),
+                });
+            }
             if let Some(discover) = runtime.model().ok().map(|model| model.discover.clone()) {
                 models::discover::sync(ui, &discover, ui_weak, runtime, navigation);
             }
@@ -2214,6 +2260,7 @@ fn sync_tab_from_model(
             }
         }
         Tab::Calendar => {
+            models::calendar::clear_sync_state();
             if let Some(calendar) = runtime.model().ok().map(|model| model.calendar.clone()) {
                 models::calendar::sync(ui, &calendar, ui_weak);
             }

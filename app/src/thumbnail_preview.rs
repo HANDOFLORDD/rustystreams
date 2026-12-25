@@ -108,10 +108,10 @@ impl ThumbnailPreview {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
         *lock_controller(&self.shared.controller) = None;
-        if let Some(runtime) = runtime {
-            if let Err(error) = runtime.shutdown() {
-                tracing::debug!(%error, "thumbnail worker did not stop cleanly");
-            }
+        if let Some(runtime) = runtime
+            && let Err(error) = runtime.shutdown()
+        {
+            tracing::debug!(%error, "thumbnail worker did not stop cleanly");
         }
         let mut coordinator = self.coordinator();
         coordinator.worker_ready = false;

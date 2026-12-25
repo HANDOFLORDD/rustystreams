@@ -41,14 +41,16 @@ export component MediaCatalogRow inherits MetaRow {
     if (root.loading) : HorizontalLayout {
         x: 0px;
         y: 0px;
-        spacing: 0.5 * root.unit;
+        spacing: 0px;
 
         for _idx in 8 : Rectangle {
             width: root.card-width;
             height: root.card-height;
             background: transparent;
 
-            property <length> poster-w: max(0px, parent.width - 2 * root.unit);
+            // `parent` is the HorizontalLayout spanning the whole row; use this
+            // card's own width so each skeleton matches a real MediaCard.
+            property <length> poster-w: max(0px, self.width - 2 * root.unit);
             property <length> poster-h: root.poster-shape == "landscape"
                 ? poster-w * Theme.landscape-shape-ratio
                 : (root.poster-shape == "square" ? poster-w : poster-w * Theme.poster-shape-ratio);

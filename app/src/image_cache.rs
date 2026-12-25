@@ -875,7 +875,7 @@ mod tests {
         // 800x1600 portrait poster: must shrink to fit the 320x480 poster box.
         let (w, h) = (800u32, 1600u32);
         let mut rgba = vec![0u8; (w * h * 4) as usize];
-        for pixel in rgba.chunks_exact_mut(4) {
+        for pixel in rgba.as_chunks_mut::<4>().0 {
             pixel[3] = 255;
         }
         let mut encoded = Vec::new();

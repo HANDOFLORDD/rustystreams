@@ -116,7 +116,7 @@ pub fn handle(
             ui.invoke_tab_changed(Tab::Discover.index());
             crate::models::discover::clear_sync_state();
             runtime.dispatch(RuntimeAction {
-                field: None,
+                field: Some(AppModelField::Discover),
                 action: Action::Load(ActionLoad::CatalogWithFilters(Some(CatalogSelected {
                     request,
                 }))),
@@ -176,7 +176,7 @@ fn parse_command(command: AppCommand) -> anyhow::Result<DeepLink> {
             } else {
                 let title = url
                     .path_segments()
-                    .and_then(|segments| segments.filter(|s| !s.is_empty()).next_back())
+                    .and_then(|mut segments| segments.rfind(|s| !s.is_empty()))
                     .map(decode_segment)
                     .transpose()?
                     .unwrap_or_else(|| "Stream".to_owned());
