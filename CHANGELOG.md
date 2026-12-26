@@ -2,6 +2,14 @@
 
 This file records notable changes to RustyStreams (and retains the upstream Stremio Native history below for GPL-3.0 transparency).
 
+## RustyStreams 1.0.8 - 2026-12-26
+
+### Smart Spoiler Blur & Security Hardening
+
+- **Smart Spoiler Blur for unwatched episodes:** Wired real pure-Rust Gaussian-blurred thumbnails (`ImageVariant::SpoilerBlur`) across the **Details episode list**, **Player episode drawer**, and **Up Next** popups with zero spoiler flash and zero extra network requests.
+- **Helpful, non-annoying behavior:** Automatically keeps watched episodes, already-started episodes (`progress > 0`), and the currently playing episode crisp; adds a 1-click **Hide Spoilers** quick toggle right beside the episode search bar on Details (synced with **Settings → Interface** and **Settings → Player**), a working click-only **Peek** eye button in the top-right corner of individual blurred thumbnails (including Up Next cards) that never accidentally opens the episode, and a subtle once-per-session floating hint (*"Blur next episode is on. You can turn it off in Settings"*) with a glowing orange **Settings** shortcut that jumps straight to and highlights the blur toggle.
+- **Dependency, supply-chain & repository hygiene:** Upgraded `zip` to `9.10.1` and `self_update` to `1.4.0` (resolving `RUSTSEC-2026-0369`, `RUSTSEC-2026-0545`, and `RUSTSEC-2026-0546`), updated 23 transitive crates (`rustls`, `h2`, `tokio`, `serde`, `serde_json`, `url`, `pulldown-cmark`, `webbrowser`, and all yanked crates), added HTTPS `SHA2-256SUMS` verification before installing managed `yt-dlp`, normalized non-UTF-8 C++ comments in vendored `unrar`, and removed stale `.gitmodules` and unused upstream helper scripts/binaries/sub-crates (`install-stremio-runtime-stub.ps1`, `mpv-runtime.yml`, `stremio-runtime-stub`, `updater-helper`, `flatpak-builder-tools`, and the unused Android Gradle wrapper).
+
 ## RustyStreams 1.0.7 - 2026-12-25
 
 ### Catalog, Playback & Reliability Overhaul

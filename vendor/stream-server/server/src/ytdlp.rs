@@ -173,9 +173,45 @@ fn asset_name() -> Result<&'static str> {
     })
 }
 
+fn parse_sha256_manifest(manifest: &str, asset: &str) -> Option<String> {
+    for line in manifest.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(hash) = parts.next() else {
+            continue;
+        };
+        let Some(name) = parts.next() else {
+            continue;
+        };
+        let normalized_name = name.trim_start_matches('*').trim_start_matches("./");
+        if normalized_name == asset
+            && hash.len() == 64
+            && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
 async fn download(target: &Path) -> Result<()> {
+    use sha2::{Digest as _, Sha256};
+
     let asset = asset_name()?;
-    let url = format!("https://github.com/yt-dlp/yt-dlp/releases/latest/download/{asset}");
+    let base = "https://github.com/yt-dlp/yt-dlp/releases/latest/download";
+    let checksums_url = format!("{base}/SHA2-256SUMS");
+    let url = format!("{base}/{asset}");
+
+    info!(%checksums_url, "fetching yt-dlp SHA-256 manifest");
+    let manifest_text = reqwest::get(&checksums_url)
+        .await
+        .with_context(|| format!("could not reach {checksums_url}"))?
+        .error_for_status()
+        .with_context(|| format!("unexpected response from {checksums_url}"))?
+        .text()
+        .await
+        .context("could not read yt-dlp SHA2-256SUMS")?;
+    let expected_sha256 = parse_sha256_manifest(&manifest_text, asset)
+        .ok_or_else(|| anyhow!("SHA2-256SUMS did not list a valid SHA-256 digest for {asset}"))?;
 
     info!(%url, "downloading yt-dlp");
     let response = reqwest::get(&url)
@@ -184,6 +220,13 @@ async fn download(target: &Path) -> Result<()> {
         .error_for_status()
         .with_context(|| format!("unexpected response from {url}"))?;
     let bytes = response.bytes().await.context("could not read yt-dlp")?;
+
+    let actual_sha256 = hex::encode(Sha256::digest(&bytes));
+    if actual_sha256 != expected_sha256 {
+        anyhow::bail!(
+            "yt-dlp SHA-256 verification failed for {asset}: expected {expected_sha256}, got {actual_sha256}"
+        );
+    }
 
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)?;
@@ -204,7 +247,7 @@ async fn download(target: &Path) -> Result<()> {
     std::fs::rename(&staging, target)
         .with_context(|| format!("could not install {}", target.display()))?;
 
-    info!(path = %target.display(), bytes = bytes.len(), "yt-dlp installed");
+    info!(path = %target.display(), bytes = bytes.len(), sha256 = %actual_sha256, "yt-dlp verified and installed");
     Ok(())
 }
 
@@ -220,6 +263,21 @@ pub fn command(binary: &Path) -> tokio::process::Command {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_sha256_manifest_extracts_matching_asset_hash() {
+        let sample = "\
+0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  yt-dlp_linux
+ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef0123456789  *yt-dlp.exe
+not-a-valid-hash  yt-dlp_macos
+";
+        assert_eq!(
+            parse_sha256_manifest(sample, "yt-dlp.exe").as_deref(),
+            Some("abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789")
+        );
+        assert_eq!(parse_sha256_manifest(sample, "yt-dlp_macos"), None);
+        assert_eq!(parse_sha256_manifest(sample, "missing.exe"), None);
+    }
 
     #[test]
     fn asset_is_known_for_the_host_platform() {

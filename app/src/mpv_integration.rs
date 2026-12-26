@@ -1313,6 +1313,7 @@ struct PlayerEpisodeProjection {
     is_upcoming: bool,
     is_watched: bool,
     is_scheduled: bool,
+    blur_spoiler: bool,
     progress: f32,
     can_play: bool,
 }
@@ -1327,6 +1328,7 @@ struct PlayerEpisodeSelectorProjection {
     has_next_episode: bool,
     next_episode_title: String,
     next_episode_thumbnail_url: String,
+    next_episode_blur_spoiler: bool,
     series_name: String,
     series_runtime: String,
     series_release_year: String,
@@ -1406,6 +1408,7 @@ fn player_episode_selector_projection(
     player: &Player,
     streams: &StreamsBucket,
     requested_season: Option<i32>,
+    hide_spoilers: bool,
 ) -> Option<PlayerEpisodeSelectorProjection> {
     let meta_item = player
         .meta_item
@@ -1466,12 +1469,32 @@ fn player_episode_selector_projection(
             }
         })
         .unwrap_or_default();
+    let next_episode_has_own_thumb = player
+        .next_video
+        .as_ref()
+        .and_then(|video| video.thumbnail.as_deref())
+        .is_some_and(|url| !url.is_empty());
     let next_episode_thumbnail_url = player
         .next_video
         .as_ref()
         .and_then(|video| video.thumbnail.clone())
         .or_else(|| meta_item.preview.poster.as_ref().map(ToString::to_string))
         .unwrap_or_default();
+    let next_episode_blur_spoiler = next_episode_has_own_thumb
+        && player.next_video.as_ref().is_some_and(|next_video| {
+            let next_watched = player
+                .watched
+                .as_ref()
+                .map(|watched| watched.get_video(&next_video.id))
+                .unwrap_or_default();
+            let next_progress = player
+                .library_item
+                .as_ref()
+                .filter(|item| item.state.video_id.as_deref() == Some(next_video.id.as_str()))
+                .map(|item| item.progress() as f32)
+                .unwrap_or_default();
+            crate::models::should_blur_episode(hide_spoilers, next_watched, next_progress, false)
+        });
     let series_name = meta_item.preview.name.clone();
     let series_runtime = meta_item.preview.runtime.clone().unwrap_or_default();
     let series_release_year = meta_item
@@ -1486,8 +1509,10 @@ fn player_episode_selector_projection(
         .as_ref()
         .map(ToString::to_string)
         .unwrap_or_default();
+    fingerprint.bool(hide_spoilers);
     fingerprint.str(&next_episode_title);
     fingerprint.str(&next_episode_thumbnail_url);
+    fingerprint.bool(next_episode_blur_spoiler);
     fingerprint.str(&series_name);
     fingerprint.str(&series_runtime);
     fingerprint.str(&series_release_year);
@@ -1531,6 +1556,13 @@ fn player_episode_selector_projection(
                 meta_id: meta_item.preview.id.clone(),
                 video_id: video.id.clone(),
             });
+            let is_active_ep = video.id == active_video_id;
+            let blur_spoiler = crate::models::should_blur_episode(
+                hide_spoilers,
+                is_watched,
+                progress,
+                is_active_ep,
+            ) && !crate::models::is_episode_peeked(&video.id);
 
             fingerprint.str(&video.id);
             fingerprint.str(&video.title);
@@ -1540,6 +1572,7 @@ fn player_episode_selector_projection(
             fingerprint.bool(is_upcoming);
             fingerprint.bool(is_watched);
             fingerprint.bool(is_scheduled);
+            fingerprint.bool(blur_spoiler);
             fingerprint.bool(can_play);
 
             PlayerEpisodeProjection {
@@ -1552,6 +1585,7 @@ fn player_episode_selector_projection(
                 is_upcoming,
                 is_watched,
                 is_scheduled,
+                blur_spoiler,
                 progress,
                 can_play,
             }
@@ -1574,6 +1608,7 @@ fn player_episode_selector_projection(
         has_next_episode: player.next_video.is_some(),
         next_episode_title,
         next_episode_thumbnail_url,
+        next_episode_blur_spoiler,
         series_name,
         series_runtime,
         series_release_year,
@@ -1590,8 +1625,11 @@ fn apply_player_episode_selector(
     projection: PlayerEpisodeSelectorProjection,
 ) {
     let next_episode_thumbnail_url = url::Url::parse(&projection.next_episode_thumbnail_url).ok();
-    let next_episode_poster =
-        crate::image_cache::get_poster_image(&next_episode_thumbnail_url, ui_weak);
+    let next_episode_poster = crate::image_cache::get_episode_thumbnail(
+        &next_episode_thumbnail_url,
+        projection.next_episode_blur_spoiler,
+        ui_weak,
+    );
     let series_logo_url = url::Url::parse(&projection.series_logo_url).ok();
     let series_logo = crate::image_cache::get_poster_image(&series_logo_url, ui_weak);
     let episodes = projection
@@ -1599,6 +1637,7 @@ fn apply_player_episode_selector(
         .into_iter()
         .map(|episode| {
             let thumbnail_url = url::Url::parse(&episode.thumbnail_url).ok();
+            let blur_spoiler = episode.blur_spoiler;
             EpisodeItem {
                 id: episode.id.into(),
                 title: episode.title.into(),
@@ -1608,12 +1647,17 @@ fn apply_player_episode_selector(
                     .map(url::Url::as_str)
                     .unwrap_or_default()
                     .into(),
-                thumbnail: crate::image_cache::get_poster_image(&thumbnail_url, ui_weak),
+                thumbnail: crate::image_cache::get_episode_thumbnail(
+                    &thumbnail_url,
+                    blur_spoiler,
+                    ui_weak,
+                ),
                 season: episode.season,
                 episode_num: episode.episode_num,
                 is_upcoming: episode.is_upcoming,
                 is_watched: episode.is_watched,
                 is_scheduled: episode.is_scheduled,
+                blur_spoiler,
                 progress: episode.progress,
                 can_play: episode.can_play,
             }
@@ -1628,6 +1672,8 @@ fn apply_player_episode_selector(
     ui.set_player_active_video_id(projection.active_video_id.into());
     ui.set_player_has_next_episode(projection.has_next_episode);
     ui.set_player_next_episode_title(projection.next_episode_title.into());
+    ui.set_player_next_episode_thumbnail_url(projection.next_episode_thumbnail_url.into());
+    ui.set_player_next_episode_blur_spoiler(projection.next_episode_blur_spoiler);
     ui.set_player_next_episode_poster(next_episode_poster);
     ui.set_player_series_name(projection.series_name.as_str().into());
     ui.set_player_next_series_name(projection.series_name.into());
@@ -1647,6 +1693,8 @@ fn clear_player_episode_selector(ui: &MainWindow) {
     ui.set_player_active_episode_idx(0);
     ui.set_player_has_next_episode(false);
     ui.set_player_next_episode_title("".into());
+    ui.set_player_next_episode_thumbnail_url("".into());
+    ui.set_player_next_episode_blur_spoiler(false);
     ui.set_player_next_episode_poster(slint::Image::default());
     ui.set_player_series_name("".into());
     ui.set_player_next_series_name("".into());
@@ -2308,8 +2356,13 @@ impl NativePlaybackBridge {
             }
             session.episode_selector_season
         };
+        let hide_spoilers = self
+            .core
+            .model()
+            .ok()
+            .is_some_and(|model| model.ctx.profile.settings.hide_spoilers);
         let Some(projection) =
-            player_episode_selector_projection(player, streams, requested_season)
+            player_episode_selector_projection(player, streams, requested_season, hide_spoilers)
         else {
             let mut fingerprint = Fingerprint::new();
             fingerprint.str(&meta_id);
@@ -2376,7 +2429,13 @@ impl NativePlaybackBridge {
         season: i32,
         ui: &slint::Weak<MainWindow>,
     ) {
-        let Some(projection) = player_episode_selector_projection(player, streams, Some(season))
+        let hide_spoilers = self
+            .core
+            .model()
+            .ok()
+            .is_some_and(|model| model.ctx.profile.settings.hide_spoilers);
+        let Some(projection) =
+            player_episode_selector_projection(player, streams, Some(season), hide_spoilers)
         else {
             return;
         };
@@ -2398,8 +2457,13 @@ impl NativePlaybackBridge {
         ui: &slint::Weak<MainWindow>,
     ) {
         let requested_season = lock_session(&self.session).episode_selector_season;
+        let hide_spoilers = self
+            .core
+            .model()
+            .ok()
+            .is_some_and(|model| model.ctx.profile.settings.hide_spoilers);
         let Some(projection) =
-            player_episode_selector_projection(player, streams, requested_season)
+            player_episode_selector_projection(player, streams, requested_season, hide_spoilers)
         else {
             return;
         };
@@ -3363,6 +3427,59 @@ impl NativePlaybackBridge {
                 });
                 if let Some((video, watched)) = selection {
                     dispatch_player(&core, ActionPlayer::MarkVideoAsWatched(video, watched));
+                }
+            }
+        });
+
+        ui.on_player_peek_episode({
+            let weak = ui.as_weak();
+            move |video_id| {
+                let peeked = crate::models::toggle_episode_peek(video_id.as_str());
+                if let Some(ui) = weak.upgrade() {
+                    crate::models::apply_episode_peek_in_model(
+                        &ui.get_player_episodes(),
+                        video_id.as_str(),
+                        peeked,
+                        &weak,
+                    );
+                    if peeked {
+                        ui.invoke_show_spoiler_blur_hint();
+                    }
+                }
+            }
+        });
+
+        ui.on_player_peek_next_episode({
+            let weak = ui.as_weak();
+            let core = core.clone();
+            move || {
+                let next_video_id = core
+                    .model()
+                    .ok()
+                    .and_then(|model| model.player.next_video.as_ref().map(|v| v.id.clone()));
+                if let Some(video_id) = next_video_id.as_deref() {
+                    if !crate::models::is_episode_peeked(video_id) {
+                        crate::models::toggle_episode_peek(video_id);
+                    }
+                }
+                if let Some(ui) = weak.upgrade() {
+                    ui.set_player_next_episode_blur_spoiler(false);
+                    let thumb_url = ui.get_player_next_episode_thumbnail_url();
+                    let parsed = url::Url::parse(thumb_url.as_str()).ok();
+                    let next_thumb =
+                        crate::image_cache::get_episode_thumbnail(&parsed, false, &weak);
+                    if next_thumb.size().width > 0 {
+                        ui.set_player_next_episode_poster(next_thumb);
+                    }
+                    if let Some(video_id) = next_video_id.as_deref() {
+                        crate::models::apply_episode_peek_in_model(
+                            &ui.get_player_episodes(),
+                            video_id,
+                            true,
+                            &weak,
+                        );
+                    }
+                    ui.invoke_show_spoiler_blur_hint();
                 }
             }
         });

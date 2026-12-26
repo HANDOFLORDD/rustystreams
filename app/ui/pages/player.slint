@@ -315,6 +315,7 @@ export component PlayerPage inherits Rectangle {
     in property <image> series-logo;
     in property <bool> active-season-watched: false;
     in property <image> next-episode-poster;
+    in property <bool> next-episode-blur-spoiler: false;
     in-out property <int> next-video-countdown: 10;
     in property <float> next-popup-duration-seconds: 35;
     private property <bool> next-popup-dismissed: false;
@@ -411,6 +412,8 @@ export component PlayerPage inherits Rectangle {
     callback season-step(int);
     callback mark-season-watched(int);
     callback toggle-episode-watched(string);
+    callback peek-episode(string);
+    callback peek-next-episode();
     callback toggle-fullscreen();
     callback close();
     callback activity();
@@ -1141,6 +1144,7 @@ export component PlayerPage inherits Rectangle {
                     upcoming: episode.is-upcoming;
                     watched: episode.is-watched;
                     scheduled: episode.is-scheduled;
+                    blur-spoiler: episode.blur-spoiler;
                     progress: episode.id == root.active-video-id
                         ? root.progress * 100.0
                         : episode.progress;
@@ -1155,6 +1159,7 @@ export component PlayerPage inherits Rectangle {
                     toggle-watched => { root.toggle-episode-watched(episode.id); }
                     toggle-season-watched => { root.mark-season-watched(root.active-season); }
                     play => { root.play-saved-episode(episode.id); }
+                    peek-requested => { root.peek-episode(episode.id); }
                 }
             }
         }
@@ -2686,6 +2691,74 @@ export component PlayerPage inherits Rectangle {
                     height: 100%;
                     source: next-episode-poster;
                     image-fit: cover;
+                }
+
+                if (root.next-episode-blur-spoiler) : Rectangle {
+                    width: 100%;
+                    height: 100%;
+                    background: #000000.with-alpha(0.30);
+
+                    Rectangle {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        width: 34px;
+                        height: 34px;
+                        border-radius: 17px;
+                        background: #000000.with-alpha(0.56);
+                        border-width: 1px;
+                        border-color: Theme.primary-foreground.with-alpha(0.24);
+                        opacity: upnext-peek-touch.has-hover ? 0.35 : 1.0;
+
+                        animate opacity { duration: Theme.motion-fast; }
+
+                        Image {
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            width: 17px;
+                            height: 17px;
+                            source: @image-url("../assets/images/icons/eye-off.svg");
+                            colorize: Theme.primary-foreground;
+                            opacity: 0.92;
+                            image-fit: contain;
+                        }
+                    }
+
+                    Rectangle {
+                        x: parent.width - self.width - 8px;
+                        y: 8px;
+                        width: 28px;
+                        height: 28px;
+                        border-radius: 14px;
+                        background: upnext-peek-touch.pressed
+                            ? Theme.primary-light
+                            : (upnext-peek-touch.has-hover
+                                ? Theme.primary-accent
+                                : #000000.with-alpha(0.74));
+                        border-width: 1px;
+                        border-color: upnext-peek-touch.has-hover
+                            ? Theme.secondary-variant-light
+                            : Theme.primary-foreground.with-alpha(0.34);
+
+                        animate background { duration: Theme.motion-fast; }
+                        animate border-color { duration: Theme.motion-fast; }
+
+                        Image {
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            width: 15px;
+                            height: 15px;
+                            source: @image-url("../assets/images/icons/eye.svg");
+                            colorize: upnext-peek-touch.has-hover
+                                ? Theme.secondary-foreground
+                                : Theme.primary-foreground;
+                            image-fit: contain;
+                        }
+
+                        upnext-peek-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.peek-next-episode(); }
+                        }
+                    }
                 }
             }
 

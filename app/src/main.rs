@@ -776,6 +776,32 @@ async fn finish_startup(
         });
     }
 
+    {
+        let rt = runtime.clone();
+        let ui_weak_spoiler = ui_weak.clone();
+        let navigation_spoiler = navigation.clone();
+        ui.on_open_spoiler_settings(move || {
+            if let Some(ui) = ui_weak_spoiler.upgrade() {
+                if ui.get_show_player() {
+                    ui.invoke_player_close();
+                }
+                navigation_spoiler
+                    .dispatch_and_project(&ui, NavigationIntent::SelectTab(Tab::Settings));
+                ui.set_loading(false);
+                sync_tab_from_model(
+                    Tab::Settings,
+                    &rt,
+                    &ui,
+                    &ui_weak_spoiler,
+                    &navigation_spoiler,
+                );
+                // Re-trigger highlight & scroll to Settings -> Interface -> Blur unwatched episodes image.
+                ui.set_settings_highlight_spoiler(false);
+                ui.set_settings_highlight_spoiler(true);
+            }
+        });
+    }
+
     let discord_rpc = Arc::new(discord::DiscordRpc::new());
     models::details::hydrate_local_reactions().await;
     let playback_selections = Arc::new(playback::PlaybackSelections::default());

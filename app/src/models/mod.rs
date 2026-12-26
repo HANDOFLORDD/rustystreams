@@ -486,6 +486,84 @@ pub fn chunk_vector_owned<T>(items: Vec<T>, chunk_size: usize) -> Vec<Vec<T>> {
     rows
 }
 
+static PEEKED_SPOILER_EPISODES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::OnceLock::new();
+
+fn peeked_spoiler_store() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    PEEKED_SPOILER_EPISODES.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+pub(crate) fn is_episode_peeked(video_id: &str) -> bool {
+    peeked_spoiler_store()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains(video_id)
+}
+
+/// Toggles temporary peek for a single episode without changing the global
+/// spoiler-blur preference. Returns `true` if the episode is now peeked.
+pub(crate) fn toggle_episode_peek(video_id: &str) -> bool {
+    let mut store = peeked_spoiler_store()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !store.remove(video_id) {
+        store.insert(video_id.to_owned());
+        true
+    } else {
+        false
+    }
+}
+
+pub(crate) fn clear_peeked_episodes() {
+    peeked_spoiler_store()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
+}
+
+/// Applies a deliberate click-only peek toggle in-place inside an existing
+/// Slint `EpisodeItem` list (zero rebuild, zero scroll jump).
+pub(crate) fn apply_episode_peek_in_model(
+    model: &ModelRc<EpisodeItem>,
+    video_id: &str,
+    peeked: bool,
+    ui_weak: &slint::Weak<MainWindow>,
+) {
+    for index in 0..model.row_count() {
+        let Some(mut episode) = model.row_data(index) else {
+            continue;
+        };
+        if episode.id.as_str() != video_id {
+            continue;
+        }
+        let next_blur = !peeked;
+        if episode.blur_spoiler != next_blur {
+            episode.blur_spoiler = next_blur;
+            let url = url::Url::parse(episode.thumbnail_url.as_str()).ok();
+            let next_thumb = crate::image_cache::get_episode_thumbnail(&url, next_blur, ui_weak);
+            // When revealing, keep the existing blurred pixels visible during the ~5ms
+            // async disk decode so there is zero blank flash. When hiding, apply immediately.
+            if next_thumb.size().width > 0 || next_blur {
+                episode.thumbnail = next_thumb;
+            }
+            model.set_row_data(index, episode);
+        }
+        break;
+    }
+}
+
+/// Smart spoiler-protection rule: only blurs truly unwatched future episodes.
+/// Never annoys the user by blurring episodes they have already watched,
+/// already started (`progress > 0`), or are currently watching in the player.
+pub(crate) fn should_blur_episode(
+    hide_spoilers: bool,
+    is_watched: bool,
+    progress: f32,
+    is_active_episode: bool,
+) -> bool {
+    hide_spoilers && !is_watched && progress <= 0.0 && !is_active_episode
+}
+
 /// Updates only the cards whose async image requests just completed. Keeping
 /// the existing `ModelRc`s alive avoids rebuilding every catalog row when a
 /// poster becomes available.
@@ -496,6 +574,7 @@ pub(crate) fn refresh_cached_media_images(
     use crate::image_cache::ImageVariant;
 
     let mut images: HashMap<&str, slint::Image> = HashMap::new();
+    let mut blurred_images: HashMap<&str, slint::Image> = HashMap::new();
     let mut backdrops: HashMap<&str, slint::Image> = HashMap::new();
     for key in keys {
         let image = crate::image_cache::get_cached(key);
@@ -505,6 +584,9 @@ pub(crate) fn refresh_cached_media_images(
         match key.variant {
             ImageVariant::Poster => {
                 images.insert(key.url.as_str(), image);
+            }
+            ImageVariant::SpoilerBlur => {
+                blurred_images.insert(key.url.as_str(), image);
             }
             ImageVariant::Backdrop => {
                 backdrops.insert(key.url.as_str(), image);
@@ -544,8 +626,21 @@ pub(crate) fn refresh_cached_media_images(
 
     updated += patch_search_suggestions(&ui.get_search_suggestions(), &images);
     updated += patch_addons(&ui.get_addons_list(), &images);
-    updated += patch_episode_items(&ui.get_detail_episodes(), &images);
-    updated += patch_episode_items(&ui.get_player_episodes(), &images);
+    updated += patch_episode_items(&ui.get_detail_episodes(), &images, &blurred_images);
+    updated += patch_episode_items(&ui.get_player_episodes(), &images, &blurred_images);
+
+    let next_ep_url = ui.get_player_next_episode_thumbnail_url();
+    if !next_ep_url.is_empty() {
+        let next_source = if ui.get_player_next_episode_blur_spoiler() {
+            &blurred_images
+        } else {
+            &images
+        };
+        if let Some(poster) = next_source.get(next_ep_url.as_str()) {
+            ui.set_player_next_episode_poster(poster.clone());
+            updated += 1;
+        }
+    }
 
     let mut addon_details = ui.get_addon_details_addon();
     if let Some(logo) = images.get(addon_details.logo_url.as_str()) {
@@ -674,13 +769,19 @@ fn patch_calendar_items(
 fn patch_episode_items(
     model: &ModelRc<EpisodeItem>,
     images: &HashMap<&str, slint::Image>,
+    blurred_images: &HashMap<&str, slint::Image>,
 ) -> usize {
     let mut updated = 0;
     for index in 0..model.row_count() {
         let Some(mut episode) = model.row_data(index) else {
             continue;
         };
-        let Some(thumbnail) = images.get(episode.thumbnail_url.as_str()) else {
+        let map = if episode.blur_spoiler {
+            blurred_images
+        } else {
+            images
+        };
+        let Some(thumbnail) = map.get(episode.thumbnail_url.as_str()) else {
             continue;
         };
         episode.thumbnail = thumbnail.clone();
@@ -742,6 +843,15 @@ mod tests {
             library_details_video_id(Some("resume-video"), 5_000, Some("default-video"), true,),
             Some("default-video")
         );
+    }
+
+    #[test]
+    fn smart_spoiler_blur_skips_watched_started_and_active_episodes() {
+        assert!(!should_blur_episode(false, false, 0.0, false));
+        assert!(should_blur_episode(true, false, 0.0, false));
+        assert!(!should_blur_episode(true, true, 0.0, false));
+        assert!(!should_blur_episode(true, false, 12.5, false));
+        assert!(!should_blur_episode(true, false, 0.0, true));
     }
 
     #[test]

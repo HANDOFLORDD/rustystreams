@@ -7,4 +7,3 @@ docs/mpv-docs/** linguist-vendored
 docs/mpv-src/** linguist-vendored
 docs/slint-src/** linguist-vendored
 docs/thumbfast/** linguist-vendored
-flatpak/flatpak-builder-tools/** linguist-vendored

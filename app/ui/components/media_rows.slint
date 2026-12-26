@@ -263,12 +263,20 @@ export component EpisodeRow inherits Rectangle {
     callback toggle-watched;
     callback toggle-season-watched;
     callback context-requested;
+    callback peek-requested;
 
     // 6rem of row plus the web's `margin-bottom: 0.5rem`, so consecutive rows
     // in a ListView are separated the way `.video-container` is.
     height: 6.5 * root.unit;
     background: transparent;
     private property <bool> selection-highlight: false;
+    private property <bool> peek-hovered: false;
+
+    changed blur-spoiler => {
+        if (!root.blur-spoiler) {
+            root.peek-hovered = false;
+        }
+    }
 
     changed selected-row => {
         if (root.selected-row) {
@@ -297,11 +305,11 @@ export component EpisodeRow inherits Rectangle {
         // Keep upcoming episodes clickable (matching Stremio) so early
         // streaming/debrid releases and timezone-shifted air dates can still
         // open their stream list.
-        opacity: root.upcoming && !self.has-hover && !self.has-focus && !root.selected-row ? 0.78 : 1;
+        opacity: root.upcoming && !self.has-hover && !self.has-focus && !root.selected-row && !root.peek-hovered ? 0.78 : 1;
         border-radius: Theme.border-radius;
         border-width: 0.15 * root.unit;
         border-color: root.selection-highlight ? Theme.primary-accent : transparent;
-        background: self.has-hover || self.has-focus || root.selected-row
+        background: self.has-hover || self.has-focus || root.selected-row || root.peek-hovered
             ? Theme.overlay-color
             : transparent;
         accessible-name: @tr("EPISODE" => "Episode") + " " + root.episode-number + " " + root.title;
@@ -339,6 +347,38 @@ export component EpisodeRow inherits Rectangle {
                     colorize: Theme.primary-foreground;
                     opacity: 0.25;
                     image-fit: contain;
+                }
+            }
+
+            // Soft spoiler veil + eye-off badge over the blurred unwatched frame.
+            if (root.blur-spoiler && root.has-thumbnail) : Rectangle {
+                width: parent.width;
+                height: parent.height;
+                background: #000000.with-alpha(0.28);
+
+                Rectangle {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    width: 2.1 * root.unit;
+                    height: 2.1 * root.unit;
+                    border-radius: self.height / 2;
+                    background: #000000.with-alpha(0.54);
+                    border-width: 1px;
+                    border-color: Theme.primary-foreground.with-alpha(0.22);
+                    opacity: root.peek-hovered ? 0.35 : 1.0;
+
+                    animate opacity { duration: Theme.motion-fast; }
+
+                    Image {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        width: 1.05 * root.unit;
+                        height: 1.05 * root.unit;
+                        source: @image-url("../assets/images/icons/eye-off.svg");
+                        colorize: Theme.primary-foreground;
+                        opacity: 0.9;
+                        image-fit: contain;
+                    }
                 }
             }
 
@@ -489,6 +529,46 @@ export component EpisodeRow inherits Rectangle {
                     : Theme.primary-foreground;
                 image-fit: contain;
             }
+        }
+    }
+
+    // Deliberate click-only spoiler peek button, placed AFTER video-button so
+    // its TouchArea sits strictly above ButtonSurface's full-row pointer-area.
+    if (root.blur-spoiler && root.has-thumbnail) : Rectangle {
+        x: 0.5 * root.unit + 8 * root.unit - self.width - 0.25 * root.unit;
+        y: 0.5 * root.unit + 0.25 * root.unit;
+        width: 1.85 * root.unit;
+        height: 1.85 * root.unit;
+        border-radius: self.height / 2;
+        opacity: video-button.has-hover || peek-touch.has-hover ? 1.0 : 0.78;
+        background: peek-touch.pressed
+            ? Theme.primary-light
+            : (peek-touch.has-hover
+                ? Theme.primary-accent
+                : #000000.with-alpha(0.74));
+        border-width: 1px;
+        border-color: peek-touch.has-hover
+            ? Theme.secondary-variant-light
+            : Theme.primary-foreground.with-alpha(0.32);
+
+        animate background { duration: Theme.motion-fast; }
+        animate border-color { duration: Theme.motion-fast; }
+        animate opacity { duration: Theme.motion-fast; }
+
+        Image {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: 0.95 * root.unit;
+            height: 0.95 * root.unit;
+            source: @image-url("../assets/images/icons/eye.svg");
+            colorize: peek-touch.has-hover ? Theme.secondary-foreground : Theme.primary-foreground;
+            image-fit: contain;
+        }
+
+        peek-touch := TouchArea {
+            mouse-cursor: pointer;
+            changed has-hover => { root.peek-hovered = self.has-hover; }
+            clicked => { root.peek-requested(); }
         }
     }
 

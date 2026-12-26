@@ -223,10 +223,12 @@ pub fn open_details_route(
                     .items
                     .get(id)
                     .is_some_and(|item| !item.removed);
+                let hide_spoilers = model.ctx.profile.settings.hide_spoilers;
                 sync(
                     ui,
                     &model.meta_details,
                     is_in_library,
+                    hide_spoilers,
                     &ui.as_weak(),
                     rt,
                     navigation,
@@ -453,10 +455,12 @@ pub fn setup(
                             .get(&selected.meta_path.id)
                             .is_some_and(|item| !item.removed)
                     });
+                let hide_spoilers = model.ctx.profile.settings.hide_spoilers;
                 sync(
                     &ui,
                     &model.meta_details,
                     is_in_library,
+                    hide_spoilers,
                     &ui_weak,
                     &runtime,
                     &navigation,
@@ -577,14 +581,35 @@ pub fn setup(
                             .get(&selected.meta_path.id)
                             .is_some_and(|item| !item.removed)
                     });
+                let hide_spoilers = model.ctx.profile.settings.hide_spoilers;
                 sync(
                     &ui,
                     &model.meta_details,
                     is_in_library,
+                    hide_spoilers,
                     &ui_sync,
                     &rt_sync,
                     &navigation,
                 );
+            }
+        }
+    });
+
+    // Deliberate click-only peek for a single spoiler-blurred episode thumbnail
+    ui.on_details_peek_episode({
+        let ui_weak = ui_weak.clone();
+        move |video_id| {
+            let peeked = crate::models::toggle_episode_peek(video_id.as_str());
+            if let Some(ui) = ui_weak.upgrade() {
+                crate::models::apply_episode_peek_in_model(
+                    &ui.get_detail_episodes(),
+                    video_id.as_str(),
+                    peeked,
+                    &ui_weak,
+                );
+                if peeked {
+                    ui.invoke_show_spoiler_blur_hint();
+                }
             }
         }
     });
@@ -1004,10 +1029,12 @@ fn projected_links(meta: &MetaItem, categories: &[&str]) -> Vec<slint::SharedStr
 pub(crate) fn projection_fingerprint(
     meta_details: &MetaDetails,
     is_in_library: bool,
+    hide_spoilers: bool,
     presentation: DetailsPresentation,
 ) -> SyncFingerprint {
     let mut fingerprint = Fingerprint::new();
     fingerprint.bool(is_in_library);
+    fingerprint.bool(hide_spoilers);
     fingerprint.u64(match presentation {
         DetailsPresentation::Preview => 0,
         DetailsPresentation::Full => 1,
@@ -1128,6 +1155,7 @@ pub fn sync(
     ui: &MainWindow,
     meta_details: &MetaDetails,
     is_in_library: bool,
+    hide_spoilers: bool,
     ui_weak: &slint::Weak<MainWindow>,
     _runtime: &Arc<Runtime<DesktopEnv, AppModel>>,
     navigation: &NavigationController,
@@ -1426,6 +1454,7 @@ pub fn sync(
             if let Ok(mut query) = get_search_query().lock() {
                 query.clear();
             }
+            crate::models::clear_peeked_episodes();
             LAST_SYNCED_EPISODES.with(|cache| {
                 cache.set(None);
             });
@@ -1502,7 +1531,17 @@ pub fn sync(
                     .thumbnail
                     .as_ref()
                     .and_then(|url_str| url::Url::parse(url_str).ok());
-                let thumb_img = crate::image_cache::get_poster_image(&thumb_url, ui_weak);
+                let blur_spoiler = crate::models::should_blur_episode(
+                    hide_spoilers,
+                    is_watched,
+                    progress,
+                    false,
+                ) && !crate::models::is_episode_peeked(&video.id);
+                let thumb_img = crate::image_cache::get_episode_thumbnail(
+                    &thumb_url,
+                    blur_spoiler,
+                    ui_weak,
+                );
 
                 episode_fingerprint.str(&video.id);
                 episode_fingerprint.str(&video.title);
@@ -1513,6 +1552,7 @@ pub fn sync(
                 episode_fingerprint.bool(is_upcoming);
                 episode_fingerprint.bool(is_watched);
                 episode_fingerprint.bool(is_scheduled);
+                episode_fingerprint.bool(blur_spoiler);
                 episode_fingerprint.u64(u64::from(progress.to_bits()));
 
                 slint_episodes.push(EpisodeItem {
@@ -1530,6 +1570,7 @@ pub fn sync(
                     is_upcoming,
                     is_watched,
                     is_scheduled,
+                    blur_spoiler,
                     progress,
                     can_play: false,
                 });
@@ -1697,22 +1738,25 @@ mod tests {
             meta_items: vec![meta_resource("series-id", Some(Loadable::Loading))],
             ..MetaDetails::default()
         };
-        let loading_fp = projection_fingerprint(&details, false, DetailsPresentation::Full);
+        let loading_fp = projection_fingerprint(&details, false, false, DetailsPresentation::Full);
 
         details.meta_items = vec![meta_resource(
             "series-id",
             Some(Loadable::Err(ResourceError::EmptyContent)),
         )];
-        let err_fp = projection_fingerprint(&details, false, DetailsPresentation::Full);
+        let err_fp = projection_fingerprint(&details, false, false, DetailsPresentation::Full);
 
         details.meta_items = vec![meta_resource(
             "series-id",
             Some(Loadable::Ready(ready_meta("series-id", "Show"))),
         )];
-        let ready_fp = projection_fingerprint(&details, false, DetailsPresentation::Full);
+        let ready_fp = projection_fingerprint(&details, false, false, DetailsPresentation::Full);
+        let ready_blur_fp =
+            projection_fingerprint(&details, false, true, DetailsPresentation::Full);
 
         assert_ne!(loading_fp, err_fp);
         assert_ne!(err_fp, ready_fp);
         assert_ne!(loading_fp, ready_fp);
+        assert_ne!(ready_fp, ready_blur_fp);
     }
 }

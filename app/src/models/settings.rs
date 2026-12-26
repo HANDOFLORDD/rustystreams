@@ -1298,7 +1298,14 @@ pub fn setup(
     });
     ui.on_settings_change_hide_spoilers({
         let runtime = runtime.clone();
-        move |value| update_profile_settings(&runtime, |settings| settings.hide_spoilers = value)
+        let ui_weak = ui.as_weak();
+        move |value| {
+            crate::models::clear_peeked_episodes();
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_settings_hide_spoilers(value);
+            }
+            update_profile_settings(&runtime, |settings| settings.hide_spoilers = value);
+        }
     });
     ui.on_settings_change_gamepad_support({
         let runtime = runtime.clone();

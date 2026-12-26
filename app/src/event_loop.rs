@@ -305,6 +305,7 @@ pub fn start_event_loop(
         let mut last_details_projection_key: Option<(u64, String, crate::DetailsPresentation)> =
             None;
         let mut last_details_projection_fingerprint = None;
+        let mut last_hide_spoilers: Option<bool> = None;
         let last_stream_fingerprint = Arc::new(std::sync::Mutex::new(None));
         let last_details_id: Arc<std::sync::Mutex<Option<(u64, String)>>> =
             Arc::new(std::sync::Mutex::new(None));
@@ -481,13 +482,17 @@ pub fn start_event_loop(
                             .and_then(|id| model.ctx.library.items.get(id))
                             .map(|item| (!item.removed, item.watched(), !item.state.no_notif))
                             .unwrap_or((false, false, true));
-                    let details_projection_changed = if meta_details_changed {
+                    let hide_spoilers = model.ctx.profile.settings.hide_spoilers;
+                    let hide_spoilers_changed = last_hide_spoilers != Some(hide_spoilers);
+                    last_hide_spoilers = Some(hide_spoilers);
+                    let details_projection_changed = if meta_details_changed || hide_spoilers_changed {
                         details_route
                             .as_ref()
                             .is_some_and(|(_media_id, presentation)| {
                                 let fingerprint = models::details::projection_fingerprint(
                                     &model.meta_details,
                                     details_is_in_library,
+                                    hide_spoilers,
                                     *presentation,
                                 );
                                 let changed =
@@ -498,7 +503,8 @@ pub fn start_event_loop(
                     } else {
                         false
                     };
-                    let details_sync_needed = meta_details_changed && details_projection_changed;
+                    let details_sync_needed =
+                        (meta_details_changed || hide_spoilers_changed) && details_projection_changed;
                     let details_stream_sync_needed =
                         meta_details_changed && details_route_id.is_some();
                     let details_library_sync_needed =
@@ -532,7 +538,8 @@ pub fn start_event_loop(
                         || profile_catalogs_changed)
                         && active_tab == 6;
                     let local_search_sync_needed = fields.contains(&AppModelField::LocalSearch);
-                    let player_sync_needed = fields.contains(&AppModelField::Player);
+                    let player_sync_needed =
+                        fields.contains(&AppModelField::Player) || hide_spoilers_changed;
                     let streaming_stats_sync_needed =
                         first_render || fields.contains(&AppModelField::StreamingServer);
 
@@ -1049,6 +1056,7 @@ pub fn start_event_loop(
                                     &ui,
                                     det,
                                     details_is_in_library,
+                                    hide_spoilers,
                                     &ui_weak_for_sync,
                                     &runtime_for_sync,
                                     &navigation_for_sync,

@@ -42,6 +42,7 @@ export struct EpisodeItem {
     is-upcoming: bool,
     is-watched: bool,
     is-scheduled: bool,
+    blur-spoiler: bool,
     progress: float,
     can-play: bool,
 }
@@ -93,6 +94,9 @@ export component DetailsPage inherits Rectangle {
     in-out property <bool> in-stream-view: false;
     callback in-stream-view-changed(bool);
     in-out property <string> episode-search-query: "";
+    in-out property <bool> hide-spoilers: false;
+    callback toggle-hide-spoilers(bool);
+    callback peek-episode(string);
     in property <string> username: "";
     in property <image> avatar-image;
     in property <bool> has-avatar-image: false;
@@ -490,11 +494,12 @@ export component DetailsPage inherits Rectangle {
             }
 
             // `.search-bar { margin: 0 1.5rem 1rem 1.5rem }` — 0.5rem beyond the
-            // container's own inset.
+            // container's own inset, paired with a quick 1-click Spoiler Blur toggle.
             if (root.is-series && !root.in-stream-view) : HorizontalLayout {
                 height: 3 * root.unit;
                 padding-left: 0.5 * root.unit;
                 padding-right: 0.5 * root.unit;
+                spacing: 0.5 * root.unit;
 
                 SearchBar {
                     horizontal-stretch: 1;
@@ -502,6 +507,39 @@ export component DetailsPage inherits Rectangle {
                     text <=> root.episode-search-query;
                     title: @tr("SEARCH_VIDEOS" => "search videos");
                     edited => { root.episode-search-changed(root.episode-search-query); }
+                }
+
+                spoiler-toggle := ButtonSurface {
+                    width: 3 * root.unit;
+                    height: 3 * root.unit;
+                    border-radius: 1.5 * root.unit;
+                    border-width: 1px;
+                    border-color: root.hide-spoilers
+                        ? Theme.primary-accent.with-alpha(0.75)
+                        : Theme.overlay-color;
+                    background: root.hide-spoilers
+                        ? (self.has-hover ? Theme.primary-accent.with-alpha(0.28) : Theme.primary-accent.with-alpha(0.18))
+                        : (self.has-hover ? Theme.overlay-color : Theme.overlay-color.with-alpha(0.35));
+                    accessible-name: root.hide-spoilers
+                        ? @tr("Spoiler blur enabled — click to show unwatched episode thumbnails")
+                        : @tr("Spoiler blur off — click to blur unwatched episode thumbnails");
+                    clicked => {
+                        root.hide-spoilers = !root.hide-spoilers;
+                        root.toggle-hide-spoilers(root.hide-spoilers);
+                    }
+
+                    Image {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        width: 1.2 * root.unit;
+                        height: 1.2 * root.unit;
+                        source: root.hide-spoilers
+                            ? @image-url("../assets/images/icons/eye-off.svg")
+                            : @image-url("../assets/images/icons/eye.svg");
+                        colorize: root.hide-spoilers ? Theme.primary-accent : Theme.primary-foreground;
+                        opacity: root.hide-spoilers ? 1.0 : 0.65;
+                        image-fit: contain;
+                    }
                 }
             }
 
@@ -545,6 +583,7 @@ export component DetailsPage inherits Rectangle {
                     upcoming: episode.is-upcoming;
                     watched: episode.is-watched;
                     scheduled: episode.is-scheduled;
+                    blur-spoiler: episode.blur-spoiler;
                     progress: episode.progress;
                     can-play: episode.can-play;
                     selected => {
@@ -559,6 +598,7 @@ export component DetailsPage inherits Rectangle {
                     }
                     toggle-watched => { root.toggle-episode-watched(episode.id); }
                     toggle-season-watched => { root.toggle-season-watched(root.active-season); }
+                    peek-requested => { root.peek-episode(episode.id); }
                 }
             }
 

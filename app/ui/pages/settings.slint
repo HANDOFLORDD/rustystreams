@@ -131,11 +131,20 @@ export component SettingsOption inherits Rectangle {
     in property <length> unit: 16px;
     in property <string> label;
     in property <string> description: "";
+    in property <bool> highlighted: false;
 
     height: root.description == "" ? 5 * root.unit : 6 * root.unit;
-    background: transparent;
+    border-radius: 0.65 * root.unit;
+    background: root.highlighted ? Theme.primary-accent.with-alpha(0.14) : transparent;
+    border-width: root.highlighted ? 1.5px : 0px;
+    border-color: root.highlighted ? Theme.primary-accent : transparent;
+
+    animate background { duration: Theme.motion-panel; }
+    animate border-color { duration: Theme.motion-panel; }
 
     HorizontalLayout {
+        padding-left: root.highlighted ? 0.75 * root.unit : 0px;
+        padding-right: root.highlighted ? 0.75 * root.unit : 0px;
         spacing: 2 * root.unit;
 
         VerticalLayout {
@@ -380,6 +389,7 @@ export component SettingsPage inherits Rectangle {
 
     in property <length> unit: Theme.root-font-size;
     in-out property <int> active-category: 0;
+    in-out property <bool> highlight-spoiler-setting: false;
     background: transparent;
 
     private property <length> profiles-pos: profiles-sec.y;
@@ -389,6 +399,34 @@ export component SettingsPage inherits Rectangle {
     private property <length> streaming-pos: streaming-sec.y;
     private property <length> operations-pos: operations-sec.y;
     private property <length> shortcuts-pos: shortcuts-sec.y;
+
+    changed highlight-spoiler-setting => {
+        if (root.highlight-spoiler-setting) {
+            spoiler-scroll-timer.restart();
+            spoiler-highlight-fade-timer.restart();
+        }
+    }
+
+    spoiler-scroll-timer := Timer {
+        interval: 40ms;
+        running: root.highlight-spoiler-setting;
+        triggered => {
+            self.stop();
+            if (interface-sec.y > 0px) {
+                scroll.viewport-y = -interface-sec.y;
+                root.active-category = 3;
+            }
+        }
+    }
+
+    spoiler-highlight-fade-timer := Timer {
+        interval: 4200ms;
+        running: root.highlight-spoiler-setting;
+        triggered => {
+            self.stop();
+            root.highlight-spoiler-setting = false;
+        }
+    }
 
     function update-active-category(offset: length) {
         if (root.profiles-pos == 0px) {
@@ -676,8 +714,10 @@ export component SettingsPage inherits Rectangle {
                     }
                     SettingsOption {
                         unit: root.unit;
+                        highlighted: root.highlight-spoiler-setting;
                         label: @tr("SETTINGS_BLUR_UNWATCHED_IMAGE" => "Blur unwatched episodes image");
-                        ToggleSwitch { unit: root.unit; checked: root.hide-spoilers; toggled => { root.change-hide-spoilers(self.checked); } }
+                        description: @tr("Blurs thumbnails for unwatched episodes in Details, the Player drawer, and Up Next popups. Episodes you have started or watched stay clear.");
+                        ToggleSwitch { unit: root.unit; checked: root.hide-spoilers; toggled => { root.hide-spoilers = self.checked; root.change-hide-spoilers(self.checked); } }
                     }
                     SettingsOption {
                         unit: root.unit;
@@ -1341,6 +1381,12 @@ export component SettingsPage inherits Rectangle {
                                 root.change-next-video-popup-duration(value);
                             }
                         }
+                    }
+                    SettingsOption {
+                        unit: root.unit;
+                        label: @tr("SETTINGS_BLUR_UNWATCHED_IMAGE" => "Blur unwatched episodes image");
+                        description: @tr("Hide spoiler thumbnails on unwatched episodes and Up Next cards. Started and watched episodes stay clear.");
+                        ToggleSwitch { unit: root.unit; checked: root.hide-spoilers; toggled => { root.hide-spoilers = self.checked; root.change-hide-spoilers(self.checked); } }
                     }
                     SettingsOption {
                         unit: root.unit;

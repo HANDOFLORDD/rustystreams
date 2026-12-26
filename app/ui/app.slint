@@ -629,6 +629,7 @@ export component MainWindow inherits Window {
 
     callback details-episode-search-changed(string);
     callback details-toggle-episode-watched(string);
+    callback details-peek-episode(string);
     callback details-copy-stream-link(string);
     callback details-copy-magnet-link(string);
     callback details-copy-download-link(string);
@@ -693,6 +694,10 @@ export component MainWindow inherits Window {
     in-out property <string> player-series-logo-url: "";
     in-out property <bool> player-active-season-watched: false;
     in-out property <image> player-next-episode-poster;
+    in-out property <string> player-next-episode-thumbnail-url: "";
+    in-out property <bool> player-next-episode-blur-spoiler: false;
+    callback player-peek-episode(string);
+    callback player-peek-next-episode();
     in-out property <float> player-playback-speed: 1.0;
     in-out property <int> player-video-scale-mode: 0;
     in-out property <int> player-active-shader-preset: 0;
@@ -790,6 +795,23 @@ export component MainWindow inherits Window {
     in-out property <bool> settings-tidb-show-credits: true;
     in-out property <bool> settings-tidb-show-preview: true;
     in-out property <bool> settings-hide-spoilers: false;
+    in-out property <bool> settings-highlight-spoiler: false;
+    in-out property <bool> spoiler-hint-visible: false;
+    private property <bool> spoiler-hint-shown-this-session: false;
+    callback open-spoiler-settings();
+
+    changed settings-hide-spoilers => {
+        if (!root.settings-hide-spoilers) {
+            root.spoiler-hint-visible = false;
+        }
+    }
+
+    public function show-spoiler-blur-hint() {
+        if (root.settings-hide-spoilers && !root.spoiler-hint-shown-this-session) {
+            root.spoiler-hint-shown-this-session = true;
+            root.spoiler-hint-visible = true;
+        }
+    }
     in-out property <bool> settings-gamepad-support: false;
     in-out property <bool> settings-play-in-background: true;
     in-out property <bool> settings-subtitles-auto-select: true;
@@ -1971,6 +1993,7 @@ export component MainWindow inherits Window {
                         tidb-show-credits: settings-tidb-show-credits;
                         tidb-show-preview: settings-tidb-show-preview;
                         hide-spoilers: settings-hide-spoilers;
+                        highlight-spoiler-setting <=> root.settings-highlight-spoiler;
                         gamepad-support: settings-gamepad-support;
                         play-in-background: settings-play-in-background;
                         subtitles-auto-select: settings-subtitles-auto-select;
@@ -2373,6 +2396,9 @@ export component MainWindow inherits Window {
                 : detail-in-stream-view;
             in-stream-view-changed(v) => { detail-in-stream-view = v; }
             episode-search-query <=> detail-episode-search-query;
+            hide-spoilers <=> root.settings-hide-spoilers;
+            toggle-hide-spoilers(val) => { root.settings-change-hide-spoilers(val); }
+            peek-episode(id) => { root.details-peek-episode(id); }
             share-url: detail-share-url;
 
             icon-play: root.icon-play;
@@ -2497,6 +2523,9 @@ export component MainWindow inherits Window {
             series-logo: root.player-series-logo;
             active-season-watched: root.player-active-season-watched;
             next-episode-poster: root.player-next-episode-poster;
+            next-episode-blur-spoiler: root.player-next-episode-blur-spoiler;
+            peek-episode(id) => { root.player-peek-episode(id); }
+            peek-next-episode => { root.player-peek-next-episode(); }
             next-popup-duration-seconds: root.settings-next-video-popup-duration.to-float();
             playback-speed <=> player-playback-speed;
             video-scale-mode <=> player-video-scale-mode;
@@ -2660,6 +2689,168 @@ export component MainWindow inherits Window {
             external-url: root.event-modal-external-url;
             close-requested(id) => { root.event-dismiss(id); }
             action-requested(id, url) => { root.event-action(id, url); }
+        }
+
+        // Non-annoying once-per-session floating hint when peeking a blurred episode.
+        if (root.spoiler-hint-visible && root.settings-hide-spoilers) : Rectangle {
+            x: parent.width - self.width - 1.5 * root.ui-unit;
+            y: parent.height - self.height - (root.effective-show-player ? 5.5 * root.ui-unit : 1.5 * root.ui-unit);
+            width: min(parent.width - 3 * root.ui-unit, hint-row.preferred-width);
+            height: 3.35 * root.ui-unit;
+            z: 2400;
+            border-radius: 0.85 * root.ui-unit;
+            background: #111116f4;
+            border-width: 1px;
+            border-color: Theme.primary-accent.with-alpha(0.55);
+            drop-shadow-blur: 18px;
+            drop-shadow-offset-y: 6px;
+            drop-shadow-color: #00000099;
+
+            Timer {
+                interval: 7s;
+                running: root.spoiler-hint-visible
+                    && !hint-bg-touch.has-hover
+                    && !hint-settings-touch.has-hover
+                    && !hint-close-touch.has-hover;
+                triggered => {
+                    self.stop();
+                    root.spoiler-hint-visible = false;
+                }
+            }
+
+            hint-bg-touch := TouchArea {
+                width: 100%;
+                height: 100%;
+            }
+
+            hint-row := HorizontalLayout {
+                padding-left: 0.85 * root.ui-unit;
+                padding-right: 0.65 * root.ui-unit;
+                spacing: 0.65 * root.ui-unit;
+                alignment: center;
+
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 1.85 * root.ui-unit;
+                        height: 1.85 * root.ui-unit;
+                        border-radius: self.height / 2;
+                        background: Theme.primary-accent.with-alpha(0.18);
+                        border-width: 1px;
+                        border-color: Theme.primary-accent.with-alpha(0.45);
+
+                        Image {
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            width: 0.95 * root.ui-unit;
+                            height: 0.95 * root.ui-unit;
+                            source: @image-url("assets/images/icons/eye-off.svg");
+                            colorize: Theme.primary-accent;
+                            image-fit: contain;
+                        }
+                    }
+                }
+
+                Text {
+                    text: @tr("Blur next episode is on. You can turn it off in");
+                    color: Theme.primary-foreground.with-alpha(0.92);
+                    font-size: 0.86 * root.ui-unit;
+                    font-weight: 500;
+                    vertical-alignment: center;
+                }
+
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: settings-pill-row.preferred-width;
+                        height: 2.05 * root.ui-unit;
+                        border-radius: self.height / 2;
+                        background: hint-settings-touch.pressed
+                            ? Theme.primary-light
+                            : (hint-settings-touch.has-hover
+                                ? Theme.accent-hover
+                                : Theme.primary-accent);
+                        border-width: 1px;
+                        border-color: Theme.secondary-variant-light;
+                        drop-shadow-blur: hint-settings-touch.has-hover ? 16px : 11px;
+                        drop-shadow-color: Theme.primary-accent.with-alpha(0.65);
+
+                        animate background { duration: Theme.motion-fast; }
+                        animate drop-shadow-blur { duration: Theme.motion-fast; }
+
+                        settings-pill-row := HorizontalLayout {
+                            padding-left: 0.65 * root.ui-unit;
+                            padding-right: 0.55 * root.ui-unit;
+                            spacing: 0.3 * root.ui-unit;
+                            alignment: center;
+
+                            VerticalLayout {
+                                alignment: center;
+                                Image {
+                                    width: 0.85 * root.ui-unit;
+                                    height: 0.85 * root.ui-unit;
+                                    source: @image-url("assets/images/icons/settings.svg");
+                                    colorize: Theme.secondary-foreground;
+                                    image-fit: contain;
+                                }
+                            }
+
+                            Text {
+                                text: @tr("Settings");
+                                color: Theme.secondary-foreground;
+                                font-size: 0.84 * root.ui-unit;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                            }
+
+                            VerticalLayout {
+                                alignment: center;
+                                Image {
+                                    width: 0.72 * root.ui-unit;
+                                    height: 0.72 * root.ui-unit;
+                                    source: @image-url("assets/images/icons/chevron-forward.svg");
+                                    colorize: Theme.secondary-foreground;
+                                    image-fit: contain;
+                                }
+                            }
+                        }
+
+                        hint-settings-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.spoiler-hint-visible = false;
+                                root.open-spoiler-settings();
+                            }
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 1.75 * root.ui-unit;
+                        height: 1.75 * root.ui-unit;
+                        border-radius: self.height / 2;
+                        background: hint-close-touch.has-hover ? Theme.overlay-hover : transparent;
+
+                        Image {
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            width: 0.8 * root.ui-unit;
+                            height: 0.8 * root.ui-unit;
+                            source: @image-url("assets/images/icons/close.svg");
+                            colorize: Theme.primary-foreground;
+                            opacity: hint-close-touch.has-hover ? 0.95 : 0.55;
+                            image-fit: contain;
+                        }
+
+                        hint-close-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.spoiler-hint-visible = false; }
+                        }
+                    }
+                }
+            }
         }
 
         if (root.show-profile-picker) : ProfilePicker {
