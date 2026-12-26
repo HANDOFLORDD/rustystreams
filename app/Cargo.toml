@@ -1,6 +1,6 @@
 [package]
 name = "rustystreams"
-version = "1.0.8"
+version = "1.0.9"
 authors = ["perpetus <perpetus.github@gmail.com>", "RustyStreams contributors"]
 edition = "2024"
 license = "GPL-3.0-only"

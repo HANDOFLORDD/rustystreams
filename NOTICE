@@ -42,7 +42,7 @@ original copyright notices and license files are retained.
    - Author:  perpetus and contributors
    - License: MIT (see `vendor/stream-server/LICENSE`)
    - What was reused: the embedded torrent/streaming server crate (`server`,
-     `enginefs`, `bindings/*`, `settings-gui`), vendored so RustyStreams can
+     `enginefs`, `bindings/*`), vendored so RustyStreams can
      apply Windows process-spawning fixes and load it on demand.
 
 4. ThumbFast (design reference only)

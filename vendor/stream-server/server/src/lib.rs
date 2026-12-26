@@ -20,10 +20,6 @@ pub const DEFAULT_HTTPS_PORT: u16 = 12470;
 pub static GLOBAL_STATE: once_cell::sync::Lazy<std::sync::RwLock<Option<AppState>>> =
     once_cell::sync::Lazy::new(|| std::sync::RwLock::new(None));
 
-#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-pub mod tray;
-
-#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 pub mod tray {
     #[derive(Default)]
     pub struct TrayStats;

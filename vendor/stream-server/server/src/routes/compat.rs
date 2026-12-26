@@ -107,13 +107,6 @@ pub fn content_disposition_attachment(path: &str) -> HeaderValue {
     .unwrap_or_else(|_| HeaderValue::from_static("attachment; filename=\"download\""))
 }
 
-pub fn content_disposition_inline(path: &str) -> HeaderValue {
-    let cleaned = clean_filename_component(basename(path));
-    let fallback = ascii_fallback(&cleaned);
-    HeaderValue::from_str(&format!("inline; filename=\"{}\"", fallback))
-        .unwrap_or_else(|_| HeaderValue::from_static("inline; filename=\"download\""))
-}
-
 pub fn add_dlna_headers(headers: &mut HeaderMap) {
     headers.insert(
         "transferMode.dlna.org",

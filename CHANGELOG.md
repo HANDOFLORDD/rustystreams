@@ -2,6 +2,15 @@
 
 This file records notable changes to RustyStreams (and retains the upstream Stremio Native history below for GPL-3.0 transparency).
 
+## RustyStreams 1.0.9 - 2026-12-26
+
+### Zero-Red-Flag Offline Build & Supply-Chain Hardening
+
+- **100% offline `playback-mpv/build.rs`:** Moved the SHA-256-verified `libmpv` runtime fetch out of Cargo build scripts into [`scripts/fetch_mpv.ps1`](scripts/fetch_mpv.ps1) (cached in GitHub Actions) and committed the verified `licenses/mpv/LICENSE.{GPL,LGPL}` files directly in the repository, eliminating all build-time network calls and removing `reqwest` + `sevenz-rust` from `playback-mpv` build dependencies.
+- **Eliminated all remaining stream-server security review notes:** Removed the unused unverified third-party FFmpeg auto-downloader (`ffmpeg_setup.rs`) and the `curl`-spawning FTP compatibility handler (`routes/ftp.rs`), which embedded RustyStreams never invoked.
+- **Pruned unused standalone stream-server GUI/tray targets & dead dependencies:** Removed the unused `vendor/stream-server/settings-gui` crate, standalone `server` binary/tray code, and dev-only benchmark scripts — dropping `femtovg`, `tao`, `tray-icon`, and `gtk`/`cairo`/`glib` from `Cargo.lock`.
+- **Fixed Linux Clippy CI compatibility:** Updated `ab_glyph` to `0.2.33` for compatibility with `owned_ttf_parser 0.25.3` and switched Dependabot schedules to weekly.
+
 ## RustyStreams 1.0.8 - 2026-12-26
 
 ### Smart Spoiler Blur & Security Hardening

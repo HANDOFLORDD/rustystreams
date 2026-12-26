@@ -1,9 +1,8 @@
 use std::{
     collections::BTreeMap,
     env, fs,
-    io::{self, BufReader, Read, Write},
+    io::{self, BufReader, Read},
     path::{Component, Path, PathBuf},
-    time::Duration,
 };
 
 use serde::Deserialize;
@@ -33,8 +32,6 @@ struct ClientApi {
 
 #[derive(Deserialize)]
 struct Distribution {
-    asset: String,
-    url: String,
     sha256: String,
 }
 
@@ -57,7 +54,6 @@ struct PinnedFile {
 
 #[derive(Deserialize)]
 struct RemoteFile {
-    url: String,
     sha256: String,
 }
 
@@ -82,8 +78,12 @@ fn configure_windows_runtime() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let manifest_dir = manifest_dir()?;
-    let lock_path = manifest_dir.join("../mpv.lock.json");
+    let workspace_root = manifest_dir
+        .parent()
+        .ok_or_else(|| io::Error::other("playback-mpv has no workspace parent directory"))?;
+    let lock_path = workspace_root.join("mpv.lock.json");
     println!("cargo:rerun-if-changed={}", lock_path.display());
+
     let lock: MpvLock =
         serde_json::from_str(&fs::read_to_string(&lock_path)?).map_err(|error| {
             io::Error::other(format!("invalid MPV lock {}: {error}", lock_path.display()))
@@ -99,13 +99,13 @@ fn configure_windows_runtime() -> Result<(), Box<dyn std::error::Error>> {
     let cache_dir = mpv_cache_dir(&lock, &profile_dir);
     let sdk_dir = match env::var_os("STREMIO_MPV_DIR") {
         Some(directory) => PathBuf::from(directory),
-        None => ensure_cached_sdk(&lock, artifact, &cache_dir)?,
+        None => cache_dir,
     };
+
     // On Windows libmpv is loaded dynamically by `playback-mpv` when an actual
-    // player/decoder starts, so the executable and the crash-monitor helper do
-    // not statically import `libmpv-2.dll` (saving ~120 MB of mapped DLL in
-    // every process). We still validate the import library pinned in the lock
-    // so the runtime artifact stays verified, but emit no link directives.
+    // player/decoder starts, so the executable and crash-monitor helper do not
+    // statically import `libmpv-2.dll`. This build script is strictly offline:
+    // it only verifies SHA-256 hashes of the pre-fetched SDK and repo licenses.
     let import_library = resolve_pinned_file(&sdk_dir, &artifact.import_library, "import library")?;
     let runtime_library = resolve_pinned_file(&sdk_dir, &artifact.runtime_library, "runtime DLL")?;
     validate_file_hash(&import_library, &artifact.import_library.sha256)?;
@@ -121,7 +121,7 @@ fn configure_windows_runtime() -> Result<(), Box<dyn std::error::Error>> {
 
     deploy_runtime_library(&runtime_library, &profile_dir)?;
     deploy_runtime_library(&runtime_library, &profile_dir.join("deps"))?;
-    deploy_runtime_licenses(&lock, &cache_dir, &profile_dir)?;
+    deploy_runtime_licenses(&lock, workspace_root, &profile_dir)?;
     Ok(())
 }
 
@@ -163,22 +163,6 @@ fn validate_windows_lock(lock: &MpvLock) -> Result<(), io::Error> {
         )));
     }
     validate_sha256(&lock.distribution.sha256)?;
-    let url = reqwest::Url::parse(&lock.distribution.url)
-        .map_err(|error| io::Error::other(format!("invalid MPV download URL: {error}")))?;
-    if url.scheme() != "https" || url.host_str() != Some("github.com") {
-        return Err(io::Error::other(
-            "the pinned MPV archive must use an HTTPS github.com release URL",
-        ));
-    }
-    if Path::new(&lock.distribution.asset)
-        .file_name()
-        .and_then(|name| name.to_str())
-        != Some(lock.distribution.asset.as_str())
-    {
-        return Err(io::Error::other(
-            "the pinned MPV asset must be a plain file name",
-        ));
-    }
 
     let artifact = lock
         .artifacts
@@ -202,73 +186,17 @@ fn validate_windows_lock(lock: &MpvLock) -> Result<(), io::Error> {
             .get(name)
             .ok_or_else(|| io::Error::other(format!("missing pinned MPV {name}")))?;
         validate_sha256(&license.sha256)?;
-        let url = reqwest::Url::parse(&license.url)
-            .map_err(|error| io::Error::other(format!("invalid MPV {name} URL: {error}")))?;
-        if url.scheme() != "https" || url.host_str() != Some("raw.githubusercontent.com") {
-            return Err(io::Error::other(format!(
-                "the pinned MPV {name} must use an HTTPS raw.githubusercontent.com URL"
-            )));
-        }
     }
     Ok(())
 }
 
-fn ensure_cached_sdk(
-    lock: &MpvLock,
-    artifact: &RuntimeArtifact,
-    cache_dir: &Path,
-) -> Result<PathBuf, Box<dyn std::error::Error>> {
-    let cached_import = join_safe(cache_dir, &artifact.import_library.file, "import library")?;
-    let cached_runtime = join_safe(cache_dir, &artifact.runtime_library.file, "runtime DLL")?;
-    if hash_matches(&cached_import, &artifact.import_library.sha256)?
-        && hash_matches(&cached_runtime, &artifact.runtime_library.sha256)?
-    {
-        return Ok(cache_dir.to_path_buf());
-    }
-
-    fs::create_dir_all(cache_dir)?;
-    let archive = cache_dir.join(&lock.distribution.asset);
-    if !hash_matches(&archive, &lock.distribution.sha256)? {
-        download_verified(&lock.distribution.url, &archive, &lock.distribution.sha256)?;
-    }
-
-    let extract_dir = cache_dir.join(format!(".extract-{}", std::process::id()));
-    if extract_dir.exists() {
-        fs::remove_dir_all(&extract_dir)?;
-    }
-    fs::create_dir_all(&extract_dir)?;
-    let extraction_result = (|| -> Result<(), Box<dyn std::error::Error>> {
-        sevenz_rust::decompress_file(&archive, &extract_dir).map_err(|error| {
-            io::Error::other(format!(
-                "failed to extract pinned MPV archive {}: {error}",
-                archive.display()
-            ))
-        })?;
-
-        let source_runtime = extract_dir.join("libmpv-2.dll");
-        let source_import = extract_dir.join("libmpv.dll.a");
-        validate_file_hash(&source_runtime, &artifact.runtime_library.sha256)?;
-        validate_file_hash(&source_import, &artifact.import_library.sha256)?;
-        copy_if_changed(&source_runtime, &cached_runtime)?;
-        copy_if_changed(&source_import, &cached_import)?;
-        Ok(())
-    })();
-    let _ = fs::remove_dir_all(&extract_dir);
-    extraction_result?;
-
-    validate_file_hash(&cached_import, &artifact.import_library.sha256)?;
-    validate_file_hash(&cached_runtime, &artifact.runtime_library.sha256)?;
-    Ok(cache_dir.to_path_buf())
-}
-
 fn deploy_runtime_licenses(
     lock: &MpvLock,
-    cache_dir: &Path,
+    workspace_root: &Path,
     profile_dir: &Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let cached_dir = cache_dir.join("licenses");
+    let source_dir = workspace_root.join("licenses").join("mpv");
     let destination_dir = profile_dir.join("licenses").join("mpv");
-    fs::create_dir_all(&cached_dir)?;
     fs::create_dir_all(&destination_dir)?;
 
     for name in ["LICENSE.GPL", "LICENSE.LGPL"] {
@@ -276,83 +204,14 @@ fn deploy_runtime_licenses(
             .licenses
             .get(name)
             .ok_or_else(|| io::Error::other(format!("missing pinned MPV {name}")))?;
-        let cached = join_safe(&cached_dir, name, "license")?;
-        if !hash_matches(&cached, &license.sha256)? {
-            download_verified(&license.url, &cached, &license.sha256)?;
-        }
+        let source = join_safe(&source_dir, name, "license")?;
+        validate_file_hash(&source, &license.sha256)?;
         let destination = destination_dir.join(name);
-        copy_if_changed(&cached, &destination)?;
-        println!("cargo:rerun-if-changed={}", cached.display());
+        copy_if_changed(&source, &destination)?;
+        println!("cargo:rerun-if-changed={}", source.display());
         println!("cargo:rerun-if-changed={}", destination.display());
     }
     Ok(())
-}
-
-fn download_verified(url: &str, destination: &Path, expected: &str) -> Result<(), io::Error> {
-    let parent = destination.parent().ok_or_else(|| {
-        io::Error::other(format!(
-            "download destination has no parent: {}",
-            destination.display()
-        ))
-    })?;
-    fs::create_dir_all(parent)?;
-    let temporary = destination.with_extension(format!("download-{}.tmp", std::process::id()));
-    if temporary.exists() {
-        fs::remove_file(&temporary)?;
-    }
-
-    println!("cargo:warning=Downloading pinned optimized libmpv runtime from {url}");
-    let client = reqwest::blocking::Client::builder()
-        .user_agent("rustystreams-build")
-        .timeout(Duration::from_secs(300))
-        .build()
-        .map_err(|error| io::Error::other(format!("failed to create HTTP client: {error}")))?;
-
-    const MAX_ATTEMPTS: u32 = 5;
-    let mut last_error: Option<io::Error> = None;
-    for attempt in 1..=MAX_ATTEMPTS {
-        if temporary.exists() {
-            let _ = fs::remove_file(&temporary);
-        }
-        let attempt_result = (|| -> Result<(), io::Error> {
-            let mut response = client
-                .get(url)
-                .send()
-                .and_then(reqwest::blocking::Response::error_for_status)
-                .map_err(|error| {
-                    io::Error::other(format!("failed to download MPV runtime: {error}"))
-                })?;
-            let mut file = fs::File::create(&temporary)?;
-            io::copy(&mut response, &mut file)?;
-            file.flush()?;
-            drop(file);
-            validate_file_hash(&temporary, expected)
-        })();
-
-        match attempt_result {
-            Ok(()) => {
-                if destination.exists() {
-                    fs::remove_file(destination)?;
-                }
-                return fs::rename(&temporary, destination).inspect_err(|_| {
-                    let _ = fs::remove_file(&temporary);
-                });
-            }
-            Err(error) => {
-                let _ = fs::remove_file(&temporary);
-                if attempt < MAX_ATTEMPTS {
-                    let delay_secs = 2_u64.pow(attempt);
-                    println!(
-                        "cargo:warning=Download attempt {attempt}/{MAX_ATTEMPTS} failed for {url} ({error}); retrying in {delay_secs}s"
-                    );
-                    std::thread::sleep(Duration::from_secs(delay_secs));
-                }
-                last_error = Some(error);
-            }
-        }
-    }
-
-    Err(last_error.unwrap_or_else(|| io::Error::other(format!("failed to download {url}"))))
 }
 
 fn deploy_runtime_library(source: &Path, destination_dir: &Path) -> Result<(), io::Error> {
@@ -377,7 +236,7 @@ fn resolve_pinned_file(
     let path = join_safe(sdk_dir, &file.file, description)?;
     if !path.is_file() {
         return Err(io::Error::other(format!(
-            "MPV {description} is missing: {}",
+            "MPV {description} is missing at {}. Run `./scripts/fetch_mpv.ps1` or set STREMIO_MPV_DIR.",
             path.display()
         )));
     }
@@ -498,9 +357,6 @@ fn cargo_profile_dir() -> Result<PathBuf, io::Error> {
     let out_dir = PathBuf::from(
         env::var_os("OUT_DIR").ok_or_else(|| io::Error::other("Cargo did not provide OUT_DIR"))?,
     );
-    // Cargo lays build scripts out as `<target>/<profile>/build/<package>[/<hash>]/out`
-    // (newer toolchains insert the package/hash levels). The profile directory
-    // is always the parent of the `build` directory, wherever it sits.
     for ancestor in out_dir.ancestors() {
         if ancestor.file_name().and_then(|name| name.to_str()) == Some("build")
             && let Some(profile) = ancestor.parent()
