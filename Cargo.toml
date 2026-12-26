@@ -57,7 +57,7 @@ tracing-chrome = "0.7.2"
 tracing-subscriber = "0.3.23"
 url = "2.5.8"
 unic-langid = "0.9.6"
-walkdir = "2.5.0"
+walkdir = "3.1.1"
 discord-rich-presence = "1.1.0"
 # Pure-Rust zbus backend so Linux builds need no system libdbus. The Windows
 # (SMTC) and macOS (MediaRemote) backends ignore this feature.
