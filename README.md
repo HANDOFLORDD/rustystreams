@@ -8,11 +8,14 @@
 **3–4× faster cold start · ~92% less idle RAM · Zero Electron · Zero Login · Zero Telemetry**
 
 [![Release](https://img.shields.io/github/v/release/HANDOFLORDD/rustystreams?color=f97316&label=Download&style=for-the-badge)](https://github.com/HANDOFLORDD/rustystreams/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/HANDOFLORDD/rustystreams/total?color=0ea5e9&label=Downloads&style=for-the-badge)](https://github.com/HANDOFLORDD/rustystreams/releases)
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-f97316?style=for-the-badge)](LICENSE)
 [![Built with Rust](https://img.shields.io/badge/Built%20with-Rust%20%2B%20Slint%20%2B%20libmpv-18181b?style=for-the-badge&logo=rust&logoColor=f97316)](#why-rustystreams)
 [![Windows x64](https://img.shields.io/badge/Platform-Windows%20x64-0ea5e9?style=for-the-badge)](#quick-install-windows-x64)
 
-[Download Latest Release (v1.0.8)](https://github.com/HANDOFLORDD/rustystreams/releases/latest) · [Compare vs. Stremio](#rustystreams-vs-stremio) · [1-Click Stremio Migration](#switch-from-stremio-in-10-seconds) · [Build from Source](#building-on-windows)
+[![Listed on Rustyard](https://rustyard.store/badge.svg)](https://rustyard.store/apps/rustystreams/)
+
+[Download Latest Release (v1.0.9)](https://github.com/HANDOFLORDD/rustystreams/releases/latest) · [Rustyard Store](https://rustyard.store/apps/rustystreams/) · [Compare vs. Stremio](#rustystreams-vs-stremio) · [1-Click Stremio Migration](#switch-from-stremio-in-10-seconds) · [Build from Source](#building-on-windows)
 
 </div>
 
@@ -29,12 +32,13 @@ Just open the app and start watching in **~0.2–0.3 seconds** with full support
 
 ## Quick Install (Windows x64)
 
-Head to the **[Latest Release](https://github.com/HANDOFLORDD/rustystreams/releases/latest)** and pick whichever you prefer:
+Install via **[Rustyard](https://rustyard.store/apps/rustystreams/)** or head to the **[Latest Release](https://github.com/HANDOFLORDD/rustystreams/releases/latest)** and pick whichever you prefer:
 
-1. **Windows Installer (Recommended):** Download **`RustyStreamsSetup-v1.0.8-x64.exe`** → double-click → Next → Install.
+1. **Rustyard Store (1-Click Install & Auto-Updates):** Install directly from **[rustyard.store/apps/rustystreams](https://rustyard.store/apps/rustystreams/)**.
+2. **Windows Installer:** Download **`RustyStreamsSetup-v1.0.9-x64.exe`** → double-click → Next → Install.
    - Installs per-user into `%LOCALAPPDATA%\Programs\RustyStreams` (**no admin rights required**).
    - Bundles `libmpv-2.dll`, the MSVC runtime, Start Menu & optional Desktop shortcuts, and `stremio://` + `magnet:` protocol handlers.
-2. **Portable ZIP:** Download **`RustyStreams-v1.0.8-win64-portable.zip`** → extract anywhere → run **`rustystreams.exe`**.
+3. **Portable ZIP:** Download **`RustyStreams-v1.0.9-win64-portable.zip`** → extract anywhere → run **`rustystreams.exe`**.
 
 > **First-run note:** Release binaries are currently unsigned (free indie open-source project), so Windows SmartScreen may show a one-time *"More info → Run anyway"* prompt. You can verify every download against the published `SHA256SUMS.txt` or build directly from source below.
 
