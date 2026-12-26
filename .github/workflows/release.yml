@@ -71,6 +71,7 @@ jobs:
             Windows-vcpkg-x86-64-v3-static-md-release-v2-
 
       - name: Prepare pinned vcpkg
+        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Continue'
@@ -97,6 +98,7 @@ jobs:
           }
 
       - name: Install static libtorrent via vcpkg
+        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
         uses: lukka/run-vcpkg@c44e6faf1a63061f4191a7cca2814d3873963165 # v11
         with:
           vcpkgGitCommitId: "84bab45d415d22042bd0b9081aea57f362da3f35"
@@ -121,6 +123,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           cache-on-failure: true
+          shared-key: windows-release-x64
 
       - name: Cache pinned libmpv runtime
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -135,7 +138,6 @@ jobs:
       - name: Build release binary
         shell: pwsh
         env:
-          VCPKG_ROOT: ${{ github.workspace }}/vcpkg
           VCPKG_INSTALLED_DIR: ${{ github.workspace }}/vcpkg_installed
           VCPKGRS_TRIPLET: x64-windows-v3-static-md-release
           PKG_CONFIG_PATH: ${{ github.workspace }}/vcpkg_installed/x64-windows-v3-static-md-release/lib/pkgconfig
@@ -156,6 +158,7 @@ jobs:
           }
 
       - name: Package portable ZIP, Inno Setup installer, and SHA256SUMS
+        if: github.ref_type == 'tag'
         shell: pwsh
         env:
           APP_VERSION: ${{ steps.meta.outputs.version }}
@@ -224,6 +227,7 @@ jobs:
           Get-ChildItem $art
 
       - name: Attest build provenance
+        if: github.ref_type == 'tag'
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
           subject-path: |
