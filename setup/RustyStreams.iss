@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "1.0.10"
+  #define AppVersion "1.0.11"
 #endif
 
 #ifndef BuildRoot
@@ -78,8 +78,14 @@ Type: filesandordirs; Name: "{app}\.rustystreams-update"
 
 [Run]
 Filename: "{app}\{#AppExeName}"; Description: "Launch RustyStreams"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#AppExeName}"; WorkingDir: "{app}"; Flags: nowait; Check: ShouldRelaunchAfterSilentUpdate
 
 [Code]
+function ShouldRelaunchAfterSilentUpdate(): Boolean;
+begin
+  Result := WizardSilent and (ExpandConstant('{param:RELAUNCH|0}') = '1');
+end;
+
 function FileInUse(Path: String): Boolean;
 var
   F: TFileStream;

@@ -224,6 +224,7 @@ export component SettingsPage inherits Rectangle {
     in property <string> shell-version: "";
     in property <int> update-state: 0;
     in property <string> update-version: "";
+    in property <string> update-checked-at: "";
     in property <int> update-action-kind: 0;
     in property <bool> update-action-enabled: true;
     in-out property <bool> streaming-seeding: false;
@@ -597,10 +598,12 @@ export component SettingsPage inherits Rectangle {
                             : (root.update-state == 2
                                 ? @tr("Version {} is available.", root.update-version)
                                 : (root.update-state == 3
-                                    ? @tr("You are up to date (v{}).", root.update-version)
+                                    ? (root.update-checked-at != ""
+                                        ? @tr("You are up to date (v{}) · Checked at {}", root.update-version, root.update-checked-at)
+                                        : @tr("You are up to date (v{}).", root.update-version))
                                     : (root.update-state == 4
                                         ? @tr("Update check failed. Try again.")
-                                        : @tr("Current version: v{}", root.update-version))));
+                                        : @tr("Current version: v{} · Checks GitHub automatically on launch", root.update-version))));
                         PillButton {
                             width: 16 * root.unit;
                             unit: root.unit;

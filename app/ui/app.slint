@@ -19,6 +19,7 @@ import { DelayedRenderer, VisibilityTransition } from "components/transition.sli
 import { HorizontalNavBar, HorizontalNavButton, NavMenuPanel } from "components/horizontal_nav.slint";
 import { KeyCap, ShortcutComboView, ShortcutCombosView, ShortcutsGroup } from "components/shortcuts.slint";
 import { SharePrompt } from "components/share_prompt.slint";
+import { StarPromptBanner } from "components/star_prompt.slint";
 import { ColorInput, ColorPicker } from "components/color_input.slint";
 import { ColorUtils, ParsedColor, CursorSample, SavedGradient } from "components/color_utils.slint";
 import { SeeAllButton, MetaRow, MetaRowPlaceholder } from "components/meta_row.slint";
@@ -849,6 +850,7 @@ export component MainWindow inherits Window {
     in-out property <string> settings-shell-version: "";
     in-out property <int> settings-update-state: 0;
     in-out property <string> settings-update-version: "";
+    in-out property <string> settings-update-checked-at: "";
     in-out property <int> settings-update-action-kind: 0;
     in-out property <bool> settings-update-action-enabled: true;
     in-out property <bool> update-dialog-open: false;
@@ -859,6 +861,8 @@ export component MainWindow inherits Window {
     in-out property <bool> update-dialog-can-install: false;
     in-out property <int> update-dialog-status-state: 0;
     in-out property <bool> update-installing: false;
+    in-out property <bool> star-prompt-open: false;
+    in-out property <bool> star-prompt-celebrating: false;
     in-out property <bool> settings-streaming-seeding: false;
     in-out property <bool> settings-streaming-dht: true;
     in-out property <bool> settings-streaming-pex: true;
@@ -878,6 +882,8 @@ export component MainWindow inherits Window {
     callback settings-update-action();
     callback update-install();
     callback update-dismiss();
+    callback star-prompt-open-github();
+    callback star-prompt-dismiss();
     callback settings-change-binge-watching(bool);
     callback settings-change-discord-rpc-enabled(bool);
     callback settings-change-tidb-api-key(string);
@@ -1602,7 +1608,7 @@ export component MainWindow inherits Window {
                 }
             }
 
-            if (root.settings-update-state == 2 && !root.updater-banner-dismissed) : Rectangle {
+            if (root.settings-update-state == 2 && !root.updater-banner-dismissed && !root.effective-show-player) : Rectangle {
                 height: 4 * root.ui-unit;
                 background: Theme.accent;
                 z: 90;
@@ -1615,11 +1621,26 @@ export component MainWindow inherits Window {
 
                     Rectangle { horizontal-stretch: 1; background: transparent; }
                     Text {
-                        text: @tr("UPDATER_TITLE" => "A new version of RustyStreams is available");
+                        text: root.settings-update-version != ""
+                            ? @tr("RustyStreams v{} is available", root.settings-update-version)
+                            : @tr("UPDATER_TITLE" => "A new version of RustyStreams is available");
                         color: Theme.secondary-foreground;
                         font-size: root.ui-unit;
                         font-weight: 700;
                         vertical-alignment: center;
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        PillButton {
+                            height: 2.5 * root.ui-unit;
+                            unit: root.ui-unit;
+                            label: @tr("View notes");
+                            surface-color: Theme.secondary-foreground.with-alpha(0.16);
+                            hover-color: Theme.secondary-foreground.with-alpha(0.28);
+                            foreground-color: Theme.secondary-foreground;
+                            hover-foreground-color: Theme.secondary-foreground;
+                            clicked => { root.settings-update-action(); }
+                        }
                     }
                     VerticalLayout {
                         alignment: center;
@@ -2039,6 +2060,7 @@ export component MainWindow inherits Window {
                         shell-version: settings-shell-version;
                         update-state: settings-update-state;
                         update-version: settings-update-version;
+                        update-checked-at: settings-update-checked-at;
                         update-action-kind: settings-update-action-kind;
                         update-action-enabled: settings-update-action-enabled;
 
@@ -2850,6 +2872,35 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
+            }
+        }
+
+        // Non-annoying animated in-app GitHub Star capsule (hidden during video playback & modals).
+        star-prompt := StarPromptBanner {
+            property <bool> active: root.star-prompt-open
+                && !root.effective-show-player
+                && !root.show-profile-picker
+                && !root.onboarding-dialog-open
+                && !root.update-dialog-open
+                && !root.loading;
+            unit: root.ui-unit;
+            max-pill-width: parent.width - 2.5 * root.ui-unit;
+            shown: self.active;
+            celebrating: root.star-prompt-celebrating;
+            x: (parent.width - self.width) / 2;
+            y: self.active
+                ? parent.height - self.height - (root.spoiler-hint-visible ? 5.3 * root.ui-unit : 1.5 * root.ui-unit)
+                : parent.height + 2.2 * root.ui-unit;
+            z: 2450;
+
+            animate x { duration: 340ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+            animate y { duration: 520ms; easing: cubic-bezier(0.22, 1.22, 0.36, 1.0); }
+
+            star-clicked => { root.star-prompt-open-github(); }
+            dismissed => { root.star-prompt-dismiss(); }
+            auto-closed => {
+                root.star-prompt-open = false;
+                root.star-prompt-celebrating = false;
             }
         }
 

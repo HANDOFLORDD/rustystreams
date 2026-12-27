@@ -17,12 +17,9 @@ use tokio::task::JoinHandle;
 
 use crate::{MainWindow, tray};
 
-/// Automatic GitHub release polling is disabled in this build: the project
-/// has no published release repository yet, so checking every startup only
-/// produced a "failed to fetch GitHub releases" warning. Set to `true` and
-/// point `REPOSITORY_OWNER`/`REPOSITORY_NAME` at the real repository to enable
-/// manual and automatic update checks.
-const UPDATES_ENABLED: bool = false;
+/// Live GitHub Releases polling (manual "Check now" + silent startup check)
+/// targeting the published `HANDOFLORDD/rustystreams` repository.
+const UPDATES_ENABLED: bool = true;
 const REPOSITORY_OWNER: &str = "HANDOFLORDD";
 const REPOSITORY_NAME: &str = "rustystreams";
 #[cfg(target_os = "windows")]
@@ -150,6 +147,7 @@ pub(crate) fn setup(
 ) -> UpdaterHandle {
     ui.set_settings_update_state(SettingsUpdateState::Current as i32);
     ui.set_settings_update_version(env!("CARGO_PKG_VERSION").into());
+    ui.set_settings_update_checked_at("".into());
     ui.set_settings_update_action_kind(SettingsUpdateAction::CheckNow as i32);
     ui.set_settings_update_action_enabled(UPDATES_ENABLED);
     let tray_view = tray.map(tray::Tray::view);
@@ -177,7 +175,7 @@ pub(crate) fn setup(
         let views = action_views.clone();
         tokio::spawn(async move {
             if let Some(update) = updater.available_update() {
-                project_available_update(views, update);
+                project_available_update(views, update, true);
             } else {
                 updater.check(views, CheckKind::Manual).await;
             }
@@ -247,9 +245,11 @@ impl Updater {
             return;
         };
 
+        let started = std::time::Instant::now();
         project_settings(
             views.clone(),
             SettingsUpdateState::Checking,
+            "",
             "",
             SettingsUpdateAction::Checking,
             false,
@@ -259,6 +259,16 @@ impl Updater {
             .await
             .context("update-check task failed")
             .and_then(|result| result);
+
+        // Give manual checks a brief minimum visual pulse so clicking "Check now"
+        // or "Check again" always gives unmistakable live feedback even on fast links.
+        if matches!(kind, CheckKind::Manual) {
+            let min_feedback = Duration::from_millis(350);
+            if let Some(remaining) = min_feedback.checked_sub(started.elapsed()) {
+                tokio::time::sleep(remaining).await;
+            }
+        }
+        let checked_at = chrono::Local::now().format("%H:%M:%S").to_string();
 
         match result {
             Ok(Some(update)) => {
@@ -272,10 +282,14 @@ impl Updater {
                     views.clone(),
                     SettingsUpdateState::Available,
                     display_version(update.release.version()),
+                    &checked_at,
                     SettingsUpdateAction::ViewUpdate,
                     true,
                 );
-                project_available_update(views, update);
+                // Only pop the modal immediately when the user explicitly clicked
+                // Check now; automatic checks surface the non-intrusive banner instead.
+                let open_dialog = matches!(kind, CheckKind::Manual);
+                project_available_update(views, update, open_dialog);
             }
             Ok(None) => {
                 self.set_available(None);
@@ -283,6 +297,7 @@ impl Updater {
                     views,
                     SettingsUpdateState::UpToDate,
                     env!("CARGO_PKG_VERSION"),
+                    &checked_at,
                     SettingsUpdateAction::CheckAgain,
                     true,
                 );
@@ -293,10 +308,15 @@ impl Updater {
                     CheckKind::Automatic => SettingsUpdateState::Current,
                     CheckKind::Manual => SettingsUpdateState::Failed,
                 };
+                let detail = match kind {
+                    CheckKind::Automatic => "",
+                    CheckKind::Manual => checked_at.as_str(),
+                };
                 project_settings(
                     views,
                     state,
                     env!("CARGO_PKG_VERSION"),
+                    detail,
                     SettingsUpdateAction::CheckAgain,
                     true,
                 );
@@ -458,6 +478,7 @@ fn launch_installer(installer: &std::path::Path) -> Result<()> {
             "/SUPPRESSMSGBOXES",
             "/CLOSEAPPLICATIONS",
             "/RESTARTAPPLICATIONS",
+            "/RELAUNCH=1",
             "/LOG",
         ])
         .spawn()
@@ -518,14 +539,17 @@ fn project_settings(
     views: UpdateViews,
     state: SettingsUpdateState,
     version: &str,
+    checked_at: &str,
     action: SettingsUpdateAction,
     enabled: bool,
 ) {
     let version = version.to_owned();
+    let checked_at = checked_at.to_owned();
     let _ = slint::invoke_from_event_loop(move || {
         if let Some(ui) = views.ui.upgrade() {
             ui.set_settings_update_state(state as i32);
             ui.set_settings_update_version(version.as_str().into());
+            ui.set_settings_update_checked_at(checked_at.as_str().into());
             ui.set_settings_update_action_kind(action as i32);
             ui.set_settings_update_action_enabled(enabled);
         }
@@ -539,7 +563,7 @@ fn project_settings(
     });
 }
 
-fn project_available_update(views: UpdateViews, update: AvailableUpdate) {
+fn project_available_update(views: UpdateViews, update: AvailableUpdate, open_dialog: bool) {
     let version = display_version(update.release.version()).to_owned();
     let notes = release_notes(&update.release);
     let can_install = update.can_install;
@@ -550,7 +574,9 @@ fn project_available_update(views: UpdateViews, update: AvailableUpdate) {
             ui.set_update_dialog_can_install(can_install);
             ui.set_update_dialog_status_state(DialogStatus::None as i32);
             ui.set_update_installing(false);
-            ui.set_update_dialog_open(true);
+            if open_dialog {
+                ui.set_update_dialog_open(true);
+            }
         }
         if let Some(tray) = views.tray.as_ref() {
             tray.set_update_can_install(can_install);
@@ -628,8 +654,24 @@ mod tests {
 
     #[test]
     fn updater_targets_the_published_repository() {
+        assert!(UPDATES_ENABLED);
         assert_eq!(REPOSITORY_OWNER, "HANDOFLORDD");
         assert_eq!(REPOSITORY_NAME, "rustystreams");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_release_zip_matches_native_installer_probe() {
+        use self_update::update::ReleaseAsset;
+        let release = Release::builder()
+            .version("1.0.11")
+            .assets(vec![ReleaseAsset::new(
+                "rustystreams-v1.0.11-x86_64-pc-windows-msvc.zip",
+                "https://example.invalid/rustystreams-v1.0.11-x86_64-pc-windows-msvc.zip",
+            )])
+            .build()
+            .expect("valid release");
+        assert!(has_native_installer(&release));
     }
 
     #[test]

@@ -2,6 +2,17 @@
 
 This file records notable changes to RustyStreams (and retains the upstream Stremio Native history below for GPL-3.0 transparency).
 
+## RustyStreams 1.0.11 - 2026-12-27
+
+### Live GitHub Updater & Animated In-App GitHub Star Prompt
+
+- **Working 1-click "Check now" & automatic GitHub updates:**
+  - Enabled live GitHub Releases update checks against `HANDOFLORDD/rustystreams` so **Settings → Application updates → Check now** (and the System Tray menu) actively checks GitHub on demand with clear timestamped status feedback (`Checked at HH:MM:SS`), while silent background checks run automatically after startup without interrupting video playback.
+  - Added `/RELAUNCH=1` support to the Inno Setup installer so 1-click in-app updates install silently and relaunch RustyStreams automatically (while keeping WinGet / silent administrative installs quiet).
+- **Animated Obsidian Forge GitHub Star prompt:**
+  - Added a sleek, non-intrusive floating bottom-center capsule featuring a spring slide-up entrance, diagonal molten-copper sheen sweep, spinning-pop star medallion, and celebratory emerald-gold morph state (`Thank you for the support! ★`).
+  - Strictly local, zero telemetry: waits 60 seconds of calm non-player browsing, never interrupts playback or dialogs, repeats on a persisted randomized 4–5 hour cooldown across restarts, and stops permanently once starred.
+
 ## RustyStreams 1.0.10 - 2026-12-27
 
 ### Massive Playback RAM & Startup Optimization (~100–155 MB Active 1080p Playback)

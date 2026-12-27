@@ -45,6 +45,10 @@ pub struct AppConfig {
     /// Opt-in notification-area icon. Disabled by default: with no tray icon,
     /// closing the main window exits the application cleanly.
     pub show_tray_icon: bool,
+    /// Strictly local, zero-telemetry GitHub Star reminder state.
+    pub star_prompt_starred: bool,
+    /// Next eligible Unix timestamp (seconds) for the 4–5h non-annoying reminder.
+    pub star_prompt_next_at_unix: u64,
 }
 
 fn default_font_family() -> String {
@@ -179,8 +183,44 @@ impl Default for AppConfig {
             home_row_order: Vec::new(),
             local_torrent_engine_enabled: true,
             show_tray_icon: false,
+            star_prompt_starred: false,
+            star_prompt_next_at_unix: 0,
         }
     }
+}
+
+/// Returns current Unix timestamp in whole seconds (0 if system clock predates epoch).
+pub fn current_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Computes the next eligible Unix timestamp for the GitHub Star reminder, randomized
+/// uniformly between 4 hours (`14_400s`) and 5 hours (`18_000s`) from `now_unix`.
+pub fn next_star_prompt_unix(now_unix: u64, entropy_seed: u64) -> u64 {
+    const MIN_COOLDOWN_SECS: u64 = 4 * 3600;
+    const SPAN_SECS: u64 = 3600 + 1;
+    let mut z = entropy_seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    now_unix.saturating_add(MIN_COOLDOWN_SECS + (z % SPAN_SECS))
+}
+
+/// Returns true only when the user has not starred yet, at least 60 seconds of calm
+/// active non-player browsing have elapsed, and any persisted 4–5h cooldown has passed.
+pub fn is_star_prompt_due(
+    starred: bool,
+    next_at_unix: u64,
+    now_unix: u64,
+    active_cycle_secs: u64,
+) -> bool {
+    if starred || active_cycle_secs < 60 {
+        return false;
+    }
+    next_at_unix == 0 || now_unix >= next_at_unix
 }
 
 impl AppConfig {
@@ -473,5 +513,25 @@ mod tests {
         let serialized = serde_json::to_string(&AppConfig::default()).expect("serialize config");
         assert!(serialized.contains("thumbnail_previews_enabled"));
         assert!(!serialized.contains("thumbfast_enabled"));
+    }
+
+    #[test]
+    fn star_prompt_waits_60s_then_respects_randomized_4_to_5h_cooldown() {
+        let t0 = 1_800_000_000_u64;
+        assert!(!is_star_prompt_due(false, 0, t0, 58));
+        assert!(is_star_prompt_due(false, 0, t0, 60));
+
+        for seed in 0..64 {
+            let next = next_star_prompt_unix(t0, seed);
+            assert!(next >= t0 + 4 * 3600);
+            assert!(next <= t0 + 5 * 3600);
+        }
+
+        let next = next_star_prompt_unix(t0, 42);
+        assert!(!is_star_prompt_due(false, next, t0 + 7200, 300));
+        assert!(!is_star_prompt_due(false, next, t0 + 21_600, 30));
+        assert!(is_star_prompt_due(false, next, t0 + 21_600, 60));
+        assert!(!is_star_prompt_due(true, 0, t0 + 99_999, 600));
+        assert!(!is_star_prompt_due(true, next, t0 + 99_999, 600));
     }
 }

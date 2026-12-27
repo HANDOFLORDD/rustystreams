@@ -1,0 +1,299 @@
+import { Theme } from "../theme.slint";
+
+export component StarPromptBanner inherits Rectangle {
+    in property <length> unit: Theme.root-font-size;
+    in property <length> max-pill-width: 44 * root.unit;
+    in property <bool> shown: false;
+    in property <bool> celebrating: false;
+
+    callback star-clicked();
+    callback dismissed();
+    callback auto-closed();
+
+    private property <bool> sheen-swept: false;
+    private property <bool> star-popped: false;
+    private property <bool> cta-hovered: false;
+    private property <bool> close-hovered: false;
+    private property <bool> is-hovered: bg-touch.has-hover || root.cta-hovered || root.close-hovered;
+
+    width: min(root.max-pill-width, pill-row.preferred-width);
+    height: 3.45 * root.unit;
+    border-radius: self.height / 2;
+    opacity: root.shown ? 1.0 : 0.0;
+    visible: root.shown || self.opacity > 0.005;
+
+    background: root.celebrating
+        ? @linear-gradient(180deg, #0d1f16f7 0%, #09120ef9 100%)
+        : @linear-gradient(180deg, #1b130ef7 0%, #0b0a0ef9 100%);
+    border-width: 1px;
+    border-color: root.celebrating
+        ? #22c55e8a
+        : (root.is-hovered ? #fb923cb8 : #f9731670);
+    drop-shadow-blur: root.is-hovered ? 30px : 24px;
+    drop-shadow-offset-y: 9px;
+    drop-shadow-color: root.celebrating ? #16a34a44 : #000000cc;
+
+    animate opacity { duration: 320ms; easing: cubic-bezier(0.16, 1.0, 0.3, 1.0); }
+    animate width { duration: 340ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+    animate border-color { duration: 180ms; easing: ease-out; }
+    animate drop-shadow-blur { duration: 180ms; easing: ease-out; }
+
+    changed shown => {
+        if (root.shown) {
+            root.sheen-swept = false;
+            root.star-popped = false;
+            entrance-fx-timer.restart();
+        } else {
+            entrance-fx-timer.stop();
+            celebrate-sheen-timer.stop();
+            root.sheen-swept = false;
+            root.star-popped = false;
+            root.cta-hovered = false;
+            root.close-hovered = false;
+        }
+    }
+
+    changed celebrating => {
+        if (root.celebrating) {
+            root.cta-hovered = false;
+            root.close-hovered = false;
+            root.sheen-swept = false;
+            celebrate-sheen-timer.restart();
+        }
+    }
+
+    entrance-fx-timer := Timer {
+        interval: 110ms;
+        running: false;
+        triggered => {
+            self.stop();
+            root.star-popped = true;
+            root.sheen-swept = true;
+        }
+    }
+
+    celebrate-sheen-timer := Timer {
+        interval: 60ms;
+        running: false;
+        triggered => {
+            self.stop();
+            root.sheen-swept = true;
+        }
+    }
+
+    // Auto-hide after 16s if ignored; pauses gracefully while hovered.
+    Timer {
+        interval: 16s;
+        running: root.shown && !root.celebrating && !root.is-hovered;
+        triggered => {
+            self.stop();
+            root.auto-closed();
+        }
+    }
+
+    // Hold celebratory "Thank you!" morph for 2.2s, then glide out smoothly.
+    Timer {
+        interval: 2200ms;
+        running: root.shown && root.celebrating;
+        triggered => {
+            self.stop();
+            root.auto-closed();
+        }
+    }
+
+    // Clipped inner layer for the diagonal metallic sheen sweep (never clips outer drop-shadow).
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        border-radius: parent.border-radius;
+        background: transparent;
+        clip: true;
+
+        // Top subtle specular rim highlight
+        Rectangle {
+            x: 1.5 * root.unit;
+            y: 0px;
+            width: parent.width - 3 * root.unit;
+            height: 1px;
+            background: root.celebrating ? #86efac38 : #ffc8962e;
+        }
+
+        // Animated diagonal molten-copper / emerald-gold glint sweep
+        Rectangle {
+            y: -4px;
+            width: 8.5 * root.unit;
+            height: parent.height + 8px;
+            x: root.sheen-swept ? parent.width + 2 * root.unit : -self.width - 2 * root.unit;
+            background: root.celebrating
+                ? @linear-gradient(108deg, #4ade8000 0%, #4ade8028 42%, #dcfce74d 50%, #4ade801c 58%, #4ade8000 100%)
+                : @linear-gradient(108deg, #ffba7a00 0%, #ffba7a26 42%, #ffead64d 50%, #ffba7a1c 58%, #ffba7a00 100%);
+
+            animate x { duration: 1150ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+        }
+    }
+
+    bg-touch := TouchArea {
+        width: 100%;
+        height: 100%;
+    }
+
+    pill-row := HorizontalLayout {
+        padding-left: 0.65 * root.unit;
+        padding-right: root.celebrating ? 1.15 * root.unit : 0.6 * root.unit;
+        spacing: 0.72 * root.unit;
+        alignment: center;
+
+        // Glowing animated star medallion
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 2.1 * root.unit;
+                height: 2.1 * root.unit;
+                border-radius: self.height / 2;
+                background: root.celebrating
+                    ? @linear-gradient(145deg, #22c55e55 0%, #15803d26 100%)
+                    : @linear-gradient(145deg, #f9731652 0%, #9a341226 100%);
+                border-width: 1px;
+                border-color: root.celebrating ? #4ade8090 : #fb923c80;
+                drop-shadow-blur: 12px;
+                drop-shadow-color: root.celebrating ? #22c55e55 : #f973164d;
+
+                animate border-color { duration: 220ms; }
+                animate drop-shadow-color { duration: 220ms; }
+
+                Image {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    width: 1.02 * root.unit;
+                    height: 1.02 * root.unit;
+                    source: @image-url("../assets/images/icons/star.svg");
+                    colorize: root.celebrating ? #4ade80 : #fb923c;
+                    image-fit: contain;
+                    transform-origin: { x: self.width / 2, y: self.height / 2 };
+                    transform-scale: root.star-popped
+                        ? (root.celebrating ? 115% : (root.cta-hovered ? 114% : 100%))
+                        : 52%;
+                    transform-rotation: root.star-popped
+                        ? (root.celebrating ? 360deg : (root.cta-hovered ? 14deg : 0deg))
+                        : -28deg;
+
+                    animate transform-scale { duration: 520ms; easing: cubic-bezier(0.22, 1.28, 0.36, 1.0); }
+                    animate transform-rotation { duration: 640ms; easing: cubic-bezier(0.22, 1.16, 0.36, 1.0); }
+                }
+            }
+        }
+
+        // Copy column
+        VerticalLayout {
+            alignment: center;
+            spacing: 0.1 * root.unit;
+
+            Text {
+                text: root.celebrating
+                    ? @tr("Thank you for the support! ★")
+                    : @tr("Enjoying RustyStreams?");
+                color: root.celebrating ? #dcfce7 : #f5f5f7;
+                font-size: 0.86 * root.unit;
+                font-weight: 700;
+                vertical-alignment: center;
+            }
+
+            Text {
+                text: root.celebrating
+                    ? @tr("Every GitHub star helps RustyStreams grow")
+                    : @tr("Free & open source · Drop a star on GitHub");
+                color: root.celebrating ? #86efacb8 : #f2e8e08f;
+                font-size: 0.68 * root.unit;
+                font-weight: 500;
+                vertical-alignment: center;
+            }
+        }
+
+        // Molten-copper primary CTA button (hidden during celebration morph)
+        if (!root.celebrating) : VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: cta-row.preferred-width;
+                height: 2.1 * root.unit;
+                border-radius: self.height / 2;
+                background: cta-touch.pressed
+                    ? @linear-gradient(180deg, #ea580c 0%, #c2410c 100%)
+                    : (cta-touch.has-hover
+                        ? @linear-gradient(180deg, #fdba74 0%, #f97316 100%)
+                        : @linear-gradient(180deg, #fb923c 0%, #ea580c 100%));
+                border-width: 1px;
+                border-color: cta-touch.has-hover ? #ffedd5aa : #fed7aa66;
+                drop-shadow-blur: cta-touch.has-hover ? 18px : 11px;
+                drop-shadow-color: #f9731666;
+                transform-origin: { x: self.width / 2, y: self.height / 2 };
+                transform-scale: cta-touch.pressed ? 96% : (cta-touch.has-hover ? 103% : 100%);
+
+                animate transform-scale { duration: 140ms; easing: cubic-bezier(0.22, 1.2, 0.36, 1.0); }
+                animate drop-shadow-blur { duration: 150ms; easing: ease-out; }
+                animate border-color { duration: 150ms; }
+
+                cta-row := HorizontalLayout {
+                    padding-left: 0.85 * root.unit;
+                    padding-right: 0.9 * root.unit;
+                    spacing: 0.38 * root.unit;
+                    alignment: center;
+
+                    VerticalLayout {
+                        alignment: center;
+                        Image {
+                            width: 0.82 * root.unit;
+                            height: 0.82 * root.unit;
+                            source: @image-url("../assets/images/icons/star.svg");
+                            colorize: #09090b;
+                            image-fit: contain;
+                        }
+                    }
+
+                    Text {
+                        text: @tr("Star on GitHub");
+                        color: #09090b;
+                        font-size: 0.78 * root.unit;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                }
+
+                cta-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    changed has-hover => { root.cta-hovered = self.has-hover; }
+                    clicked => { root.star-clicked(); }
+                }
+            }
+        }
+
+        // Subtle circular dismiss button
+        if (!root.celebrating) : VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 1.75 * root.unit;
+                height: 1.75 * root.unit;
+                border-radius: self.height / 2;
+                background: close-touch.has-hover ? #ffffff1c : transparent;
+
+                animate background { duration: 140ms; }
+
+                Image {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    width: 0.72 * root.unit;
+                    height: 0.72 * root.unit;
+                    source: @image-url("../assets/images/icons/close.svg");
+                    colorize: #f5f5f7;
+                    opacity: close-touch.has-hover ? 0.95 : 0.52;
+                    image-fit: contain;
+                }
+
+                close-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    changed has-hover => { root.close-hovered = self.has-hover; }
+                    clicked => { root.dismissed(); }
+                }
+            }
+        }
+    }
+}

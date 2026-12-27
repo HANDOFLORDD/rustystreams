@@ -90,6 +90,7 @@ mod discord;
 mod event_loop;
 mod logger;
 mod navigation;
+mod star_prompt;
 mod theintrodb;
 mod updater;
 
@@ -395,6 +396,7 @@ struct AppSession {
     command_task: tokio::task::JoinHandle<()>,
     tray: Option<tray::Tray>,
     updater: updater::UpdaterHandle,
+    star_prompt: star_prompt::StarPromptHandle,
     download_ui_task: tokio::task::JoinHandle<()>,
 }
 
@@ -427,6 +429,7 @@ fn join_with_timeout<T: Send + 'static>(
 impl AppSession {
     fn shutdown(mut self) -> anyhow::Result<()> {
         self.updater.shutdown();
+        self.star_prompt.shutdown();
         // The event loop has ended, so changing the tray's visibility would
         // write to a finalized Slint property. Dropping it removes the native
         // icon without re-entering Slint's property system.
@@ -562,6 +565,7 @@ async fn finish_startup(
     };
     process::trace_memory("after_tray_setup");
     let updater = updater::setup(&ui, tray.as_ref(), installer_request);
+    let star_prompt = star_prompt::setup(&ui);
     process::trace_memory("after_updater_setup");
     download_manager.set_bandwidth_limit(
         (config.download_bandwidth_limit_bps > 0).then_some(config.download_bandwidth_limit_bps),
@@ -998,6 +1002,7 @@ async fn finish_startup(
         command_task,
         tray,
         updater,
+        star_prompt,
         download_ui_task,
     })
 }
