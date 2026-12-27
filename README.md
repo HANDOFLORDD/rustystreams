@@ -5,7 +5,7 @@
 # RustyStreams
 
 ### The 100% Native Rust Desktop Client for Stremio Addons
-**3–4× faster cold start · ~92% less idle RAM · Zero Electron · Zero Login · Zero Telemetry**
+**~100–155 MB RAM during active 1080p playback (~4–6× less than Stremio) · 17 ms `libmpv` engine start · Zero Electron · Zero Login · Zero Telemetry**
 
 [![Release](https://img.shields.io/github/v/release/HANDOFLORDD/rustystreams?color=f97316&label=Download&style=for-the-badge)](https://github.com/HANDOFLORDD/rustystreams/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/HANDOFLORDD/rustystreams/total?color=0ea5e9&label=Downloads&style=for-the-badge)](https://github.com/HANDOFLORDD/rustystreams/releases)
@@ -15,11 +15,11 @@
 
 [![Listed on Rustyard](https://rustyard.store/badge.svg)](https://rustyard.store/apps/rustystreams/)
 
-[Website](https://handoflordd.github.io/#rustystreams) · [Download Latest Release (v1.0.9)](https://github.com/HANDOFLORDD/rustystreams/releases/latest) · [Rustyard Store](https://rustyard.store/apps/rustystreams/) · [Compare vs. Stremio](#rustystreams-vs-stremio) · [1-Click Stremio Migration](#switch-from-stremio-in-10-seconds) · [Engineering Blog](https://handoflordd.github.io/blog/pure-rust-windows-apps.html)
+[Website](https://handoflordd.github.io/#rustystreams) · [Download Latest Release (v1.0.10)](https://github.com/HANDOFLORDD/rustystreams/releases/latest) · [Rustyard Store](https://rustyard.store/apps/rustystreams/) · [Compare vs. Stremio](#rustystreams-vs-stremio) · [1-Click Stremio Migration](#switch-from-stremio-in-10-seconds) · [Engineering Blog](https://handoflordd.github.io/blog/pure-rust-windows-apps.html)
 
 <br />
 
-<img src="app/assets/rustystreams-hero.png" width="96%" alt="RustyStreams — Measured Windows 11 startup and idle memory benchmarks vs official Electron client (0.19s startup, 61 MB idle, zero login, Anime4K + FSR)" />
+<img src="app/assets/rustystreams-hero.png" width="96%" alt="RustyStreams — Measured Windows 11 Task Manager RAM during active 1080p playback (~100 MB vs ~639 MB Stremio) and 17 ms libmpv init" />
 
 </div>
 
@@ -39,10 +39,10 @@ Just open the app and start watching in **~0.2–0.3 seconds** with full support
 Install via **[Rustyard](https://rustyard.store/apps/rustystreams/)** or head to the **[Latest Release](https://github.com/HANDOFLORDD/rustystreams/releases/latest)** and pick whichever you prefer:
 
 1. **Rustyard Store (1-Click Install & Auto-Updates):** Install directly from **[rustyard.store/apps/rustystreams](https://rustyard.store/apps/rustystreams/)**.
-2. **Windows Installer:** Download **`RustyStreamsSetup-v1.0.9-x64.exe`** → double-click → Next → Install.
+2. **Windows Installer:** Download **`RustyStreamsSetup-v1.0.10-x64.exe`** → double-click → Next → Install.
    - Installs per-user into `%LOCALAPPDATA%\Programs\RustyStreams` (**no admin rights required**).
    - Bundles `libmpv-2.dll`, the MSVC runtime, Start Menu & optional Desktop shortcuts, and `stremio://` + `magnet:` protocol handlers.
-3. **Portable ZIP:** Download **`RustyStreams-v1.0.9-win64-portable.zip`** → extract anywhere → run **`rustystreams.exe`**.
+3. **Portable ZIP:** Download **`RustyStreams-v1.0.10-win64-portable.zip`** → extract anywhere → run **`rustystreams.exe`**.
 4. **Scoop (CLI):**
    ```powershell
    scoop bucket add handoflordd https://github.com/HANDOFLORDD/scoop-bucket
@@ -67,19 +67,20 @@ Already use Stremio Desktop? You don't have to reconfigure a single addon or los
 
 ## RustyStreams vs. Stremio
 
-| Feature / Metric | Official Stremio Desktop (WebView2 / Electron) | Upstream `stremio-native` v1.0.6 | **RustyStreams** |
+| Feature / Metric | Official Stremio Desktop (WebView2 / Electron) | Upstream `stremio-native` v1.0.6 | **RustyStreams (v1.0.10)** |
 | --- | --- | --- | --- |
 | **Core Stack** | Chromium / WebView2 + Node.js server | Rust + Slint + eager libmpv/libtorrent | **100% Native Rust + Slint (Skia GL) + Lazy `libmpv`** |
-| **Cold / Warm Launch** | ~1.3 s+ | ~329 ms warm | **~0.2–0.3 s (~191 ms warm, 3–4× faster than Stremio)** |
-| **Idle Memory (Working Set)** | ~814 MB | ~793 MB | **~61 MB (~92% lower)** |
+| **Active 1080p Playback RAM (Task Mgr)** | ~639 MB (`434 MB` app + `205 MB` WebView2) | ~700+ MB | **~100–155 MB (~4–6× lower while actually watching!)** |
+| **Idle Browsing RAM (Task Mgr)** | ~600–814 MB | ~793 MB | **~3–15 MB settled (after `mimalloc` OS decommit)** |
+| **Cold / Warm Launch & `libmpv` Init** | ~1.3 s+ | ~329 ms warm | **~0.2 s UI ready · `17 ms` `libmpv` engine start** |
 | **Account / Login Wall** | Required | Shown at startup | **Zero accounts — boots straight into the app** |
 | **Telemetry & Tracking** | Account sync & promotional calls | Promotional events check | **Zero telemetry, zero analytics, zero phone-home** |
 | **Torrent Engine (`libtorrent`)** | Always running in background | Always running in background | **Strictly on demand** (never starts for Debrid / HTTP streams; auto-parks when idle; toggleable off) |
 | **Migrate from Stremio** | — | Manual sign-in | **1-Click Offline Addon & Library Importer** |
-| **Shutdown Hygiene** | Background server lingers | ~331 ms | **~20 ms clean exit, 0 leftover processes** |
+| **Shutdown Hygiene** | Background server lingers | ~331 ms | **~12 ms clean exit, 0 leftover processes** |
 | **Visual Design** | Purple web UI | Classic Stremio theme | **Obsidian Forge + True Zero OLED (`#000000`) + Live Theme Studio** |
 
-*(Benchmarks measured on Windows 11 x64 using [`scripts/measure_app.ps1`](scripts/measure_app.ps1) with 12 s idle settle. Real-world idle Private Commit settles around ~233 MB because of the GPU-accelerated Skia/OpenGL driver context; Working Set trims to ~61 MB while browsing.)*
+*(Measured live on Windows 11 x64 (`2560×1440`, RTX 3070) in Windows Task Manager — `Working Set - Private` — during both idle Board browsing and active 1080p episode playback with `d3d11va-copy`, 10-bit `rgb10_a2` FBOs, and `spline36` luma scaling.)*
 
 ---
 

@@ -468,14 +468,16 @@ fn is_remote_http_stream(url: &str) -> bool {
 const HTTP_RECONNECT_LAVF_OPTS: &str = "reconnect=1,reconnect_streamed=1,reconnect_delay_max=2";
 
 /// Bounded fast-start demuxer and network options applied on libmpv startup.
+/// Sized for smooth high-bitrate Debrid/HTTP playback while keeping RAM lean
+/// even on low-memory machines (~28 MiB max demuxer footprint vs ~128 MiB).
 fn network_and_demuxer_options() -> &'static [(&'static str, &'static str)] {
     &[
-        ("cache-secs", "20"),
-        ("demuxer-max-bytes", "100663296"),
-        ("demuxer-max-back-bytes", "33554432"),
+        ("cache-secs", "10"),
+        ("demuxer-max-bytes", "25165824"),
+        ("demuxer-max-back-bytes", "4194304"),
         // Prevent unused forward cache from spilling into the back-buffer and bloating RAM.
         ("demuxer-donate-buffer", "no"),
-        ("demuxer-readahead-secs", "15"),
+        ("demuxer-readahead-secs", "8"),
         // 2 MiB / 1.5s probe cuts stream startup latency while still detecting
         // HDR10, Dolby Vision, and multi-audio MKV tracks reliably.
         ("demuxer-lavf-probesize", "2097152"),
@@ -585,8 +587,24 @@ impl PlaybackRuntime {
         if let Some(config_dir) = config_dir {
             client.set_option("config-dir", &config_dir.to_string_lossy())?;
             client.set_option("config", "yes")?;
-            client.set_option("load-scripts", "yes")?;
+            let has_user_scripts = fs::read_dir(config_dir.join("scripts"))
+                .ok()
+                .and_then(|mut entries| entries.next())
+                .is_some();
+            client.set_option("load-scripts", if has_user_scripts { "yes" } else { "no" })?;
+        } else {
+            client.set_option("load-scripts", "no")?;
         }
+        // Skip unused built-in Lua scripts (saves startup time and LuaJIT memory).
+        set_best_effort_option(&client, "load-stats-overlay", "no");
+        set_best_effort_option(&client, "load-osd-console", "no");
+        set_best_effort_option(&client, "load-auto-profiles", "no");
+        set_best_effort_option(&client, "load-select", "no");
+        set_best_effort_option(&client, "load-commands", "no");
+        // On Windows, force DirectWrite for libass subtitles so Fontconfig never
+        // scans C:\Windows\Fonts (~3-5s stall and ~50 MB font cache).
+        #[cfg(target_os = "windows")]
+        set_best_effort_option(&client, "sub-font-provider", "directwrite");
         // `ytdl_hook` takes the extractor path as a script option; there is no
         // top-level MPV option for it. A failure here is not fatal, it just
         // leaves the hook searching `PATH`.
@@ -611,19 +629,28 @@ impl PlaybackRuntime {
         for &(name, value) in network_and_demuxer_options() {
             set_best_effort_option(&client, name, value);
         }
-        // High-precision video scaling, seeking & color accuracy
+        // High-precision video scaling with bounded GPU/RAM footprint:
+        // - `spline36` luma + `mitchell` downscaling preserves cinema sharpness.
+        // - `rgb10_a2` keeps full 10-bit HDR precision at half the memory of
+        //   `rgba16f` (14.8 MB vs 29.6 MB per 1440p intermediate FBO).
+        // - `cscale=bilinear` + skipping extra linear/sigmoid passes avoids
+        //   multiple redundant full-resolution intermediate FBO allocations.
+        set_best_effort_option(&client, "fbo-format", "rgb10_a2");
         set_best_effort_option(&client, "scale", "spline36");
-        set_best_effort_option(&client, "cscale", "spline36");
+        set_best_effort_option(&client, "cscale", "bilinear");
         set_best_effort_option(&client, "dscale", "mitchell");
         set_best_effort_option(&client, "correct-downscaling", "yes");
-        set_best_effort_option(&client, "linear-downscaling", "yes");
-        set_best_effort_option(&client, "sigmoid-upscaling", "yes");
+        set_best_effort_option(&client, "linear-downscaling", "no");
+        set_best_effort_option(&client, "sigmoid-upscaling", "no");
         set_best_effort_option(&client, "dither-depth", "auto");
         set_best_effort_option(&client, "hr-seek", "yes");
         set_best_effort_option(&client, "hr-seek-framedrop", "yes");
         set_best_effort_option(&client, "gamut-mapping-mode", "perceptual");
-        client.set_option("vd-lavc-threads", "0")?;
-        client.set_option("ad-lavc-threads", "0")?;
+        // Bound FFmpeg frame-threading pools (vd-lavc-threads=0 spawns a thread
+        // per logical CPU core, each holding large uncompressed frame pools).
+        client.set_option("vd-lavc-threads", "4")?;
+        client.set_option("ad-lavc-threads", "1")?;
+        set_best_effort_option(&client, "hwdec-extra-frames", "3");
         // Clean low-latency audio engine with 200% boost headroom; let libmpv
         // prefer WASAPI on Windows while retaining native fallback if unavailable.
         client.set_option("audio-fallback-to-null", "yes")?;
@@ -719,7 +746,10 @@ fn hardware_decoding_option(enabled: bool) -> &'static str {
     }
     #[cfg(target_os = "windows")]
     {
-        "d3d11va-copy,auto-copy"
+        // Strictly prefer D3D11VA copy-back on Windows so libmpv never probes
+        // or loads NVIDIA CUDA (`nvcuda64.dll`, +150-250 MB private commit) on
+        // top of OpenGL + D3D11. Falls back to software cleanly on older GPUs.
+        "d3d11va-copy"
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -2083,7 +2113,7 @@ mod tests {
 
     #[test]
     fn hardware_decoding_should_use_copy_safe_windows_backends() {
-        assert_eq!(hardware_decoding_option(true), "d3d11va-copy,auto-copy");
+        assert_eq!(hardware_decoding_option(true), "d3d11va-copy");
     }
 
     #[test]

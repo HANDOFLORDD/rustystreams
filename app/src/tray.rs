@@ -144,7 +144,9 @@ pub(crate) fn install_close_handler(ui: &MainWindow) {
             }
         } else {
             tracing::info!("main window closed to the system tray");
+            crate::image_cache::clear_memory_caches();
             i_slint_renderer_skia::purge_gpu_caches();
+            crate::process::trim_working_set();
         }
         CloseRequestResponse::HideWindow
     });

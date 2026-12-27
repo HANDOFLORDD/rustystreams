@@ -145,6 +145,9 @@ fn main() {
     }
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .max_blocking_threads(8)
+        .thread_keep_alive(Duration::from_secs(10))
         .enable_all()
         .build()
     {
@@ -985,6 +988,10 @@ async fn finish_startup(
     }
     tracing::info!("background application startup completed");
     process::trace_memory("finish_startup_end");
+    tokio::spawn(async {
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        process::trim_working_set();
+    });
     Ok(AppSession {
         local_server,
         native_playback,

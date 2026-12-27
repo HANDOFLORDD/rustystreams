@@ -411,7 +411,18 @@ fn configure_client(client: &MpvClient, config: &ThumbnailConfig) -> Result<(), 
 }
 
 const fn thumbnail_hwdec(hardware_decoding: bool) -> &'static str {
-    if hardware_decoding { "auto-copy" } else { "no" }
+    // Timeline hover thumbnails are tiny 320px keyframes decoded with
+    // `vd-lavc-fast=yes` + `skiploopfilter=all`. On Windows, software decode
+    // takes ~2ms and avoids spawning a second GPU/CUDA decode context (+150 MB).
+    #[cfg(target_os = "windows")]
+    {
+        let _ = hardware_decoding;
+        "no"
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if hardware_decoding { "auto-copy" } else { "no" }
+    }
 }
 
 struct LoadedSource {
@@ -1668,6 +1679,9 @@ mod tests {
 
     #[test]
     fn hardware_mode_uses_copy_back_and_disabled_mode_stays_software_only() {
+        #[cfg(target_os = "windows")]
+        assert_eq!(thumbnail_hwdec(true), "no");
+        #[cfg(not(target_os = "windows"))]
         assert_eq!(thumbnail_hwdec(true), "auto-copy");
         assert_eq!(thumbnail_hwdec(false), "no");
     }

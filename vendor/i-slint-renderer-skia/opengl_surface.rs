@@ -56,11 +56,11 @@ impl Drop for GlutinContext {
 /// limit Skia keeps every rendered poster/backdrop tile alive for the lifetime
 /// of the window, which on Windows also keeps the NVIDIA driver's allocations
 /// resident. 24 MiB is ample for a 1280x720 window while staying bounded.
-const GPU_RESOURCE_CACHE_LIMIT_BYTES: usize = 24 * 1024 * 1024;
+const GPU_RESOURCE_CACHE_LIMIT_BYTES: usize = 12 * 1024 * 1024;
 
 /// Resources unused for this long are returned to the driver on the next
 /// rendered frame (e.g. posters scrolled out of view).
-const GPU_CACHE_IDLE_CLEANUP: Duration = Duration::from_secs(2);
+const GPU_CACHE_IDLE_CLEANUP: Duration = Duration::from_secs(1);
 
 /// Registered per-surface handle used by [`purge_gpu_caches`] to release
 /// Skia's GPU resources on minimize, hide and player close without waiting

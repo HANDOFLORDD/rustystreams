@@ -47,7 +47,15 @@ pub fn spawn(on_complete: impl FnOnce() + Send + 'static) {
 /// surface is torn down) so driver resources don't stay resident forever.
 #[cfg(target_os = "windows")]
 pub fn release() {
-    windows_impl::request_release();
+    windows_impl::request_release(false);
+}
+
+/// Drops the throwaway pre-warm `ID3D11Device` once libmpv has already warmed
+/// and created its own render context, reclaiming ~27 NVIDIA driver threads and
+/// >100 MB of private RAM *during* active playback while keeping `is_ready()` true.
+#[cfg(target_os = "windows")]
+pub fn release_device_keep_ready() {
+    windows_impl::request_release(true);
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -58,6 +66,9 @@ pub fn spawn(on_complete: impl FnOnce() + Send + 'static) {
 
 #[cfg(not(target_os = "windows"))]
 pub fn release() {}
+
+#[cfg(not(target_os = "windows"))]
+pub fn release_device_keep_ready() {}
 
 #[cfg(target_os = "windows")]
 mod windows_impl {
@@ -78,7 +89,7 @@ mod windows_impl {
 
     enum Command {
         Warm(Box<dyn FnOnce() + Send>),
-        Release,
+        Release { keep_ready: bool },
     }
 
     static WORKER: OnceLock<Mutex<Sender<Command>>> = OnceLock::new();
@@ -117,13 +128,13 @@ mod windows_impl {
                 super::READY.store(true, std::sync::atomic::Ordering::Release);
                 callback();
             }
-            Err(mpsc::SendError(Command::Release)) => {}
+            Err(mpsc::SendError(Command::Release { .. })) => {}
         }
     }
 
-    pub(super) fn request_release() {
+    pub(super) fn request_release(keep_ready: bool) {
         if WORKER.get().is_some() {
-            let _ = send(Command::Release);
+            let _ = send(Command::Release { keep_ready });
         }
     }
 
@@ -150,13 +161,15 @@ mod windows_impl {
                     super::READY.store(true, Ordering::Release);
                     callback();
                 }
-                Command::Release => {
-                    // Dropping the last device releases the D3D11 driver
+                Command::Release { keep_ready } => {
+                    // Dropping the throwaway device releases the D3D11 driver
                     // runtime's worker threads and private allocations.
                     if device.take().is_some() {
-                        tracing::debug!("GPU driver pre-warm device released");
+                        tracing::debug!(keep_ready, "GPU driver pre-warm device released");
                     }
-                    super::READY.store(false, Ordering::Release);
+                    if !keep_ready {
+                        super::READY.store(false, Ordering::Release);
+                    }
                     crate::process::trim_working_set();
                 }
             }

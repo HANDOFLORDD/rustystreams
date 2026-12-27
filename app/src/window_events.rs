@@ -66,12 +66,16 @@ pub fn install(ui: &MainWindow, runtime: Arc<Runtime<DesktopEnv, AppModel>>) {
             // texture/buffer caches instead of keeping posters decoded in VRAM
             // for a window nobody can see.
             winit::event::WindowEvent::Occluded(true) => {
+                crate::image_cache::clear_memory_caches();
                 i_slint_renderer_skia::purge_gpu_caches();
+                crate::process::trim_working_set();
             }
             winit::event::WindowEvent::Resized(size)
                 if size.width == 0 || size.height == 0 =>
             {
+                crate::image_cache::clear_memory_caches();
                 i_slint_renderer_skia::purge_gpu_caches();
+                crate::process::trim_working_set();
             }
             winit::event::WindowEvent::Focused(true)
                 if last_focus_sync.get().elapsed() >= FOCUS_SYNC_DEBOUNCE =>

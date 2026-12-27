@@ -85,6 +85,20 @@ pub fn trim_working_set() {
     use windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
+    // Force mimalloc to decommit freed OS arenas back to Windows first so both
+    // Private Commit and Task Manager's Working Set - Private drop immediately.
+    #[cfg(not(feature = "profiling"))]
+    {
+        unsafe extern "C" {
+            fn mi_collect(force: bool);
+        }
+        // SAFETY: `mi_collect(true)` is safe to invoke from any thread when
+        // mimalloc is the active global allocator.
+        unsafe {
+            mi_collect(true);
+        }
+    }
+
     // SAFETY: the pseudo handle (-1) always refers to this process; passing
     // `usize::MAX` for both sizes is the documented "trim now" request.
     unsafe {

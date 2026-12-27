@@ -98,12 +98,12 @@ static READY_CACHE_DIRS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
 static REFRESH_PENDING: AtomicBool = AtomicBool::new(false);
 static MAINTENANCE_STARTED: AtomicBool = AtomicBool::new(false);
 
-/// Base decoded-image cache (12 MiB) plus a short-lived working set (16 MiB)
+/// Base decoded-image cache (8 MiB) plus a short-lived working set (8 MiB)
 /// for the images the current screen is actually using. Together they cap the
-/// decoded RGBA textures held in RAM at 28 MiB (and therefore also the GPU
+/// decoded RGBA textures held in RAM at 16 MiB (and therefore also the GPU
 /// textures Slint derives from them).
-const MEMORY_CAPACITY_BYTES: u64 = 12 * 1024 * 1024;
-const REQUIRED_IMAGE_CAPACITY_BYTES: u64 = 16 * 1024 * 1024;
+const MEMORY_CAPACITY_BYTES: u64 = 8 * 1024 * 1024;
+const REQUIRED_IMAGE_CAPACITY_BYTES: u64 = 8 * 1024 * 1024;
 const REQUIRED_IMAGE_IDLE_TTL: Duration = Duration::from_secs(45);
 const DISK_CAPACITY_BYTES: u64 = 1536 * 1024 * 1024;
 const DISK_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
@@ -177,6 +177,20 @@ pub fn get_backdrop_image_ref(
     };
 
     get_image(ImageKey::backdrop(url.as_str()), true)
+}
+
+/// Drops all decoded RGBA buffers from both in-memory image caches (disk cache
+/// stays warm for instant reload). Called when entering fullscreen video
+/// playback or minimizing to tray so unused poster bitmaps don't linger in RAM.
+pub fn clear_memory_caches() {
+    if let Some(cache) = REQUIRED_IMAGE_CACHE.get() {
+        cache.invalidate_all();
+        cache.run_pending_tasks();
+    }
+    if let Some(cache) = IMAGE_CACHE.get() {
+        cache.invalidate_all();
+        cache.run_pending_tasks();
+    }
 }
 
 /// Drops the decoded backdrop copy of `url` from both memory caches. Called
@@ -1002,8 +1016,8 @@ mod tests {
 
     #[test]
     fn decoded_cache_has_a_small_base_and_temporary_growth_window() {
-        assert_eq!(MEMORY_CAPACITY_BYTES, 12 * 1024 * 1024);
-        assert_eq!(REQUIRED_IMAGE_CAPACITY_BYTES, 16 * 1024 * 1024);
+        assert_eq!(MEMORY_CAPACITY_BYTES, 8 * 1024 * 1024);
+        assert_eq!(REQUIRED_IMAGE_CAPACITY_BYTES, 8 * 1024 * 1024);
         assert!(!REQUIRED_IMAGE_IDLE_TTL.is_zero());
     }
 

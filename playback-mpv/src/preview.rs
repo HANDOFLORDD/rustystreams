@@ -370,9 +370,9 @@ fn configure_client(client: &MpvClient, config: &PreviewConfig) -> Result<(), Mp
         ("vd-lavc-threads", "2"),
         ("vd-lavc-fast", "yes"),
         ("cache", "yes"),
-        ("cache-secs", "10"),
-        ("demuxer-max-bytes", "16777216"),
-        ("demuxer-max-back-bytes", "8388608"),
+        ("cache-secs", "6"),
+        ("demuxer-max-bytes", "8388608"),
+        ("demuxer-max-back-bytes", "2097152"),
         ("sws-scaler", "fast-bilinear"),
         ("loop-file", if config.loop_playback { "inf" } else { "no" }),
     ];
@@ -390,7 +390,17 @@ fn configure_client(client: &MpvClient, config: &PreviewConfig) -> Result<(), Mp
 }
 
 const fn preview_hwdec(hardware_decoding: bool) -> &'static str {
-    if hardware_decoding { "auto-copy" } else { "no" }
+    if !hardware_decoding {
+        return "no";
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "d3d11va-copy"
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        "auto-copy"
+    }
 }
 
 struct PlayingSource {

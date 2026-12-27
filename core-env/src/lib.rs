@@ -647,7 +647,7 @@ pub(crate) async fn get_db_conn() -> Result<AsyncMappedMutexGuard<'static, turso
         conn.execute_batch(
             "PRAGMA synchronous = NORMAL;
              PRAGMA temp_store = MEMORY;
-             PRAGMA cache_size = -10000;
+             PRAGMA cache_size = -2000;
              PRAGMA busy_timeout = 5000;",
         )
         .await

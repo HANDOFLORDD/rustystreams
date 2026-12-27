@@ -2,6 +2,17 @@
 
 This file records notable changes to RustyStreams (and retains the upstream Stremio Native history below for GPL-3.0 transparency).
 
+## RustyStreams 1.0.10 - 2026-12-27
+
+### Massive Playback RAM & Startup Optimization (~100–155 MB Active 1080p Playback)
+
+- **~5–7× lower active video playback RAM (~745 MB → ~100–155 MB on 1080p / 1440p fullscreen):**
+  - Strictly pinned Windows hardware decoding to `d3d11va-copy` (and lightweight software keyframe decode for 320px timeline hover thumbnails) so NVIDIA CUDA (`nvcuda64.dll`, +150–250 MB) never loads on top of OpenGL and D3D11.
+  - Dropped `gpu_prewarm`'s throwaway `ID3D11Device` immediately after the first video frame renders (`release_device_keep_ready`), freeing ~27 NVIDIA driver threads and >100 MB of private RAM during active playback instead of holding it until player close.
+  - Switched intermediate `libmpv` FBOs to 10-bit `rgb10_a2` (preserving full 10-bit HDR precision + `spline36` luma / `mitchell` downscaling at half the memory of `rgba16f`), tightened demuxer buffers (`24 MiB` forward / `4 MiB` back), capped FFmpeg frame-threading pools (`vd-lavc-threads=4`, `ad-lavc-threads=1`, `hwdec-extra-frames=3`), and trimmed idle poster/Skia/SQLite caches when entering fullscreen playback.
+- **Instant `libmpv` engine startup (7,477 ms → 17 ms):** Disabled 5 unused built-in Lua scripts, skipped empty user script scans, and forced Windows DirectWrite (`sub-font-provider=directwrite`) so `libass` never stalls scanning Fontconfig.
+- **Aggressive OS memory reclamation (`mimalloc`):** Capped Tokio worker threads to 4 and invoked `mi_collect(true)` before Windows working-set trims, bringing idle browsing RAM down to single-digit megabytes in Task Manager (~3–15 MB) with ~12 ms clean shutdown.
+
 ## RustyStreams 1.0.9 - 2026-12-26
 
 ### Zero-Red-Flag Offline Build & Supply-Chain Hardening

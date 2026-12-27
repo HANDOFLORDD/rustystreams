@@ -3457,10 +3457,10 @@ impl NativePlaybackBridge {
                     .model()
                     .ok()
                     .and_then(|model| model.player.next_video.as_ref().map(|v| v.id.clone()));
-                if let Some(video_id) = next_video_id.as_deref() {
-                    if !crate::models::is_episode_peeked(video_id) {
-                        crate::models::toggle_episode_peek(video_id);
-                    }
+                if let Some(video_id) = next_video_id.as_deref()
+                    && !crate::models::is_episode_peeked(video_id)
+                {
+                    crate::models::toggle_episode_peek(video_id);
                 }
                 if let Some(ui) = weak.upgrade() {
                     ui.set_player_next_episode_blur_spoiler(false);
@@ -5880,7 +5880,10 @@ fn install_renderer(
                                         context = Some(render_context);
                                         missing_context_logged = false;
                                         // The MPV render context now exists: release
-                                        // held commands such as `Load`.
+                                        // held commands such as `Load`, drop decoded UI
+                                        // poster bitmaps, and purge unused Skia textures.
+                                        crate::image_cache::clear_memory_caches();
+                                        i_slint_renderer_skia::purge_gpu_caches();
                                         engine.set_renderer_ready(true);
                                         tracing::info!(
                                             "MPV OpenGL render context created for the opened player"
@@ -6009,6 +6012,15 @@ fn install_renderer(
                                         .map(|started_at| started_at.elapsed().as_millis()),
                                     "first post-load MPV video frame submitted to Slint"
                                 );
+                                // libmpv now owns its active D3D11VA/OpenGL pipeline:
+                                // drop the throwaway pre-warm D3D11 device immediately
+                                // (~27 threads & >100 MB private RAM) and trim cold
+                                // startup pages once playback stabilizes.
+                                crate::gpu_prewarm::release_device_keep_ready();
+                                tokio::spawn(async {
+                                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                                    crate::process::trim_working_set();
+                                });
                             }
                         }
                         Ok(RenderOutcome::NoFrame) => {
