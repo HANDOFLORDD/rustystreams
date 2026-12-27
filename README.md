@@ -15,7 +15,11 @@
 
 [![Listed on Rustyard](https://rustyard.store/badge.svg)](https://rustyard.store/apps/rustystreams/)
 
-[Download Latest Release (v1.0.9)](https://github.com/HANDOFLORDD/rustystreams/releases/latest) · [Rustyard Store](https://rustyard.store/apps/rustystreams/) · [Compare vs. Stremio](#rustystreams-vs-stremio) · [1-Click Stremio Migration](#switch-from-stremio-in-10-seconds) · [Build from Source](#building-on-windows)
+[Website](https://handoflordd.github.io/#rustystreams) · [Download Latest Release (v1.0.9)](https://github.com/HANDOFLORDD/rustystreams/releases/latest) · [Rustyard Store](https://rustyard.store/apps/rustystreams/) · [Compare vs. Stremio](#rustystreams-vs-stremio) · [1-Click Stremio Migration](#switch-from-stremio-in-10-seconds) · [Engineering Blog](https://handoflordd.github.io/blog/pure-rust-windows-apps.html)
+
+<br />
+
+<img src="app/assets/rustystreams-hero.png" width="96%" alt="RustyStreams — Measured Windows 11 startup and idle memory benchmarks vs official Electron client (0.19s startup, 61 MB idle, zero login, Anime4K + FSR)" />
 
 </div>
 
@@ -39,6 +43,11 @@ Install via **[Rustyard](https://rustyard.store/apps/rustystreams/)** or head to
    - Installs per-user into `%LOCALAPPDATA%\Programs\RustyStreams` (**no admin rights required**).
    - Bundles `libmpv-2.dll`, the MSVC runtime, Start Menu & optional Desktop shortcuts, and `stremio://` + `magnet:` protocol handlers.
 3. **Portable ZIP:** Download **`RustyStreams-v1.0.9-win64-portable.zip`** → extract anywhere → run **`rustystreams.exe`**.
+4. **Scoop (CLI):**
+   ```powershell
+   scoop bucket add handoflordd https://github.com/HANDOFLORDD/scoop-bucket
+   scoop install handoflordd/rustystreams
+   ```
 
 > **First-run note:** Release binaries are currently unsigned (free indie open-source project), so Windows SmartScreen may show a one-time *"More info → Run anyway"* prompt. You can verify every download against the published `SHA256SUMS.txt` or build directly from source below.
 
@@ -158,9 +167,20 @@ RustyStreams never modifies official Stremio or `stremio-native` directories.
 
 ---
 
+## More Pure-Rust Windows Apps (The Rusty Suite)
+
+Replacing gigabytes of bloated Electron &amp; vendor suites with tiny, zero-telemetry GPL-3.0 Rust apps — see all three at [**handoflordd.github.io**](https://handoflordd.github.io/):
+
+| App | What It Replaces | Highlights |
+| --- | --- | --- |
+| **[RustyNotch](https://github.com/HANDOFLORDD/rustynotch)** | Electron Notch Apps · EarTrumpet · Dropover | **1.9 MB** pure-Rust Direct2D Dynamic Island (`60–360 Hz`, **~15 MB RAM**) with Media Studio, Per-App WASAPI Mixer, Quick Controls, File Shelf, Focus &amp; Gaming Zero-Resource Mode |
+| **[LumenRGB](https://github.com/HANDOFLORDD/lumenrgb)** | SignalRGB · Corsair iCUE · Armoury Crate · Synapse | **~2–5 MB tray RAM**, **708+ native USB HID devices** &amp; 4 DDR4/DDR5 RAM families via anti-cheat safe **PawnIO**, 60 FPS Oklab shaders, zero subscriptions |
+
+---
+
 ## Contributing & License
 
-Contributions, bug reports, and pull requests are welcome!
+Contributions, bug reports, and pull requests are welcome! If RustyStreams saves you RAM and boot time, drop a **⭐ Star on GitHub** to help others find it!
 
 Licensed under the **GNU General Public License v3.0 only (`GPL-3.0-only`)** — see [`LICENSE`](LICENSE).  
 Full upstream attribution and modification notices (`stremio-native`, `stremio-core`, `stream-server`, `libmpv`, `ThumbFast`, and security hardening references) are documented in [`NOTICE`](NOTICE).
