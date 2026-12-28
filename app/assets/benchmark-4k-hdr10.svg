@@ -1,0 +1,187 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="684" viewBox="0 0 960 684" role="img" aria-label="RustyStreams v1.0.12 vs Official Stremio Live 4K 10-bit HEVC HDR10 Benchmark">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b0c0f" />
+      <stop offset="60%" stop-color="#090a0d" />
+      <stop offset="100%" stop-color="#0a120e" />
+    </linearGradient>
+    <radialGradient id="winGlow" cx="84%" cy="18%" r="48%">
+      <stop offset="0%" stop-color="#22c55e" stop-opacity="0.14" />
+      <stop offset="60%" stop-color="#22c55e" stop-opacity="0.03" />
+      <stop offset="100%" stop-color="#22c55e" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="winColBg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0f291b" stop-opacity="0.95" />
+      <stop offset="100%" stop-color="#0a1a12" stop-opacity="0.95" />
+    </linearGradient>
+    <linearGradient id="winColBorder" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#4ade80" stop-opacity="0.55" />
+      <stop offset="50%" stop-color="#22c55e" stop-opacity="0.28" />
+      <stop offset="100%" stop-color="#22c55e" stop-opacity="0.18" />
+    </linearGradient>
+    <linearGradient id="topAccent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#f97316" stop-opacity="0.8" />
+      <stop offset="55%" stop-color="#27272a" stop-opacity="0.4" />
+      <stop offset="100%" stop-color="#4ade80" stop-opacity="0.85" />
+    </linearGradient>
+  </defs>
+
+  <style>
+    .sans { font-family: 'Segoe UI', -apple-system, BlinkMacSystemFont, 'Inter', 'Helvetica Neue', Arial, sans-serif; }
+    .mono { font-family: 'Cascadia Mono', 'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace; }
+    .eyebrow { font-size: 11px; font-weight: 700; letter-spacing: 1.3px; fill: #a1a1aa; }
+    .title { font-size: 22px; font-weight: 700; letter-spacing: -0.3px; fill: #fafafa; }
+    .subtitle { font-size: 12px; font-weight: 400; fill: #71717a; }
+    .col-hdr { font-size: 10.5px; font-weight: 700; letter-spacing: 1px; fill: #71717a; }
+    .col-hdr-win { font-size: 11px; font-weight: 700; letter-spacing: 0.9px; fill: #4ade80; }
+    .metric-name { font-size: 13.5px; font-weight: 600; fill: #f4f4f5; }
+    .metric-sub { font-size: 11px; font-weight: 400; fill: #71717a; }
+    .other-val { font-size: 13px; font-weight: 500; fill: #a1a1aa; }
+    .other-sub { font-size: 11px; font-weight: 400; fill: #52525b; }
+    .win-num { font-size: 15px; font-weight: 700; fill: #4ade80; }
+    .win-txt { font-size: 13.8px; font-weight: 700; fill: #4ade80; }
+    .win-sub { font-size: 11px; font-weight: 500; fill: #86efac; fill-opacity: 0.78; }
+    .footer-txt { font-size: 11px; font-weight: 400; fill: #71717a; }
+    .pill-txt { font-size: 11.5px; font-weight: 600; fill: #4ade80; }
+  </style>
+
+  <!-- Outer Card -->
+  <rect x="0.5" y="0.5" width="959" height="683" rx="16" fill="url(#bgGrad)" stroke="#23262d" stroke-width="1" />
+  <rect x="1" y="1" width="958" height="682" rx="15.5" fill="url(#winGlow)" />
+  <rect x="28" y="1" width="906" height="1.5" rx="0.75" fill="url(#topAccent)" />
+
+  <!-- Header -->
+  <circle cx="33" cy="31" r="3.5" fill="#f97316" />
+  <text x="44" y="35" class="sans eyebrow">LIVE 4K 10-BIT HEVC HDR10 BENCHMARK</text>
+  <text x="28" y="62" class="sans title">RustyStreams v1.0.12 vs. Official Stremio</text>
+  <text x="28" y="82" class="sans subtitle">Windows 11 x64 · 2560×1440 Fullscreen · RTX 3070 · 3840×2160 HEVC HDR10 + AC3 · CinemaReference (36/36)</text>
+
+  <!-- Top-Right Status Pill (aligned to x2=934) -->
+  <rect x="720" y="28" width="214" height="30" rx="15" fill="#0d2618" stroke="#4ade80" stroke-opacity="0.35" stroke-width="1" />
+  <circle cx="737" cy="43" r="3.8" fill="#4ade80" />
+  <text x="749" y="47" class="sans pill-txt">DirectComposition Zero-Copy</text>
+
+  <!-- Winning Column Highlight Container (x=650..934) -->
+  <rect x="650" y="98" width="284" height="538" rx="12" fill="url(#winColBg)" stroke="url(#winColBorder)" stroke-width="1.2" />
+
+  <!-- Table Column Headers -->
+  <text x="28" y="126" class="sans col-hdr">METRIC</text>
+  <text x="292" y="126" class="sans col-hdr">OFFICIAL STREMIO</text>
+  <text x="472" y="126" class="sans col-hdr">PREVIOUS OPENGL</text>
+  <circle cx="674" cy="122" r="3.5" fill="#4ade80" />
+  <text x="685" y="126" class="sans col-hdr-win">RUSTYSTREAMS v1.0.12</text>
+
+  <!-- Header Divider -->
+  <line x1="28" y1="142" x2="636" y2="142" stroke="#1e2028" stroke-width="1" />
+  <line x1="666" y1="142" x2="918" y2="142" stroke="#4ade80" stroke-opacity="0.24" stroke-width="1" />
+
+  <!-- Row 1: Live 4K HDR10 RAM -->
+  <text x="28" y="167" class="sans metric-name">4K HDR10 RAM</text>
+  <text x="28" y="185" class="sans metric-sub">Task Manager Private WS</text>
+  <text x="292" y="167" class="mono other-val">434–639 MB</text>
+  <text x="292" y="185" class="sans other-sub">7+ Electron / WebView2 procs</text>
+  <text x="472" y="167" class="mono other-val">155–745 MB</text>
+  <text x="472" y="185" class="sans other-sub">OpenGL + CUDA interop</text>
+  <text x="670" y="167" class="mono win-num">99.1 MB</text>
+  <text x="670" y="185" class="sans win-sub">98.6 + 0.5 MB · 4.4×–6.5× less RAM</text>
+  <line x1="28" y1="198" x2="636" y2="198" stroke="#16181f" stroke-width="1" />
+  <line x1="666" y1="198" x2="918" y2="198" stroke="#4ade80" stroke-opacity="0.12" stroke-width="1" />
+
+  <!-- Row 2: Idle Browsing RAM -->
+  <text x="28" y="221" class="sans metric-name">Idle Browsing RAM</text>
+  <text x="28" y="239" class="sans metric-sub">Settled Task Mgr Private WS</text>
+  <text x="292" y="221" class="mono other-val">600–814 MB</text>
+  <text x="292" y="239" class="sans other-sub">WebView2 + Node.js idle</text>
+  <text x="472" y="221" class="mono other-val">3–15 MB</text>
+  <text x="472" y="239" class="sans other-sub">After mimalloc trim</text>
+  <text x="670" y="221" class="mono win-num">2.6 MB</text>
+  <text x="670" y="239" class="sans win-sub">55.9 MB idle VRAM · 30 threads</text>
+  <line x1="28" y1="252" x2="636" y2="252" stroke="#16181f" stroke-width="1" />
+  <line x1="666" y1="252" x2="918" y2="252" stroke="#4ade80" stroke-opacity="0.12" stroke-width="1" />
+
+  <!-- Row 3: Live 4K HDR10 VRAM -->
+  <text x="28" y="275" class="sans metric-name">4K HDR10 Dedicated VRAM</text>
+  <text x="28" y="293" class="sans metric-sub">GPU Process Memory</text>
+  <text x="292" y="275" class="mono other-val">~1,000–1,300 MB</text>
+  <text x="292" y="293" class="sans other-sub">Chromium + D3D11 mpv</text>
+  <text x="472" y="275" class="mono other-val">1,539–1,747 MB</text>
+  <text x="472" y="293" class="sans other-sub">NVIDIA CUDA + GL trap</text>
+  <text x="670" y="275" class="mono win-num">945 MB</text>
+  <text x="670" y="293" class="sans win-sub">−594 to −802 MB vs OpenGL</text>
+  <line x1="28" y1="306" x2="636" y2="306" stroke="#16181f" stroke-width="1" />
+  <line x1="666" y1="306" x2="918" y2="306" stroke="#4ade80" stroke-opacity="0.12" stroke-width="1" />
+
+  <!-- Row 4: Live 4K HDR10 CPU -->
+  <text x="28" y="329" class="sans metric-name">4K HDR10 CPU Usage</text>
+  <text x="28" y="347" class="sans metric-sub">Across 16 logical cores</text>
+  <text x="292" y="329" class="mono other-val">~2–5%</text>
+  <text x="292" y="347" class="sans other-sub">Web UI + runtime active</text>
+  <text x="472" y="329" class="mono other-val">0.44%</text>
+  <text x="472" y="347" class="sans other-sub">Per-frame GL callback</text>
+  <text x="670" y="329" class="mono win-num">0.26%</text>
+  <text x="670" y="347" class="sans win-sub">GPU: 3D 2.7% · VideoDecode 6.4%</text>
+  <line x1="28" y1="360" x2="636" y2="360" stroke="#16181f" stroke-width="1" />
+  <line x1="666" y1="360" x2="918" y2="360" stroke="#4ade80" stroke-opacity="0.12" stroke-width="1" />
+
+  <!-- Row 5: Cold UI Startup -->
+  <text x="28" y="383" class="sans metric-name">Cold UI Startup</text>
+  <text x="28" y="401" class="sans metric-sub">Time to interactive shell</text>
+  <text x="292" y="383" class="mono other-val">1,500–3,000 ms</text>
+  <text x="292" y="401" class="sans other-sub">WebView2 + Node bootstrap</text>
+  <text x="472" y="383" class="mono other-val">~200 ms</text>
+  <text x="472" y="401" class="sans other-sub">OpenGL context + prewarm</text>
+  <text x="670" y="383" class="mono win-num">38 ms</text>
+  <text x="670" y="401" class="sans win-sub">155 ms on-demand libmpv start</text>
+  <line x1="28" y1="414" x2="636" y2="414" stroke="#16181f" stroke-width="1" />
+  <line x1="666" y1="414" x2="918" y2="414" stroke="#4ade80" stroke-opacity="0.12" stroke-width="1" />
+
+  <!-- Row 6: UI Redraws While Watching -->
+  <text x="28" y="437" class="sans metric-name">Idle HUD Redraw Cost</text>
+  <text x="28" y="455" class="sans metric-sub">While playback controls hidden</text>
+  <text x="292" y="437" class="sans other-val">Active WebView2</text>
+  <text x="292" y="455" class="sans other-sub">DOM compositor running</text>
+  <text x="472" y="437" class="sans other-val">Per-frame GL blit</text>
+  <text x="472" y="455" class="sans other-sub">Skia redraws every video frame</text>
+  <text x="670" y="437" class="mono win-num">0.00 FPS</text>
+  <text x="670" y="455" class="sans win-sub">DWM flips D3D11 video plane alone</text>
+  <line x1="28" y1="468" x2="636" y2="468" stroke="#16181f" stroke-width="1" />
+  <line x1="666" y1="468" x2="918" y2="468" stroke="#4ade80" stroke-opacity="0.12" stroke-width="1" />
+
+  <!-- Row 7: GPU Driver Stack -->
+  <text x="28" y="491" class="sans metric-name">GPU Driver Stack</text>
+  <text x="28" y="509" class="sans metric-sub">Loaded graphics ICDs</text>
+  <text x="292" y="491" class="sans other-val">Chromium + D3D11</text>
+  <text x="292" y="509" class="sans other-sub">Multi-process GPU sandbox</text>
+  <text x="472" y="491" class="mono other-val">nvoglv64 + nvcuda64</text>
+  <text x="472" y="509" class="sans other-sub">OpenGL + CUDA loaded</text>
+  <text x="670" y="491" class="sans win-txt">Zero GL · Zero CUDA</text>
+  <text x="670" y="509" class="sans win-sub">Pure D3D12 + D3D11 + DirectComp</text>
+  <line x1="28" y1="522" x2="636" y2="522" stroke="#16181f" stroke-width="1" />
+  <line x1="666" y1="522" x2="918" y2="522" stroke="#4ade80" stroke-opacity="0.12" stroke-width="1" />
+
+  <!-- Row 8: Video & Audio Pipeline -->
+  <text x="28" y="545" class="sans metric-name">Video &amp; Audio Engine</text>
+  <text x="28" y="563" class="sans metric-sub">Shaders &amp; output path</text>
+  <text x="292" y="545" class="sans other-val">Default mpv + OS mixer</text>
+  <text x="292" y="563" class="sans other-sub">No bundled upscalers / DSP</text>
+  <text x="472" y="545" class="sans other-val">GL FBO + basic audio</text>
+  <text x="472" y="563" class="sans other-sub">OpenGL shader pipeline</text>
+  <text x="670" y="545" class="sans win-txt">10-bit HDR10 + WASAPI</text>
+  <text x="670" y="563" class="sans win-sub">FSR 1.0 · CAS 1.2 · 28-bit SoX DSP</text>
+  <line x1="28" y1="576" x2="636" y2="576" stroke="#16181f" stroke-width="1" />
+  <line x1="666" y1="576" x2="918" y2="576" stroke="#4ade80" stroke-opacity="0.12" stroke-width="1" />
+
+  <!-- Row 9: Privacy & Security -->
+  <text x="28" y="599" class="sans metric-name">Privacy &amp; Hardening</text>
+  <text x="28" y="617" class="sans metric-sub">Accounts, telemetry &amp; sandbox</text>
+  <text x="292" y="599" class="sans other-val">Login + sync + telemetry</text>
+  <text x="292" y="617" class="sans other-sub">Always-on Node.js server</text>
+  <text x="472" y="599" class="sans other-val">Zero login</text>
+  <text x="472" y="617" class="sans other-sub">Baseline security</text>
+  <text x="670" y="599" class="sans win-txt">Zero Login · Zero Telemetry</text>
+  <text x="670" y="617" class="sans win-sub">SSRF guard · Lua sandbox · Attested</text>
+
+  <!-- Footer (aligned to x=28..934) -->
+  <text x="28" y="663" class="sans footer-txt">Measured live via Windows Performance Counters &amp; Task Manager · Zero-compromise CinemaReference 10-bit HDR10</text>
+  <text x="934" y="663" text-anchor="end" class="mono footer-txt">GPL-3.0-only</text>
+</svg>

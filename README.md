@@ -36,26 +36,28 @@ Cold UI boots in **`38 ms`** and plays **4K 10-bit HEVC HDR10** fullscreen at **
 
 ## RustyStreams vs. Stremio
 
-### Live 4K 10-bit HEVC HDR10 Fullscreen Benchmark
+<div align="center">
+  <img src="app/assets/benchmark-4k-hdr10.svg" width="100%" alt="RustyStreams v1.0.12 vs Official Stremio — Live 4K 10-bit HEVC HDR10 Benchmark (99.1 MB RAM, 2.6 MB idle RAM, 945 MB VRAM, 0.26% CPU, 38 ms cold startup, 0.00 FPS idle HUD)" />
+</div>
 
-Every metric highlighted in **green** is a live measured win on **4K (`3840×2160`) 10-bit HEVC HDR10** playback at `2560×1440` fullscreen with full `CinemaReference` quality enabled:
+<details>
+<summary>View plain-text benchmark numbers</summary>
 
-| Metric | Official Stremio Desktop (WebView2 / Electron) | Previous OpenGL + NVDEC Build | 🟢 **RustyStreams v1.0.12 (DirectComposition)** |
+| Metric | Official Stremio Desktop | Previous OpenGL Build | RustyStreams v1.0.12 (DirectComposition) |
 | --- | --- | --- | --- |
-| **Live 4K HDR10 RAM (Task Mgr Private WS)** | `434–639 MB` (7+ processes) | `48–160 MB` | ![99.1 MB](https://img.shields.io/badge/99.1%20MB-16a34a?style=flat-square) `98.6 MB` app + `0.5 MB` crash helper (**4.4×–6.5× less than Stremio**) |
-| **Idle Browsing RAM (Task Mgr Private WS)** | `600–814 MB` | `~3–15 MB` | ![2.6 MB](https://img.shields.io/badge/2.6%20MB-16a34a?style=flat-square) `55.9 MB` idle VRAM |
-| **Live 4K HDR10 Dedicated VRAM** | `~1,000–1,300 MB` | `1,539–1,747 MB` | ![945 MB](https://img.shields.io/badge/945%20MB-16a34a?style=flat-square) **−594 to −802 MB** vs OpenGL interop (full 10-bit HDR10) |
-| **Live 4K HDR10 CPU Usage (16 threads)** | `~2–5%` | `0.44%` | ![0.26% CPU](https://img.shields.io/badge/0.26%25%20CPU-16a34a?style=flat-square) GPU: `3D 2.7%` · `VideoDecode 6.4%` |
-| **Cold UI Startup (`shell_ready_ms`)** | `~1,500–3,000 ms` | `~200 ms` | ![38 ms](https://img.shields.io/badge/38%20ms-16a34a?style=flat-square) `155 ms` on-demand `libmpv` cold start |
-| **UI Redraw Cost While Watching (HUD Hidden)** | Active WebView2 compositor | Per-frame GL texture blit | ![0.00 FPS](https://img.shields.io/badge/0.00%20FPS-16a34a?style=flat-square) **Idle HUD gate** — DWM presents video alone |
-| **GPU Driver Stack (Zero Copy)** | Chromium + D3D11 + Node.js | `nvoglv64.dll` + `nvcuda64.dll` | ![ZERO GL / ZERO CUDA](https://img.shields.io/badge/ZERO%20GL%20%2F%20ZERO%20CUDA-16a34a?style=flat-square) Pure `D3D12` + `D3D11` + `DirectComposition` |
-| **Video Pipeline & Shaders** | Basic `libmpv` defaults | GL interop FBO | ![10-bit R10G10B10A2](https://img.shields.io/badge/10--bit%20R10G10B10A2-16a34a?style=flat-square) `CinemaReference` + **AMD FSR 1.0 · CAS 1.2 · ChromaSharpen** |
-| **Audio Engine** | Default OS mixer | Basic `libmpv` audio | ![WASAPI 32-bit Float](https://img.shields.io/badge/WASAPI%2032--bit%20Float-16a34a?style=flat-square) **28-bit SoX** · 4 DSP profiles · Exclusive/Bitstream |
-| **Torrent Engine (`libtorrent`)** | Always running in background | On demand | ![ON DEMAND ONLY](https://img.shields.io/badge/ON%20DEMAND%20ONLY-16a34a?style=flat-square) Never starts for Debrid/HTTP · `45 s` idle auto-shutdown |
-| **Account, Privacy & Security** | Account login + sync + telemetry | Basic hardening | ![ZERO LOGIN / TELEMETRY](https://img.shields.io/badge/ZERO%20LOGIN%20%2F%20TELEMETRY-16a34a?style=flat-square) `net_guard` SSRF · Lua sandbox · SHA-256 + Attested builds |
-| **Switch from Stremio** | — | 1-click importer | ![1-CLICK OFFLINE](https://img.shields.io/badge/1--CLICK%20OFFLINE-16a34a?style=flat-square) Reads local LevelDB read-only · never touches auth tokens |
+| **4K HDR10 RAM (Task Mgr Private WS)** | `434–639 MB` (7+ processes) | `155–745 MB` | **`99.1 MB`** (`98.6 MB` + `0.5 MB` crash helper · 4.4×–6.5× less) |
+| **Idle Browsing RAM (Private WS)** | `600–814 MB` | `3–15 MB` | **`2.6 MB`** (`55.9 MB` idle VRAM · 30 threads) |
+| **4K HDR10 Dedicated VRAM** | `~1,000–1,300 MB` | `1,539–1,747 MB` | **`945 MB`** (−594 to −802 MB vs OpenGL · full 10-bit HDR10) |
+| **4K HDR10 CPU Usage (16 threads)** | `~2–5%` | `0.44%` | **`0.26%`** (GPU: `3D 2.7%` · `VideoDecode 6.4%`) |
+| **Cold UI Startup (`shell_ready_ms`)** | `1,500–3,000 ms` | `~200 ms` | **`38 ms`** (`155 ms` on-demand `libmpv` start) |
+| **Idle HUD Redraw Cost** | Active WebView2 | Per-frame GL blit | **`0.00 FPS`** (DWM flips D3D11 video plane alone) |
+| **GPU Driver Stack** | Chromium + D3D11 | `nvoglv64` + `nvcuda64` | **Zero GL · Zero CUDA** (D3D12 + D3D11 + DirectComposition) |
+| **Video & Audio Engine** | Basic mpv + OS mixer | GL FBO + basic audio | **10-bit HDR10 + WASAPI** (FSR 1.0 · CAS 1.2 · 28-bit SoX DSP) |
+| **Privacy & Hardening** | Login + sync + telemetry | Zero login | **Zero Login · Zero Telemetry** (SSRF guard · Lua sandbox · Attested) |
 
-*(Measured live on Windows 11 x64, `2560×1440` fullscreen, NVIDIA RTX 3070, playing a real `3840×2160` 10-bit HEVC HDR10 + AC3 stream with `hwdec=d3d11va`, `CinemaReference` (`36/36` options applied), Task Manager `Working Set - Private`, and Windows `GPU Process Memory\Dedicated Usage`.)*
+*(Measured live on Windows 11 x64, `2560×1440` fullscreen, NVIDIA RTX 3070, playing a real `3840×2160` 10-bit HEVC HDR10 + AC3 stream with `hwdec=d3d11va`, `CinemaReference` 36/36 options applied, Windows Task Manager `Working Set - Private`, and `GPU Process Memory\Dedicated Usage`.)*
+
+</details>
 
 ---
 
