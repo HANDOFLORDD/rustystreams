@@ -1,5 +1,12 @@
 use anyhow::Context;
-use axum::{Router, extract::State, http::StatusCode, response::Redirect, routing::get};
+use axum::{
+    Router,
+    extract::{ConnectInfo, Request, State},
+    http::{StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Redirect, Response},
+    routing::get,
+};
 use enginefs::EngineFS;
 pub use state::AppState;
 use std::{
@@ -10,7 +17,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tower_http::{cors::CorsLayer, trace::TraceLayer};
+use tower_http::trace::TraceLayer;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 pub const DEFAULT_HTTP_PORT: u16 = 11470;
@@ -46,6 +53,7 @@ mod cache_cleaner;
 mod diagnostics;
 mod ffmpeg_setup;
 mod local_addon;
+pub mod net_guard;
 mod routes;
 mod ssdp;
 mod state;
@@ -111,8 +119,8 @@ impl ServerConfig {
 
     pub fn binary_default() -> Self {
         Self {
-            http_addr: SocketAddr::from(([0, 0, 0, 0], DEFAULT_HTTP_PORT)),
-            https_addr: Some(SocketAddr::from(([0, 0, 0, 0], DEFAULT_HTTPS_PORT))),
+            http_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, DEFAULT_HTTP_PORT)),
+            https_addr: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, DEFAULT_HTTPS_PORT))),
             public_base_url: Some(format!("http://127.0.0.1:{DEFAULT_HTTP_PORT}")),
             config_dir: None,
             cache_dir: None,
@@ -181,7 +189,12 @@ pub fn start(cfg: ServerConfig) -> anyhow::Result<ServerHandle> {
     let join = std::thread::Builder::new()
         .name("stream-server".to_string())
         .spawn(move || {
-            let rt = tokio::runtime::Runtime::new()?;
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .max_blocking_threads(4)
+                .thread_name("stream-server-tokio")
+                .enable_all()
+                .build()?;
             rt.block_on(run(thread_cfg, shutdown_rx, Some(ready_tx)))
         })?;
 
@@ -885,8 +898,92 @@ pub fn build_router(state: AppState) -> Router {
                 )
             }),
         )
-        .layer(CorsLayer::permissive())
+        .layer(middleware::from_fn(request_security_guard))
         .with_state(state)
+}
+
+/// Guards the embedded/local HTTP server against browser CSRF, cross-origin
+/// reads, DNS rebinding, and non-loopback access to sensitive control routes.
+async fn request_security_guard(req: Request, next: Next) -> Response {
+    // 1. Reject any browser-originated request (CORS / CSRF / XHR / fetch / cross-site form).
+    // Native clients (libmpv, reqwest, in-process router) do not send `Origin`.
+    if req.headers().contains_key(header::ORIGIN) {
+        return (
+            StatusCode::FORBIDDEN,
+            "Cross-origin browser requests are not allowed",
+        )
+            .into_response();
+    }
+
+    // 2. Reject browser Fetch Metadata requests from web contexts (blocks no-cors / <img> / <form> CSRF).
+    if let Some(fetch_site) = req
+        .headers()
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        && !fetch_site.eq_ignore_ascii_case("none")
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            "Browser subresource and cross-site requests are not allowed",
+        )
+            .into_response();
+    }
+    if let Some(fetch_mode) = req
+        .headers()
+        .get("sec-fetch-mode")
+        .and_then(|v| v.to_str().ok())
+        && (fetch_mode.eq_ignore_ascii_case("cors") || fetch_mode.eq_ignore_ascii_case("no-cors"))
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            "Browser fetch requests are not allowed",
+        )
+            .into_response();
+    }
+
+    // 3. Reject non-loopback `Host` headers to prevent DNS rebinding attacks.
+    if let Some(host_val) = req.headers().get(header::HOST).and_then(|v| v.to_str().ok())
+        && !is_loopback_host_header(host_val)
+    {
+        return (StatusCode::FORBIDDEN, "Invalid Host header").into_response();
+    }
+
+    // 4. Require loopback peer IP (when ConnectInfo is present) on all routes.
+    if let Some(ConnectInfo(addr)) = req.extensions().get::<ConnectInfo<SocketAddr>>()
+        && !addr.ip().is_loopback()
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            "Local streaming server only accepts loopback connections",
+        )
+            .into_response();
+    }
+
+    next.run(req).await
+}
+
+fn is_loopback_host_header(host: &str) -> bool {
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let host_only = if let Some(rest) = trimmed.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((v6, port_part)) if port_part.is_empty() || port_part.starts_with(':') => v6,
+            _ => return false,
+        }
+    } else {
+        match trimmed.rsplit_once(':') {
+            Some((h, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => h,
+            Some(_) => return false,
+            None => trimmed,
+        }
+    };
+
+    host_only.eq_ignore_ascii_case("localhost")
+        || host_only
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 async fn root_redirect(State(state): State<AppState>) -> Redirect {
@@ -895,4 +992,80 @@ async fn root_redirect(State(state): State<AppState>) -> Redirect {
         "https://web.stremio.com/#/?streamingServer={}",
         encoded_url
     ))
+}
+
+#[cfg(test)]
+mod security_guard_tests {
+    use super::*;
+
+    fn guarded_router() -> Router {
+        Router::new()
+            .route("/heartbeat", get(|| async { StatusCode::OK }))
+            .layer(middleware::from_fn(request_security_guard))
+    }
+
+    #[test]
+    fn host_header_accepts_only_loopback() {
+        assert!(is_loopback_host_header("127.0.0.1:11470"));
+        assert!(is_loopback_host_header("127.0.0.1"));
+        assert!(is_loopback_host_header("localhost:11470"));
+        assert!(is_loopback_host_header("LOCALHOST"));
+        assert!(is_loopback_host_header("[::1]:11470"));
+        assert!(is_loopback_host_header("[::1]"));
+
+        assert!(!is_loopback_host_header("evil.com:11470"));
+        assert!(!is_loopback_host_header("localhost.evil.com:11470"));
+        assert!(!is_loopback_host_header("192.168.1.5:11470"));
+        assert!(!is_loopback_host_header(""));
+    }
+
+    #[tokio::test]
+    async fn guard_rejects_origin_fetch_metadata_and_dns_rebinding() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                guarded_router().into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/heartbeat");
+
+        // Native client request without Origin/Sec-Fetch succeeds.
+        let ok_resp = client.get(&url).send().await.unwrap();
+        assert_eq!(ok_resp.status(), reqwest::StatusCode::OK);
+
+        // Cross-origin Origin header is rejected.
+        let origin_resp = client
+            .get(&url)
+            .header("Origin", "https://evil.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(origin_resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // Cross-site no-cors CSRF request is rejected.
+        let csrf_resp = client
+            .get(&url)
+            .header("Sec-Fetch-Site", "cross-site")
+            .header("Sec-Fetch-Mode", "no-cors")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(csrf_resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // DNS rebinding Host header is rejected.
+        let rebind_resp = client
+            .get(&url)
+            .header("Host", format!("rebind.evil.example:{}", addr.port()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rebind_resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+        server_task.abort();
+    }
 }

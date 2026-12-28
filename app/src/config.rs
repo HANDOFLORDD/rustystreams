@@ -30,6 +30,14 @@ pub struct AppConfig {
     pub tidb_show_preview: bool,
     pub shaders_enabled: bool,
     pub active_shader_preset: u8,
+    /// Cinema video quality profile index (`0 = Cinema Reference`, `1 = Ultra Crisp`, `2 = Efficiency`).
+    pub video_quality_preset: u8,
+    /// Audiophile DSP profile id (`"studio-reference"`, `"cinema-clarity"`, `"night-mode"`, `"headphone-studio"`).
+    pub audio_profile: String,
+    /// Opt-in Windows WASAPI exclusive mode for bit-perfect hardware output.
+    pub wasapi_exclusive: bool,
+    /// Opt-in HDMI bitstream passthrough (`ac3,eac3,dts-hd,truehd`); bypasses DSP when active.
+    pub bitstream_passthrough: bool,
     #[serde(alias = "thumbfast_enabled")]
     pub thumbnail_previews_enabled: bool,
     pub hover_trailer_previews_enabled: bool,
@@ -174,6 +182,10 @@ impl Default for AppConfig {
             tidb_show_preview: true,
             shaders_enabled: true,
             active_shader_preset: 0,
+            video_quality_preset: 0,
+            audio_profile: "studio-reference".to_string(),
+            wasapi_exclusive: false,
+            bitstream_passthrough: false,
             thumbnail_previews_enabled: true,
             hover_trailer_previews_enabled: true,
             hover_trailer_preview_delay_ms: DEFAULT_HOVER_PREVIEW_DELAY_MS,

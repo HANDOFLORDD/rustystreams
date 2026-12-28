@@ -184,7 +184,17 @@ export component MainWindow inherits Window {
     preferred-height: 720px;
     min-width: 1000px;
     min-height: 600px;
-    background: Theme.background;
+    // Windows DirectComposition cutout: the window only becomes transparent
+    // when the D3D12 UI plane sits directly over a live mpv video plane, the
+    // player page is actually showing a confirmed frame, and no error overlay
+    // is active. Every other state (browse, loading, error, closed) stays
+    // fully opaque so the native video visual can never bleed through the shell.
+    background: (root.player-native-composition-active
+        && root.effective-show-player
+        && root.player-has-video-frame
+        && root.player-error == "")
+        ? transparent
+        : Theme.background;
     default-font-family: Theme.font-family;
     default-font-size: Theme.root-font-size;
     forward-focus: app-shortcuts;
@@ -649,6 +659,9 @@ export component MainWindow inherits Window {
     in-out property <image> player-poster-image;
     in-out property <image> player-video-frame;
     in-out property <bool> player-has-video-frame: false;
+    // Set by Rust only while the mpv D3D11 composition swap chain is attached
+    // to the D3D12 surface's DirectComposition video visual (Windows default).
+    in-out property <bool> player-native-composition-active: false;
     in-out property <bool> player-loading: false;
     in-out property <bool> player-buffering: false;
     in-out property <float> player-buffering-percent: 0.0;
@@ -702,7 +715,7 @@ export component MainWindow inherits Window {
     in-out property <float> player-playback-speed: 1.0;
     in-out property <int> player-video-scale-mode: 0;
     in-out property <int> player-active-shader-preset: 0;
-    in property <[bool]> player-shader-preset-available: [true, false, false, false, false, false, false, false];
+    in property <[bool]> player-shader-preset-available: [true, false, false, false, false, false, false, false, false, false];
     in property <string> player-shader-status: "Checking GPU support…";
     in property <image> player-thumbnail-preview;
     in property <bool> player-thumbnail-visible: false;
@@ -785,6 +798,7 @@ export component MainWindow inherits Window {
     in-out property <string> settings-subtitles-language: "English";
     in-out property <string> settings-torrent-profile: "Default";
     in-out property <bool> settings-hardware-acceleration: true;
+    in-out property <string> settings-video-quality-preset: "Cinema Reference";
     in-out property <bool> settings-thumbnail-previews: true;
     in-out property <string> settings-thumbnail-preview-status: "Starting thumbnail decoder…";
     in-out property <bool> settings-torrent-engine-enabled: true;
@@ -825,6 +839,9 @@ export component MainWindow inherits Window {
     in-out property <string> settings-next-video-popup-duration: "35";
     in-out property <string> settings-external-player: "";
     in-out property <string> settings-audio-language: "English";
+    in-out property <string> settings-audio-profile: "Studio Reference";
+    in-out property <bool> settings-wasapi-exclusive: false;
+    in-out property <bool> settings-bitstream-passthrough: false;
     in-out property <string> settings-spatial-audio-mode: "Disabled";
     in-out property <string> settings-spatial-audio-status: "Spatial audio disabled";
     in-out property <bool> settings-omniphony-audio-available: false;
@@ -848,6 +865,7 @@ export component MainWindow inherits Window {
     in-out property <string> settings-build-version: "";
     in-out property <string> settings-server-version: "";
     in-out property <string> settings-shell-version: "";
+    in-out property <string> settings-active-renderer: "";
     in-out property <int> settings-update-state: 0;
     in-out property <string> settings-update-version: "";
     in-out property <string> settings-update-checked-at: "";
@@ -904,6 +922,9 @@ export component MainWindow inherits Window {
     callback settings-change-next-video-popup-duration(string);
     callback settings-change-external-player(string);
     callback settings-change-audio-language(string);
+    callback settings-change-audio-profile(string);
+    callback settings-change-wasapi-exclusive(bool);
+    callback settings-change-bitstream-passthrough(bool);
     callback settings-change-spatial-audio-mode(string);
     callback settings-change-omniphony-string(string, string);
     callback settings-change-omniphony-number(string, float);
@@ -1058,6 +1079,7 @@ export component MainWindow inherits Window {
     callback settings-change-subtitles-language(string);
     callback settings-change-torrent-profile(string);
     callback settings-change-hardware-acceleration(bool);
+    callback settings-change-video-quality-preset(string);
     callback settings-change-thumbnail-previews(bool);
     callback settings-change-torrent-engine-enabled(bool);
     callback settings-clear-search-history();
@@ -1132,6 +1154,7 @@ export component MainWindow inherits Window {
     callback player-toggle-fullscreen();
     callback player-close();
     callback player-activity();
+    callback player-hud-revealed();
     callback profile-picker-selected(string, string);
     callback profile-manager-create(string, string, string, string);
     callback profile-manager-delete(string, string);
@@ -2003,6 +2026,7 @@ export component MainWindow inherits Window {
                         subtitles-language: settings-subtitles-language;
                         torrent-profile: settings-torrent-profile;
                         hardware-acceleration: settings-hardware-acceleration;
+                        video-quality-preset: settings-video-quality-preset;
                         thumbnail-previews: settings-thumbnail-previews;
                         thumbnail-preview-status: settings-thumbnail-preview-status;
                         torrent-engine-enabled: settings-torrent-engine-enabled;
@@ -2027,6 +2051,9 @@ export component MainWindow inherits Window {
                         next-video-popup-duration: settings-next-video-popup-duration;
                         external-player: settings-external-player;
                         audio-language: settings-audio-language;
+                        audio-profile: settings-audio-profile;
+                        wasapi-exclusive: settings-wasapi-exclusive;
+                        bitstream-passthrough: settings-bitstream-passthrough;
                         spatial-audio-mode: settings-spatial-audio-mode;
                         spatial-audio-status: settings-spatial-audio-status;
                         omniphony-audio-available: settings-omniphony-audio-available;
@@ -2058,6 +2085,7 @@ export component MainWindow inherits Window {
                         build-version: settings-build-version;
                         server-version: settings-server-version;
                         shell-version: settings-shell-version;
+                        active-renderer: settings-active-renderer;
                         update-state: settings-update-state;
                         update-version: settings-update-version;
                         update-checked-at: settings-update-checked-at;
@@ -2113,6 +2141,7 @@ export component MainWindow inherits Window {
                         change-subtitles-language(lang) => { settings-change-subtitles-language(lang); }
                         change-torrent-profile(prof) => { settings-change-torrent-profile(prof); }
                         change-hardware-acceleration(val) => { settings-change-hardware-acceleration(val); }
+                        change-video-quality-preset(val) => { settings-change-video-quality-preset(val); }
                         change-thumbnail-previews(val) => { settings-change-thumbnail-previews(val); }
                         change-torrent-engine-enabled(val) => { settings-change-torrent-engine-enabled(val); }
                         clear-search-history => { settings-clear-search-history(); }
@@ -2146,6 +2175,9 @@ export component MainWindow inherits Window {
                         change-next-video-popup-duration(val) => { settings-change-next-video-popup-duration(val); }
                         change-external-player(val) => { settings-change-external-player(val); }
                         change-audio-language(val) => { settings-change-audio-language(val); }
+                        change-audio-profile(val) => { settings-change-audio-profile(val); }
+                        change-wasapi-exclusive(val) => { settings-change-wasapi-exclusive(val); }
+                        change-bitstream-passthrough(val) => { settings-change-bitstream-passthrough(val); }
                         change-spatial-audio-mode(val) => { settings-change-spatial-audio-mode(val); }
                         change-omniphony-string(key, val) => { settings-change-omniphony-string(key, val); }
                         change-omniphony-number(key, val) => { settings-change-omniphony-number(key, val); }
@@ -2492,6 +2524,7 @@ export component MainWindow inherits Window {
             stream-name: player-stream-name;
             poster-image: player-poster-image;
             video-frame: player-video-frame;
+            native-composition-active: root.player-native-composition-active;
             has-video-frame: root.debug-preview-enabled && root.debug-preview-page == 8
                 ? root.debug-preview-state != "player-loading"
                 : player-has-video-frame;
@@ -2666,6 +2699,7 @@ export component MainWindow inherits Window {
             play-saved-episode(video-id) => { player-play-saved-episode(video-id); }
             toggle-fullscreen => { player-toggle-fullscreen(); }
             close => { player-close(); }
+            hud-revealed => { player-hud-revealed(); }
             activity => {
                 player-activity();
                 // The overlay's sliders and menus pull keyboard focus when used

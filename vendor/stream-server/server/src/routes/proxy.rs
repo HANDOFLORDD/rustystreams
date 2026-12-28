@@ -1,20 +1,49 @@
+use crate::net_guard;
 use crate::state::AppState;
 use axum::{
     Router,
     extract::{Path, Query},
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::any,
+    routing::get,
 };
-use reqwest::{Client, Method};
+use reqwest::Method;
 use std::collections::HashMap;
 use url::Url;
 
+const MAX_PLAYLIST_BYTES: usize = 8 * 1024 * 1024;
+
 pub fn router() -> Router<AppState> {
     Router::new()
-        // The original JS uses /proxy/:opts/:pathname*
-        // We can use a wildcard capturing the whole path.
-        .route("/{*rest}", any(proxy_handler))
+        // Media streaming proxy: GET and HEAD only (never POST/PUT/DELETE).
+        .route("/{*rest}", get(proxy_handler).head(proxy_handler))
+}
+
+/// Request headers that callers are forbidden from overriding via `h=`.
+fn is_blocked_custom_req_header(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "host"
+            | "cookie"
+            | "proxy-authorization"
+            | "connection"
+            | "transfer-encoding"
+            | "content-length"
+            | "te"
+            | "upgrade"
+            | "forwarded"
+    ) || lower.starts_with("x-forwarded-")
+        || lower.starts_with("sec-")
+        || lower.starts_with("proxy-")
+}
+
+/// Safe response headers that callers may hint via `r=`.
+fn is_allowed_custom_res_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "content-type" | "content-disposition" | "accept-ranges" | "cache-control"
+    )
 }
 
 pub async fn proxy_handler(
@@ -24,41 +53,33 @@ pub async fn proxy_handler(
     headers: HeaderMap,
     method: Method,
 ) -> impl IntoResponse {
-    // Porting the logic from express_805.js
-    // Format 1: ?d=URL (standard)
-    // Format 2: /<query_params>/<path> (Core) where query_params contains d=ORIGIN&h=HEADER&r=RESPONSE_HEADER
+    if method != Method::GET && method != Method::HEAD {
+        return (StatusCode::METHOD_NOT_ALLOWED, "Only GET and HEAD are supported").into_response();
+    }
 
     let mut target_url = String::new();
     let mut custom_headers = HashMap::new();
     let mut custom_response_headers = HashMap::new();
     let mut is_path_format = false;
 
-    // Check for standard query param '?d='
     if let Some(d) = params.get("d") {
         target_url = d.clone();
-        // Fallback: If rest is not empty and d is just origin, we might need to append rest?
-        // But usually ?d=FULL_URL
     } else {
         is_path_format = true;
-        // Handle path-based format: /proxy/d=...&h=.../path/to/file
-        // Split rest by first slash to get query_segment and path
         let (query_seg, path_seg) = match rest.split_once('/') {
             Some((q, p)) => (q, p),
             None => (rest.as_str(), ""),
         };
 
-        // Parse the query segment
         for (key, val) in url::form_urlencoded::parse(query_seg.as_bytes()) {
             match key.as_ref() {
                 "d" => target_url = val.into_owned(),
                 "h" => {
-                    // Header format "Name:Value"
                     if let Some((name, value)) = val.split_once(':') {
                         custom_headers.insert(name.trim().to_string(), value.trim().to_string());
                     }
                 }
                 "r" => {
-                    // Response header format "Name:Value"
                     if let Some((name, value)) = val.split_once(':') {
                         custom_response_headers
                             .insert(name.trim().to_string(), value.trim().to_string());
@@ -68,11 +89,7 @@ pub async fn proxy_handler(
             }
         }
 
-        // If we found 'd', construct the full URL
         if !target_url.is_empty() {
-            // target_url is the origin (e.g. http://example.com)
-            // path_seg is the relative path (e.g. video.mp4)
-            // Join them carefully
             if !path_seg.is_empty() {
                 if !target_url.ends_with('/') {
                     target_url.push('/');
@@ -80,7 +97,6 @@ pub async fn proxy_handler(
                 target_url.push_str(path_seg);
             }
         } else {
-            // Fallback: assume whole rest is the URL (legacy/simple proxy)
             target_url = rest.clone();
         }
     }
@@ -94,40 +110,36 @@ pub async fn proxy_handler(
         url.set_query(Some(&q));
     }
 
-    let client = Client::builder()
-        .danger_accept_invalid_certs(true) // Parity with rejectUnauthorized: false
-        .build()
-        .unwrap();
-
-    let mut req_builder = client.request(method, url.clone());
-
-    // Forward standard headers
+    let mut upstream_headers = reqwest::header::HeaderMap::new();
     let allowed_req_headers = [
         "accept",
         "accept-encoding",
         "accept-language",
-        "connection",
-        "transfer-encoding",
         "range",
         "if-range",
         "user-agent",
     ];
-
     for name in allowed_req_headers {
-        if let Some(value) = headers.get(name) {
-            req_builder = req_builder.header(name, value);
+        if let Some(value) = headers.get(name)
+            && let Ok(val_str) = value.to_str()
+        {
+            net_guard::insert_checked_header(&mut upstream_headers, name, val_str);
+        }
+    }
+    for (name, value) in custom_headers {
+        if !is_blocked_custom_req_header(&name) {
+            net_guard::insert_checked_header(&mut upstream_headers, &name, &value);
         }
     }
 
-    // Apply custom headers from query params (Core format)
-    for (name, value) in custom_headers {
-        req_builder = req_builder.header(name, value);
-    }
-
-    let response = match req_builder.send().await {
-        Ok(resp) => resp,
-        Err(e) => return (StatusCode::BAD_GATEWAY, format!("Proxy error: {}", e)).into_response(),
-    };
+    let (response, final_url) =
+        match net_guard::send_validated_request(method, url, &upstream_headers).await {
+            Ok(pair) => pair,
+            Err(err) => {
+                return (err.status_code(), format!("Proxy error: {}", err.message()))
+                    .into_response();
+            }
+        };
 
     let status = response.status();
     let mut res_builder = Response::builder().status(status);
@@ -137,57 +149,84 @@ pub async fn proxy_handler(
         "content-type",
         "content-length",
         "content-range",
-        "connection",
-        "transfer-encoding",
         "last-modified",
         "etag",
-        "server",
         "date",
     ];
 
     let res_headers = response.headers().clone();
-    for name in allowed_res_headers {
-        if let Some(value) = res_headers.get(name) {
-            res_builder = res_builder.header(name, value);
-        }
-    }
-
-    // Apply custom response headers (Core format)
-    for (name, value) in custom_response_headers {
-        res_builder = res_builder.header(name, value);
-    }
-
-    // CORS headers
-    res_builder = res_builder
-        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-        .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, POST, OPTIONS")
-        .header(header::ACCESS_CONTROL_ALLOW_HEADERS, "*");
-
     let content_type = res_headers
         .get(header::CONTENT_TYPE)
         .and_then(|h| h.to_str().ok())
         .unwrap_or("");
-    let is_playlist = url.path().ends_with(".m3u8")
-        || url.path().ends_with(".m3u")
+    let is_playlist = final_url.path().ends_with(".m3u8")
+        || final_url.path().ends_with(".m3u")
         || content_type.contains("mpegurl");
 
+    for name in allowed_res_headers {
+        // Rewritten playlists change length, so never forward upstream Content-Length.
+        if is_playlist && name == "content-length" {
+            continue;
+        }
+        if let Some(value) = res_headers.get(name)
+            && let Ok(hn) = HeaderName::from_bytes(name.as_bytes())
+            && let Ok(hv) = HeaderValue::from_bytes(value.as_bytes())
+        {
+            res_builder = res_builder.header(hn, hv);
+        }
+    }
+
+    for (name, value) in custom_response_headers {
+        if is_allowed_custom_res_header(&name)
+            && !value.contains('\r')
+            && !value.contains('\n')
+            && let Ok(hn) = HeaderName::from_bytes(name.as_bytes())
+            && let Ok(hv) = HeaderValue::from_str(&value)
+        {
+            res_builder = res_builder.header(hn, hv);
+        }
+    }
+
     if is_playlist {
-        // We need to rewrite the playlist.
-        // For now, let's just stream it without rewriting as a first step,
-        // then add rewriting if segments fail.
-        let body = response.text().await.unwrap_or_default();
-        let rewritten = rewrite_playlist(&body, &url);
+        if res_headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<usize>().ok())
+            .is_some_and(|len| len > MAX_PLAYLIST_BYTES)
+        {
+            return (StatusCode::PAYLOAD_TOO_LARGE, "Playlist exceeds size limit").into_response();
+        }
+        let body = match read_bounded_text(response, MAX_PLAYLIST_BYTES).await {
+            Ok(text) => text,
+            Err(status) => return (status, "Failed to read playlist body").into_response(),
+        };
+        let rewritten = rewrite_playlist(&body, &final_url);
         return res_builder
             .body(axum::body::Body::from(rewritten))
-            .unwrap()
-            .into_response();
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
     }
 
     let stream = response.bytes_stream();
     res_builder
         .body(axum::body::Body::from_stream(stream))
-        .unwrap()
-        .into_response()
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn read_bounded_text(
+    response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String, StatusCode> {
+    use futures_util::StreamExt;
+    let mut stream = response.bytes_stream();
+    let mut buf = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| StatusCode::BAD_GATEWAY)?;
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 fn rewrite_playlist(body: &str, base_url: &Url) -> String {
@@ -197,11 +236,10 @@ fn rewrite_playlist(body: &str, base_url: &Url) -> String {
             rewritten.push('\n');
             continue;
         }
-        if line.starts_with("#") {
-            // Handle URI="url" in tags like #EXT-X-MEDIA
+        if line.starts_with('#') {
             if let Some(start) = line.find("URI=\"") {
                 let rest = &line[start + 5..];
-                if let Some(end) = rest.find("\"") {
+                if let Some(end) = rest.find('"') {
                     let uri = &rest[..end];
                     let absolute_uri = if uri.contains("://") {
                         uri.to_string()
@@ -222,7 +260,6 @@ fn rewrite_playlist(body: &str, base_url: &Url) -> String {
             rewritten.push_str(line);
             rewritten.push('\n');
         } else {
-            // It's a URL
             let absolute_uri = if line.contains("://") {
                 line.to_string()
             } else {
@@ -237,4 +274,24 @@ fn rewrite_playlist(body: &str, base_url: &Url) -> String {
         }
     }
     rewritten
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custom_header_filters_block_dangerous_headers() {
+        assert!(is_blocked_custom_req_header("Host"));
+        assert!(is_blocked_custom_req_header("Cookie"));
+        assert!(is_blocked_custom_req_header("X-Forwarded-For"));
+        assert!(is_blocked_custom_req_header("Proxy-Authorization"));
+        assert!(!is_blocked_custom_req_header("Referer"));
+        assert!(!is_blocked_custom_req_header("User-Agent"));
+
+        assert!(!is_allowed_custom_res_header("Set-Cookie"));
+        assert!(!is_allowed_custom_res_header("Access-Control-Allow-Origin"));
+        assert!(!is_allowed_custom_res_header("Location"));
+        assert!(is_allowed_custom_res_header("Content-Type"));
+    }
 }

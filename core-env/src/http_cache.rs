@@ -28,7 +28,18 @@ const CACHE_READ_TIMEOUT: Duration = Duration::from_millis(120);
 const REQUEST_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
 const IN_FLIGHT_WAIT_TIMEOUT: Duration = Duration::from_secs(20);
 const HOT_CACHE_MAX_ENTRIES: usize = 256;
-const HOT_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+const HOT_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+/// Drops cached HTTP response bodies from RAM (the Turso/disk cache stays warm).
+/// Called when opening the video player so browsing metadata doesn't sit in RAM
+/// during 4K playback.
+pub fn clear_hot_cache() {
+    let mut cache = HOT_CACHE
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache.clear();
+    cache.shrink_to_fit();
+}
 
 type InFlightOutcome = Result<Arc<NetworkResponse>, String>;
 type InFlightSender = Arc<watch::Sender<Option<Arc<InFlightOutcome>>>>;

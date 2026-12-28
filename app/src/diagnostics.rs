@@ -8,7 +8,7 @@ use serde::Serialize;
 use zip::{ZipWriter, write::SimpleFileOptions};
 
 const MAX_LOG_BYTES: u64 = 8 * 1024 * 1024;
-const SENSITIVE_KEYS: [&str; 12] = [
+const SENSITIVE_KEYS: [&str; 18] = [
     "token",
     "access_token",
     "auth",
@@ -21,6 +21,37 @@ const SENSITIVE_KEYS: [&str; 12] = [
     "pin",
     "signature",
     "credential",
+    "secret",
+    "cookie",
+    "session",
+    "bearer",
+    "realdebrid",
+    "debrid",
+];
+
+const SENSITIVE_HEADER_PREFIXES: [&str; 5] = [
+    "authorization:",
+    "proxy-authorization:",
+    "cookie:",
+    "set-cookie:",
+    "x-api-key:",
+];
+
+const SECRET_PATH_HOSTS: [&str; 14] = [
+    "real-debrid",
+    "alldebrid",
+    "torbox",
+    "premiumize",
+    "debrid-link",
+    "offcloud",
+    "easynews",
+    "torrentio",
+    "comet",
+    "mediafusion",
+    "jackettio",
+    "aiostreams",
+    "knightcrawler",
+    "stremthru",
 ];
 
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
@@ -66,45 +97,42 @@ pub fn prefilled_issue_url(summary: &str) -> String {
 
 pub fn redact_text(input: &str) -> String {
     let mut output = String::with_capacity(input.len());
-    for line in input.lines() {
+    for raw_line in input.lines() {
+        let line = redact_home_paths(raw_line);
         let trimmed = line.trim_start();
-        if trimmed
-            .get(..14)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("authorization:"))
-        {
-            output.push_str("Authorization: [REDACTED]\n");
+        if let Some(header) = matched_sensitive_header(trimmed) {
+            output.push_str(header);
+            output.push_str(" [REDACTED]\n");
             continue;
         }
         for token in line.split_inclusive(char::is_whitespace) {
             let bare = token.trim_end();
             let whitespace = &token[bare.len()..];
-            if let Ok(mut url) = url::Url::parse(bare) {
-                let pairs = url
-                    .query_pairs()
-                    .map(|(key, value)| {
-                        let value = if is_sensitive_key(&key) {
-                            "[REDACTED]".to_owned()
-                        } else {
-                            value.into_owned()
-                        };
-                        (key.into_owned(), value)
-                    })
-                    .collect::<Vec<_>>();
-                if !pairs.is_empty() {
-                    url.query_pairs_mut().clear().extend_pairs(pairs);
-                }
-                output.push_str(url.as_str());
-            } else if let Some((key, _value)) = bare.split_once('=') {
+            if let Some(redacted_url) = redact_url_token(bare) {
+                output.push_str(&redacted_url);
+            } else if looks_like_email(bare) {
+                output.push_str("[REDACTED_EMAIL]");
+            } else if let Some((key, value)) = bare.split_once('=') {
                 if is_sensitive_key(key) {
                     output.push_str(key);
                     output.push_str("=[REDACTED]");
+                } else if let Some(redacted_url) = redact_url_token(value) {
+                    output.push_str(key);
+                    output.push('=');
+                    output.push_str(&redacted_url);
+                } else if looks_like_email(value) {
+                    output.push_str(key);
+                    output.push_str("=[REDACTED_EMAIL]");
                 } else {
                     output.push_str(bare);
                 }
-            } else if let Some((key, _value)) = bare.split_once(':') {
+            } else if let Some((key, value)) = bare.split_once(':') {
                 if is_sensitive_key(key.trim_matches(['"', '\'', '{', ','])) {
                     output.push_str(key);
                     output.push_str(":[REDACTED]");
+                } else if looks_like_email(value.trim_matches(['"', '\'', ',', '}'])) {
+                    output.push_str(key);
+                    output.push_str(":[REDACTED_EMAIL]");
                 } else {
                     output.push_str(bare);
                 }
@@ -116,6 +144,175 @@ pub fn redact_text(input: &str) -> String {
         output.push('\n');
     }
     output
+}
+
+fn matched_sensitive_header(trimmed: &str) -> Option<&str> {
+    for prefix in SENSITIVE_HEADER_PREFIXES {
+        if let Some(head) = trimmed.get(..prefix.len())
+            && head.eq_ignore_ascii_case(prefix)
+        {
+            return Some(head);
+        }
+    }
+    None
+}
+
+/// Redacts OS user home directories (`C:\Users\<user>\`, `C:/Users/<user>/`,
+/// `/Users/<user>/`, `/home/<user>/`) including multi-word Windows usernames.
+fn redact_home_paths(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let rest = &line[i..];
+        let matched = [
+            ("\\Users\\", true),
+            ("/Users/", false),
+            ("/home/", false),
+        ]
+        .into_iter()
+        .find_map(|(needle, case_insensitive)| {
+            let head = rest.get(..needle.len())?;
+            let is_match = if case_insensitive {
+                head.eq_ignore_ascii_case(needle)
+            } else {
+                head == needle || (needle == "/Users/" && i >= 2 && bytes[i - 1] == b':' && head.eq_ignore_ascii_case(needle))
+            };
+            if !is_match {
+                return None;
+            }
+            // Only match filesystem paths, not mid-URL segments like `example.com/home/`.
+            let valid_before = i == 0
+                || matches!(
+                    bytes[i - 1],
+                    b':' | b' ' | b'\t' | b'=' | b'"' | b'\'' | b'(' | b'[' | b',' | b';'
+                );
+            valid_before.then_some(head)
+        });
+
+        let Some(prefix) = matched else {
+            let ch = rest.chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        };
+
+        out.push_str(prefix);
+        let after = i + prefix.len();
+        let tail = &line[after..];
+        // Prefer the next path separator on the same path token so usernames
+        // containing spaces (e.g. `C:\Users\Jane Doe\AppData`) are fully scrubbed.
+        let end_rel = tail
+            .find(['\\', '/', '"', '\'', ';', ',', ')', ']', '\r', '\n'])
+            .or_else(|| tail.find(char::is_whitespace))
+            .unwrap_or(tail.len());
+        if end_rel > 0 {
+            out.push_str("[REDACTED]");
+        }
+        i = after + end_rel;
+    }
+    out
+}
+
+fn redact_url_token(bare: &str) -> Option<String> {
+    let trimmed = bare.trim_matches(['"', '\'', '(', ')', ',', ';']);
+    if !trimmed.contains("://") {
+        return None;
+    }
+    let mut url = url::Url::parse(trimmed).ok()?;
+    let leading = &bare[..bare.find(trimmed).unwrap_or(0)];
+    let trailing = &bare[leading.len() + trimmed.len()..];
+
+    if !url.username().is_empty() || url.password().is_some() {
+        let _ = url.set_username("[REDACTED]");
+        let _ = url.set_password(None);
+    }
+
+    let host_has_secret_paths = url.host_str().is_some_and(|host| {
+        let lower = host.to_ascii_lowercase();
+        SECRET_PATH_HOSTS.iter().any(|needle| lower.contains(needle))
+    });
+    if host_has_secret_paths {
+        url.set_path("/[REDACTED]");
+        url.set_query(None);
+        url.set_fragment(None);
+        return Some(format!("{leading}{}{trailing}", url.as_str()));
+    }
+
+    let segments: Vec<String> = url
+        .path_segments()
+        .map(|iter| iter.map(ToOwned::to_owned).collect())
+        .unwrap_or_default();
+    if !segments.is_empty() {
+        let mut changed = false;
+        let mut new_segments = Vec::with_capacity(segments.len());
+        let mut prev_marker = false;
+        for seg in &segments {
+            let lower = seg.to_ascii_lowercase();
+            let looks_secret = prev_marker && seg.len() >= 8
+                || lower.contains('=')
+                || lower.contains("%3d")
+                || lower.contains('|')
+                || lower.contains("debrid")
+                || lower.contains("apikey")
+                || lower.contains("token")
+                || (seg.len() >= 20
+                    && seg.bytes().any(|b| b.is_ascii_digit())
+                    && seg.bytes().any(|b| b.is_ascii_alphabetic())
+                    && !seg.contains('.'));
+            if looks_secret {
+                new_segments.push("[REDACTED]".to_owned());
+                changed = true;
+            } else {
+                new_segments.push(seg.clone());
+            }
+            prev_marker = matches!(
+                lower.as_str(),
+                "d" | "dl" | "download" | "token" | "auth" | "key" | "resolve"
+            );
+        }
+        if changed {
+            url.set_path(&format!("/{}", new_segments.join("/")));
+        }
+    }
+
+    let pairs = url
+        .query_pairs()
+        .map(|(key, value)| {
+            let value = if is_sensitive_key(&key) {
+                "[REDACTED]".to_owned()
+            } else {
+                value.into_owned()
+            };
+            (key.into_owned(), value)
+        })
+        .collect::<Vec<_>>();
+    if !pairs.is_empty() {
+        url.query_pairs_mut().clear().extend_pairs(pairs);
+    }
+
+    Some(format!("{leading}{}{trailing}", url.as_str()))
+}
+
+fn looks_like_email(token: &str) -> bool {
+    let cleaned = token.trim_matches(['"', '\'', '<', '>', '(', ')', ',', ';']);
+    if cleaned.contains("://") || cleaned.contains('/') || cleaned.contains('\\') {
+        return false;
+    }
+    let Some((local, domain)) = cleaned.split_once('@') else {
+        return false;
+    };
+    !local.is_empty()
+        && !domain.is_empty()
+        && domain.contains('.')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+        && local
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'))
+        && domain
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
 }
 
 fn create_zip(destination: &Path, logs_dir: &Path) -> Result<(), DiagnosticError> {
@@ -198,5 +395,38 @@ mod tests {
     fn issue_links_never_include_raw_secret_queries() {
         let url = prefilled_issue_url("failed https://example.test/?password=canary");
         assert!(!url.contains("canary"));
+    }
+
+    #[test]
+    fn redacts_os_usernames_debrid_paths_cookies_and_emails() {
+        let input = concat!(
+            "dump_directory=C:\\Users\\Jane Doe\\AppData\\Local\\RustyStreams\\logs\n",
+            "unix_path=/home/alice/config/stremio.db mac=/Users/bob/Library\n",
+            "addon=https://torrentio.strem.fun/realdebrid=RDSECRET123456/manifest.json\n",
+            "stream=https://fra1.download.real-debrid.com/d/TOKENSECRET999/movie.mkv\n",
+            "custom=https://user:pass123@example.test/d/OPAQUE1234567890/video.mkv\n",
+            "Cookie: session_id=super-secret-cookie\n",
+            "email=private.user@example.org\n",
+        );
+        let redacted = redact_text(input);
+        for leak in [
+            "Jane Doe",
+            "alice",
+            "bob",
+            "RDSECRET123456",
+            "TOKENSECRET999",
+            "pass123",
+            "OPAQUE1234567890",
+            "super-secret-cookie",
+            "private.user@example.org",
+        ] {
+            assert!(
+                !redacted.contains(leak),
+                "diagnostic redaction leaked `{leak}` in:\n{redacted}"
+            );
+        }
+        assert!(redacted.contains("C:\\Users\\[REDACTED]\\AppData"));
+        assert!(redacted.contains("/home/[REDACTED]/config"));
+        assert!(redacted.contains("/Users/[REDACTED]/Library"));
     }
 }

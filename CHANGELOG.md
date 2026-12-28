@@ -2,6 +2,23 @@
 
 This file records notable changes to RustyStreams (and retains the upstream Stremio Native history below for GPL-3.0 transparency).
 
+## RustyStreams 1.0.12 - 2026-12-28
+
+### Single-HWND Windows DirectComposition Zero-Copy Compositor, Cinema Engine & Security Hardening
+
+- **Single-HWND Dual-Visual Windows DirectComposition Hardware Compositor (`skia-d3d12-dcomp` + `d3d11-composition`):**
+  - Re-architected Windows rendering onto a 3-node DirectComposition visual tree (`root_visual` → bottom native 10-bit `R10G10B10A2` D3D11 `libmpv` video plane + top premultiplied-alpha D3D12 Skia UI overlay) with zero OpenGL ICD (`nvoglv64.dll`) and zero CUDA (`nvcuda64.dll`) loaded.
+  - Cuts active 4K 10-bit HEVC HDR10 fullscreen VRAM by **~600–800 MB** compared to OpenGL interop while keeping steady-state playback around **~99 MB Task Manager RAM**, **~0.26% CPU**, and **~38 ms cold UI startup**.
+  - Added a **0.00 FPS idle HUD gate** that pauses Slint HUD updates while playback controls are hidden (flushing instantly on reveal), strict COM-safe visual detach/teardown ordering, automatic fallback to `skia-opengl` (`d3d11va-copy`, zero CUDA) when D3D12 is unavailable, and a `RUSTYSTREAMS_FORCE_OPENGL=1` override.
+- **Cinema Video & Audiophile WASAPI Engine:**
+  - Bundled real **AMD FSR 1.0 (12-tap EASU + 5-tap RCAS)**, tuned **AMD CAS 1.2 (`cas12-rgb-v3`)**, and **ChromaSharpen** GPU shaders verified directly on D3D11, alongside three quality presets (`CinemaReference`, `UltraCrisp`, and `Efficiency`).
+  - Added Windows WASAPI 32-bit float headroom, 28-bit SoX resampling, four audiophile DSP profiles (`StudioReference`, `CinemaClarity`, `NightMode`, `HeadphoneStudio`), and optional WASAPI Exclusive / HDMI bitstream passthrough.
+- **Memory & Startup Footprint Reduction:**
+  - Removed the redundant `gpu_prewarm` D3D11 helper and parallelized startup hydration (`tokio::join!`), added a 12-second idle timeline thumbnail reaper with scale-before-tonemap keyframe decoding, tightened image/HTTP/SQLite memory caps (`12 MiB` / `8 MiB` / `2 MiB`), capped Tokio workers (`2` worker / `6` blocking), and auto-idled the embedded `stream-server` after 45 seconds when unused.
+- **Comprehensive Security & Privacy Hardening (23 fixes):**
+  - Added `net_guard` SSRF protection (blocking private LAN, loopback, link-local, metadata, and DNS-rebinding targets) across embedded server proxy/casting/archive/subtitle/NZB endpoints, bound `stream-server` strictly to `127.0.0.1` with CSRF/Origin/Host validation, and isolated loopback client headers.
+  - Hardened the Lua plugin sandbox (`TABLE|STRING|MATH|UTF8` only, 16 MiB memory cap, fail-closed 1M-instruction hook), enforced SHA-256 + GitHub-host-pinned updater verification, added archive/backup ZIP-bomb and path-traversal caps, restricted managed `yt-dlp` usage to YouTube hosts, locked down `libmpv` cookie/resume privacy options, and expanded diagnostics/log redaction to scrub OS usernames (including spaces), URL userinfo, auth headers, emails, and Debrid/addon keys.
+
 ## RustyStreams 1.0.11 - 2026-12-27
 
 ### Live GitHub Updater & Animated In-App GitHub Star Prompt

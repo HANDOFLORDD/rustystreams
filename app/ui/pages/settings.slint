@@ -193,6 +193,7 @@ export component SettingsPage inherits Rectangle {
     in-out property <bool> subtitles-language-open: false;
     in-out property <string> torrent-profile: "Default";
     in-out property <bool> hardware-acceleration: true;
+    in-out property <string> video-quality-preset: "Cinema Reference";
     in-out property <bool> thumbnail-previews: true;
     in property <string> thumbnail-preview-status: "Starting thumbnail decoder…";
     in-out property <bool> torrent-engine-enabled: true;
@@ -222,6 +223,7 @@ export component SettingsPage inherits Rectangle {
     in property <string> build-version: "";
     in property <string> server-version: "";
     in property <string> shell-version: "";
+    in property <string> active-renderer: "";
     in property <int> update-state: 0;
     in property <string> update-version: "";
     in property <string> update-checked-at: "";
@@ -249,6 +251,9 @@ export component SettingsPage inherits Rectangle {
     in-out property <color> subtitles-outline-color: #000000ff;
     in-out property <bool> ass-subtitles-styling: false;
     in-out property <string> audio-language: "English";
+    in-out property <string> audio-profile: "Studio Reference";
+    in-out property <bool> wasapi-exclusive: false;
+    in-out property <bool> bitstream-passthrough: false;
     in-out property <string> spatial-audio-mode: "Disabled";
     in property <string> spatial-audio-status: "Spatial audio disabled";
     in property <bool> omniphony-audio-available: false;
@@ -267,6 +272,8 @@ export component SettingsPage inherits Rectangle {
     private property <bool> subtitles-size-open: false;
     private property <bool> subtitles-offset-open: false;
     private property <bool> audio-language-open: false;
+    private property <bool> audio-profile-open: false;
+    private property <bool> video-quality-preset-open: false;
     private property <bool> spatial-audio-mode-open: false;
     private property <bool> omniphony-output-mode-open: false;
     private property <bool> omniphony-hrir-source-open: false;
@@ -286,6 +293,7 @@ export component SettingsPage inherits Rectangle {
     callback change-subtitles-language(string);
     callback change-torrent-profile(string);
     callback change-hardware-acceleration(bool);
+    callback change-video-quality-preset(string);
     callback change-thumbnail-previews(bool);
     callback change-torrent-engine-enabled(bool);
     callback clear-search-history;
@@ -324,6 +332,9 @@ export component SettingsPage inherits Rectangle {
     callback change-subtitles-outline-color(color);
     callback change-ass-subtitles-styling(bool);
     callback change-audio-language(string);
+    callback change-audio-profile(string);
+    callback change-wasapi-exclusive(bool);
+    callback change-bitstream-passthrough(bool);
     callback change-spatial-audio-mode(string);
     callback change-omniphony-string(string, string);
     callback change-omniphony-number(string, float);
@@ -491,6 +502,14 @@ export component SettingsPage inherits Rectangle {
                 if (root.shell-version != "") : Text {
                     height: 1.5 * root.unit;
                     text: @tr("SETTINGS_SHELL_VERSION" => "Shell Version") + ": " + root.shell-version;
+                    color: Theme.text-primary;
+                    opacity: 0.3;
+                    font-size: 0.8 * root.unit;
+                    overflow: elide;
+                }
+                if (root.active-renderer != "") : Text {
+                    height: 1.5 * root.unit;
+                    text: @tr("Video Output") + ": " + root.active-renderer;
                     color: Theme.text-primary;
                     opacity: 0.3;
                     font-size: 0.8 * root.unit;
@@ -899,6 +918,51 @@ export component SettingsPage inherits Rectangle {
                                 root.audio-language-open = false;
                                 root.audio-language = value;
                                 root.change-audio-language(value);
+                            }
+                        }
+                    }
+                    SettingsOption {
+                        unit: root.unit;
+                        label: @tr("Audio Profile");
+                        description: @tr("Studio Reference (bit-transparent float32), Cinema Clarity (dialogue + dynamics), Night Mode, or zero-file Headphone Studio.");
+                        SelectField {
+                            width: 16 * root.unit;
+                            unit: root.unit;
+                            field-width: 16 * root.unit;
+                            value: root.audio-profile;
+                            options: ["Studio Reference", "Cinema Clarity", "Night Mode", "Headphone Studio"];
+                            open: root.audio-profile-open;
+                            toggle => { root.audio-profile-open = !root.audio-profile-open; }
+                            selected(value) => {
+                                root.audio-profile-open = false;
+                                root.audio-profile = value;
+                                root.change-audio-profile(value);
+                            }
+                        }
+                    }
+                    SettingsOption {
+                        unit: root.unit;
+                        label: @tr("WASAPI Exclusive Mode");
+                        description: @tr("Bit-perfect Windows audio output bypassing the system mixer and APOs. Applies on next playback.");
+                        ToggleSwitch {
+                            unit: root.unit;
+                            checked: root.wasapi-exclusive;
+                            toggled => {
+                                root.wasapi-exclusive = self.checked;
+                                root.change-wasapi-exclusive(self.checked);
+                            }
+                        }
+                    }
+                    SettingsOption {
+                        unit: root.unit;
+                        label: @tr("HDMI Bitstream Passthrough");
+                        description: @tr("Pass AC-3, E-AC-3, DTS-HD, and TrueHD directly to an AVR/soundbar (disables audio DSP while active). Applies on next playback.");
+                        ToggleSwitch {
+                            unit: root.unit;
+                            checked: root.bitstream-passthrough;
+                            toggled => {
+                                root.bitstream-passthrough = self.checked;
+                                root.change-bitstream-passthrough(self.checked);
                             }
                         }
                     }
@@ -1431,6 +1495,32 @@ export component SettingsPage inherits Rectangle {
                             unit: root.unit;
                             checked: root.hardware-acceleration;
                             toggled => { root.change-hardware-acceleration(self.checked); }
+                        }
+                    }
+                    SettingsOption {
+                        unit: root.unit;
+                        label: @tr("Video Output Pipeline");
+                        description: root.active-renderer != ""
+                            ? root.active-renderer
+                            : "Detecting video output pipeline…";
+                    }
+                    SettingsOption {
+                        unit: root.unit;
+                        label: @tr("Video Quality Engine");
+                        description: @tr("Cinema Reference (spline36 + Mitchell chroma + 10-bit FBO + HDR), Ultra Crisp (EWA Lanczos-sharp), or Efficiency (low VRAM/iGPU). Applies on next playback.");
+                        SelectField {
+                            width: 16 * root.unit;
+                            unit: root.unit;
+                            field-width: 16 * root.unit;
+                            value: root.video-quality-preset;
+                            options: ["Cinema Reference", "Ultra Crisp", "Efficiency"];
+                            open: root.video-quality-preset-open;
+                            toggle => { root.video-quality-preset-open = !root.video-quality-preset-open; }
+                            selected(value) => {
+                                root.video-quality-preset-open = false;
+                                root.video-quality-preset = value;
+                                root.change-video-quality-preset(value);
+                            }
                         }
                     }
                     SettingsOption {

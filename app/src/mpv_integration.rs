@@ -12,9 +12,10 @@ use std::{
 
 use anyhow::{Context, anyhow};
 use playback_mpv::{
-    EndReason, HdrMode, OmniphonyAudioSettings, PlaybackCommand, PlaybackEvent, PlaybackRuntime,
-    PlaybackState, PlayerConfig, PreviewConfig, PreviewRuntime, RenderContext, RenderOutcome,
-    RenderSource, SpatialAudioMode, ThumbnailConfig, ThumbnailRuntime, ThumbnailSource,
+    AudioProfile, AudiophileAudioConfig, EndReason, HdrMode, OmniphonyAudioSettings,
+    PlaybackCommand, PlaybackEvent, PlaybackRuntime, PlaybackState, PlayerConfig, PreviewConfig,
+    PreviewRuntime, RenderContext, RenderOutcome, RenderSource, SpatialAudioMode, ThumbnailConfig,
+    ThumbnailRuntime, ThumbnailSource, VideoOutputMode, VideoQualityPreset,
 };
 use slint::{
     BorrowedOpenGLTextureBuilder, BorrowedOpenGLTextureOrigin, ComponentHandle, ModelRc,
@@ -58,6 +59,402 @@ type EngineEventSink = Arc<dyn Fn(PlaybackEvent) + Send + Sync>;
 /// is still stopped (track selection, subtitles, A/B loop, `Load`, ...).
 const PENDING_COMMAND_LIMIT: usize = 256;
 
+// ---------------------------------------------------------------------------
+// Windows DirectComposition playback mode & COM-safe lifecycle
+// ---------------------------------------------------------------------------
+
+/// Process-wide switch set once after Slint's backend is selected. `true`
+/// means the Windows Skia Direct3D 12 + DirectComposition renderer is active
+/// and libmpv should output zero-copy D3D11 composition frames directly into
+/// the bottom visual of the compositor.
+#[cfg(target_os = "windows")]
+static NATIVE_COMPOSITION_MODE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_native_composition_mode(enabled: bool) {
+    #[cfg(target_os = "windows")]
+    NATIVE_COMPOSITION_MODE.store(enabled, Ordering::Release);
+    #[cfg(not(target_os = "windows"))]
+    let _ = enabled;
+}
+
+pub(crate) fn native_composition_mode_enabled() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        NATIVE_COMPOSITION_MODE.load(Ordering::Acquire)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+/// Short human-readable renderer badge shown in Settings.
+pub(crate) fn active_renderer_badge() -> &'static str {
+    if native_composition_mode_enabled() {
+        "D3D11 DirectComposition · 10-bit Zero-Copy"
+    } else {
+        "OpenGL Fallback"
+    }
+}
+
+fn video_output_is_composition(mode: VideoOutputMode) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        matches!(mode, VideoOutputMode::Direct3D11Composition { .. })
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = mode;
+        false
+    }
+}
+
+/// Physical window size in pixels with a safe fallback for minimized/hidden
+/// windows (never feeds 0x0 to the composition swap chain).
+fn window_physical_size(ui: &MainWindow) -> (u32, u32) {
+    let size = ui.window().size();
+    if size.width == 0 || size.height == 0 {
+        (1280, 720)
+    } else {
+        (size.width, size.height)
+    }
+}
+
+fn initial_video_output(ui: &MainWindow) -> VideoOutputMode {
+    #[cfg(target_os = "windows")]
+    if native_composition_mode_enabled() {
+        let (initial_width, initial_height) = window_physical_size(ui);
+        return VideoOutputMode::Direct3D11Composition {
+            initial_width,
+            initial_height,
+        };
+    }
+    let _ = ui;
+    VideoOutputMode::OpenGlRenderApi
+}
+
+/// Single source of truth for the DirectComposition cutout predicate mirrored
+/// by `MainWindow.background` and `PlayerPage.background` in Slint: the window
+/// may only become transparent when native composition is active, the player
+/// is visible, a real video frame has been confirmed, and no error is shown.
+fn native_cutout_transparent(
+    native_composition_active: bool,
+    show_player: bool,
+    has_video_frame: bool,
+    error_message: &str,
+) -> bool {
+    native_composition_active
+        && show_player
+        && has_video_frame
+        && error_message.is_empty()
+}
+
+/// Deduplicates `SetCompositionSize` requests and rejects 0x0 (minimized)
+/// sizes before they reach libmpv.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct CompositionSizeGate {
+    last: Option<(u32, u32)>,
+}
+
+impl CompositionSizeGate {
+    fn accept(&mut self, width: u32, height: u32) -> bool {
+        if width == 0 || height == 0 || self.last == Some((width, height)) {
+            return false;
+        }
+        self.last = Some((width, height));
+        true
+    }
+
+    fn reset(&mut self) {
+        self.last = None;
+    }
+}
+
+/// Executes the strict COM-safe teardown order required by DirectComposition:
+/// 1. hide the cutout so the opaque UI covers the video plane (no flash),
+/// 2. detach libmpv's borrowed swap chain and wait for DWM's commit completion,
+/// 3. only then park/stop/destroy libmpv (which frees its swap chain),
+/// 4. reclaim Skia GPU caches and trimmed process pages.
+fn execute_com_safe_teardown(
+    mut hide_cutout: impl FnMut(),
+    mut detach_compositor: impl FnMut(),
+    mut release_engine: impl FnMut(),
+    mut reclaim_memory: impl FnMut(),
+) {
+    hide_cutout();
+    detach_compositor();
+    release_engine();
+    reclaim_memory();
+}
+
+/// UI-thread-only DirectComposition binding state. DComp COM objects and Slint
+/// properties are thread-affine, so this is deliberately a thread-local
+/// accessed only from the Slint UI thread.
+#[derive(Debug, Default)]
+struct NativeCompositionState {
+    /// Most recent swap chain pointer published by libmpv. Retained across
+    /// surface teardown so a recreated D3D12/DComp surface can re-attach it.
+    last_published_ptr: Option<usize>,
+    /// Swap chain currently attached to the DirectComposition video visual.
+    attached_ptr: Option<usize>,
+    /// Pointer waiting for a live DirectComposition surface.
+    pending_ptr: Option<usize>,
+    /// Size dedupe for `SetCompositionSize`.
+    size_gate: CompositionSizeGate,
+    /// Last physical full-window rect pushed to the DComp visual, used to skip
+    /// redundant `Commit` calls while still re-applying after a window resize.
+    rect_size: Option<(u32, u32)>,
+    /// True once the first playable frame of the current load was revealed.
+    frame_revealed: bool,
+}
+
+thread_local! {
+    static NATIVE_COMPOSITION: RefCell<NativeCompositionState> =
+        RefCell::new(NativeCompositionState::default());
+}
+
+fn reset_native_composition_binding(clear_last_published: bool) {
+    NATIVE_COMPOSITION.with(|cell| {
+        let mut state = cell.borrow_mut();
+        state.attached_ptr = None;
+        state.pending_ptr = None;
+        state.rect_size = None;
+        state.size_gate.reset();
+        state.frame_revealed = false;
+        if clear_last_published {
+            state.last_published_ptr = None;
+        }
+    });
+}
+
+fn update_startup_composition_size(controller: &PlaybackController, width: u32, height: u32) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    controller.update_startup_config(|config| {
+        #[cfg(target_os = "windows")]
+        if let VideoOutputMode::Direct3D11Composition {
+            initial_width,
+            initial_height,
+        } = &mut config.video_output
+        {
+            *initial_width = width;
+            *initial_height = height;
+        }
+        let _ = (width, height);
+    });
+}
+
+/// Pushes the full-window video viewport rect in physical pixels. Skipped when
+/// the same size is already applied so steady-state UI frames never issue a
+/// DirectComposition commit. A full-window rect clears any clip, which is what
+/// lets DWM promote the video plane to a hardware overlay (MPO).
+fn sync_native_viewport_rect(ui: &MainWindow) {
+    if !native_composition_mode_enabled() {
+        return;
+    }
+    let (width, height) = window_physical_size(ui);
+    let changed = NATIVE_COMPOSITION.with(|cell| {
+        let mut state = cell.borrow_mut();
+        if state.rect_size == Some((width, height)) {
+            false
+        } else {
+            state.rect_size = Some((width, height));
+            true
+        }
+    });
+    if changed {
+        i_slint_renderer_skia::set_video_viewport_rect(0.0, 0.0, width as f32, height as f32);
+    }
+}
+
+/// Resize/fullscreen hook entry point: rejects 0x0 minimized sizes, keeps the
+/// next engine start at the current physical window size, resizes mpv's
+/// composition swap chain in place, and clips the DComp video visual to the new
+/// rect until the next rendered frame re-applies the full-window (clip-free)
+/// rect once D3DSurface has resized itself.
+fn apply_native_composition_request(
+    ui: &MainWindow,
+    controller: &PlaybackController,
+    width: u32,
+    height: u32,
+) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    update_startup_composition_size(controller, width, height);
+    if !native_composition_mode_enabled() || !ui.get_show_player() {
+        return;
+    }
+    let accepted = NATIVE_COMPOSITION.with(|cell| cell.borrow_mut().size_gate.accept(width, height));
+    if accepted {
+        match controller.send(PlaybackCommand::SetCompositionSize { width, height }) {
+            Ok(()) => tracing::info!(width, height, "synced MPV composition output size"),
+            Err(error) => tracing::debug!(%error, "could not send composition size to MPV"),
+        }
+    }
+    let attached = NATIVE_COMPOSITION.with(|cell| cell.borrow().attached_ptr.is_some());
+    if attached {
+        i_slint_renderer_skia::set_video_viewport_rect(0.0, 0.0, width as f32, height as f32);
+        // Force the next rendered frame to re-apply the rect after
+        // D3DSurface::resize_event updated its physical window size.
+        NATIVE_COMPOSITION.with(|cell| cell.borrow_mut().rect_size = None);
+    }
+}
+
+fn apply_attached_composition_layout(ui: &MainWindow, controller: &PlaybackController) {
+    let (width, height) = window_physical_size(ui);
+    update_startup_composition_size(controller, width, height);
+    let accepted = NATIVE_COMPOSITION.with(|cell| {
+        let mut state = cell.borrow_mut();
+        state.size_gate.reset();
+        state.rect_size = None;
+        state.size_gate.accept(width, height)
+    });
+    if accepted {
+        match controller.send(PlaybackCommand::SetCompositionSize { width, height }) {
+            Ok(()) => tracing::info!(width, height, "synced MPV composition output size"),
+            Err(error) => tracing::debug!(%error, "could not send composition size to MPV"),
+        }
+    }
+    sync_native_viewport_rect(ui);
+}
+
+/// Hides the cutout again while a new file loads, before the first playable
+/// frame of that file has been confirmed.
+fn reset_native_frame_reveal(ui: &MainWindow) {
+    NATIVE_COMPOSITION.with(|cell| cell.borrow_mut().frame_revealed = false);
+    if ui.get_player_has_video_frame() {
+        ui.set_player_has_video_frame(false);
+    }
+}
+
+/// Reveals the native video plane once the mpv swap chain is attached and
+/// playback has restarted on a loaded, non-seeking, non-buffering file.
+fn reveal_native_frame_if_ready(
+    ui: &MainWindow,
+    state: &PlaybackState,
+    runtime_handle: &tokio::runtime::Handle,
+) {
+    if !native_composition_mode_enabled()
+        || !native_cutout_transparent(
+            true,
+            ui.get_show_player(),
+            true,
+            &ui.get_player_error(),
+        )
+        || !(state.loaded && !state.loading && !state.seeking && !state.buffering)
+    {
+        return;
+    }
+    let reveal = NATIVE_COMPOSITION.with(|cell| {
+        let mut binding = cell.borrow_mut();
+        if binding.attached_ptr.is_some() && !binding.frame_revealed {
+            binding.frame_revealed = true;
+            true
+        } else {
+            false
+        }
+    });
+    if !reveal {
+        return;
+    }
+    // Keep the mirrored Slint predicate consistent with the Rust helper.
+    debug_assert!(ui.get_player_native_composition_active());
+    ui.set_player_has_video_frame(true);
+    tracing::info!("first playable DirectComposition frame confirmed; revealing native video plane");
+    crate::db::shrink_memory_in_background();
+    i_slint_renderer_skia::purge_gpu_caches();
+    crate::process::log_memory_snapshot("first_playable_frame");
+    runtime_handle.spawn(async {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        crate::process::trim_memory_aggressive();
+        crate::process::log_memory_snapshot("after_first_frame_trim");
+    });
+}
+
+/// Attaches libmpv's borrowed `IDXGISwapChain1*` to the DirectComposition video
+/// visual, activates the cutout predicate, syncs the composition size and
+/// reveals the plane if playback is already ready.
+fn attach_native_swapchain(
+    ui: &MainWindow,
+    ptr: usize,
+    playback_state: &SharedPlaybackState,
+    controller: &PlaybackController,
+    force_reattach: bool,
+    runtime_handle: &tokio::runtime::Handle,
+) -> bool {
+    if ptr == 0 || !native_composition_mode_enabled() {
+        return false;
+    }
+    let already_attached =
+        NATIVE_COMPOSITION.with(|cell| cell.borrow().attached_ptr == Some(ptr));
+    if already_attached && !force_reattach {
+        return true;
+    }
+    if !i_slint_renderer_skia::is_direct_composition_active() {
+        NATIVE_COMPOSITION.with(|cell| cell.borrow_mut().pending_ptr = Some(ptr));
+        tracing::debug!("deferring video swap chain attach until a DirectComposition surface is active");
+        return false;
+    }
+    match i_slint_renderer_skia::set_video_swapchain(ptr) {
+        Ok(()) => {
+            NATIVE_COMPOSITION.with(|cell| {
+                let mut binding = cell.borrow_mut();
+                binding.attached_ptr = Some(ptr);
+                binding.pending_ptr = None;
+                binding.frame_revealed = false;
+            });
+            ui.set_player_native_composition_active(true);
+            apply_attached_composition_layout(ui, controller);
+            let snapshot = read_state(playback_state).clone();
+            reveal_native_frame_if_ready(ui, &snapshot, runtime_handle);
+            tracing::info!("attached MPV D3D11 composition swap chain to DirectComposition video visual");
+            true
+        }
+        Err(error) => {
+            if error.contains("no active DirectComposition surface") {
+                NATIVE_COMPOSITION.with(|cell| cell.borrow_mut().pending_ptr = Some(ptr));
+            } else {
+                tracing::warn!(%error, "could not attach MPV swap chain to DirectComposition video visual");
+                NATIVE_COMPOSITION.with(|cell| cell.borrow_mut().pending_ptr = None);
+            }
+            false
+        }
+    }
+}
+
+/// Strict COM-safe teardown: hide cutout -> detach + WaitForCommitCompletion
+/// -> park libmpv -> reclaim GPU/heap memory. Must run on the UI thread.
+fn teardown_native_composition(ui: &MainWindow, controller: &PlaybackController) {
+    execute_com_safe_teardown(
+        || {
+            ui.set_player_native_composition_active(false);
+            ui.set_player_has_video_frame(false);
+        },
+        || {
+            reset_native_composition_binding(true);
+            i_slint_renderer_skia::clear_video_swapchain();
+        },
+        || {
+            controller.park();
+        },
+        || {
+            i_slint_renderer_skia::purge_gpu_caches();
+            crate::process::trim_memory_aggressive();
+        },
+    );
+}
+
+/// Transient `display-swapchain` release (mpv destroyed/recreated its swap
+/// chain): hide the video plane, detach, but keep the engine running.
+fn clear_native_composition_surface(ui: &MainWindow) {
+    ui.set_player_native_composition_active(false);
+    ui.set_player_has_video_frame(false);
+    reset_native_composition_binding(true);
+    i_slint_renderer_skia::clear_video_swapchain();
+}
+
 /// Player-wide preferences that must survive both [`PlaybackController::park`]
 /// (the engine is torn down when the player closes) and an engine restart for
 /// the next video. They are recorded whenever the command passes through
@@ -75,6 +472,7 @@ struct PersistentPlaybackSettings {
     muted: Option<bool>,
     video_scale: Option<u8>,
     hdr_mode: Option<HdrMode>,
+    audiophile_audio: Option<AudiophileAudioConfig>,
     spatial_audio_mode: Option<SpatialAudioMode>,
     omniphony_settings: Option<OmniphonyAudioSettings>,
     video_shaders: Option<(u64, Vec<String>)>,
@@ -107,6 +505,9 @@ impl PersistentPlaybackSettings {
             PlaybackCommand::SetMuted(muted) => self.muted = Some(*muted),
             PlaybackCommand::SetVideoScale(mode) => self.video_scale = Some(*mode),
             PlaybackCommand::SetHdrMode(mode) => self.hdr_mode = Some(*mode),
+            PlaybackCommand::SetAudiophileAudio(config) => {
+                self.audiophile_audio = Some(config.clone());
+            }
             PlaybackCommand::SetSpatialAudioMode(mode) => self.spatial_audio_mode = Some(*mode),
             PlaybackCommand::ConfigureOmniphonyAudio(settings) => {
                 self.omniphony_settings = Some(settings.clone());
@@ -164,6 +565,9 @@ impl PersistentPlaybackSettings {
         if let Some(mode) = self.hdr_mode {
             commands.push(PlaybackCommand::SetHdrMode(mode));
         }
+        if let Some(config) = &self.audiophile_audio {
+            commands.push(PlaybackCommand::SetAudiophileAudio(config.clone()));
+        }
         if let Some(mode) = self.spatial_audio_mode {
             commands.push(PlaybackCommand::SetSpatialAudioMode(mode));
         }
@@ -184,6 +588,13 @@ struct LazyPlaybackState {
     renderer_ready: bool,
     /// Epoch of the starter thread currently creating libmpv, if any.
     start_in_flight_epoch: Option<u64>,
+    /// True while the previous runtime is being destroyed on `mpv-park`.
+    /// New engine starts wait for it so the old actor's final events (for
+    /// example `CompositionSwapChainChanged(None)`) always precede the next
+    /// engine's `display-swapchain` publication.
+    park_in_flight: bool,
+    /// Set when `request_start` pre-warms while a park is still finishing.
+    restart_requested: bool,
     /// Bumped by `park`/`Stop`/shutdown to cancel an in-flight start.
     epoch: u64,
     omniphony_decoder_available: bool,
@@ -198,9 +609,13 @@ impl LazyPlaybackState {
 }
 
 struct LazyPlayback {
-    config: PlayerConfig,
+    config: Mutex<PlayerConfig>,
     event_sink: EngineEventSink,
     ready_wake: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// `true` when libmpv outputs zero-copy D3D11 composition frames through
+    /// `display-swapchain` instead of a Slint-hosted OpenGL render context.
+    /// Such engines never wait for `set_renderer_ready(true)`.
+    composition_mode: bool,
     state: Mutex<LazyPlaybackState>,
 }
 
@@ -244,16 +659,28 @@ impl LazyPlayback {
     }
 
     fn spawn_start_inner(self: &Arc<Self>, state: &mut LazyPlaybackState, force: bool) {
-        if state.runtime.is_some()
-            || state.start_in_flight_epoch.is_some()
-            || (!force && !state.has_starting_command())
+        if state.runtime.is_some() || state.start_in_flight_epoch.is_some() || state.park_in_flight
         {
+            if force && state.park_in_flight {
+                // Prewarm arrived while the previous actor is still shutting
+                // down: `finish_park` starts the fresh engine once the old one
+                // has emitted its final events.
+                state.restart_requested = true;
+            }
+            return;
+        }
+        if !force && !state.has_starting_command() {
             return;
         }
         let epoch = state.epoch;
         state.start_in_flight_epoch = Some(epoch);
+        let hardware_decoding = self
+            .config
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .hardware_decoding;
         tracing::info!(
-            hardware_decoding = self.config.hardware_decoding,
+            hardware_decoding,
             prewarm = force,
             "starting libmpv playback engine on demand"
         );
@@ -278,7 +705,12 @@ impl LazyPlayback {
     fn finish_start(self: Arc<Self>, epoch: u64) {
         let sink = self.event_sink.clone();
         let started_at = Instant::now();
-        let result = PlaybackRuntime::start(self.config.clone(), move |event| sink(event));
+        let startup_config = self
+            .config
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let result = PlaybackRuntime::start(startup_config, move |event| sink(event));
         match result {
             Ok(runtime) => {
                 let mut state = self.lock_state();
@@ -350,28 +782,56 @@ impl LazyPlayback {
         let mut state = self.lock_state();
         Self::spawn_start(self, &mut state);
     }
+
+    /// Completes an asynchronous park: the old runtime and its actor are fully
+    /// gone, so any queued load or prewarm can now start a fresh engine.
+    fn finish_park(engine: &Arc<Self>) {
+        let mut state = engine.lock_state();
+        state.park_in_flight = false;
+        let should_restart = state.restart_requested || state.has_starting_command();
+        state.restart_requested = false;
+        if should_restart {
+            Self::spawn_start(engine, &mut state);
+        }
+    }
 }
 
 impl PlaybackController {
     fn lazy(config: PlayerConfig, event_sink: impl Fn(PlaybackEvent) + Send + Sync + 'static) -> Self {
+        let composition_mode = video_output_is_composition(config.video_output);
         Self {
             engine: Arc::new(LazyPlayback {
-                config,
+                config: Mutex::new(config),
                 event_sink: Arc::new(event_sink),
                 ready_wake: Mutex::new(None),
+                composition_mode,
                 state: Mutex::new(LazyPlaybackState {
                     runtime: None,
                     controller: None,
                     render_source: None,
                     pending: Vec::new(),
                     settings: PersistentPlaybackSettings::default(),
-                    renderer_ready: false,
+                    // Direct3D11 composition needs no GUI-owned render context,
+                    // so the very first `Load` can start immediately (shorter
+                    // click-to-first-frame than the OpenGL handshake).
+                    renderer_ready: composition_mode,
                     start_in_flight_epoch: None,
+                    park_in_flight: false,
+                    restart_requested: false,
                     epoch: 0,
                     omniphony_decoder_available: false,
                 }),
             }),
         }
+    }
+
+    pub fn update_startup_config(&self, mutate: impl FnOnce(&mut PlayerConfig)) {
+        let mut config = self
+            .engine
+            .config
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        mutate(&mut config);
     }
 
     pub fn send(&self, command: PlaybackCommand) -> Result<(), playback_mpv::MpvError> {
@@ -408,9 +868,11 @@ impl PlaybackController {
         }
         match command {
             PlaybackCommand::Shutdown | PlaybackCommand::Stop => {
-                // Cancel any queued work and an in-flight cold start.
+                // Cancel any queued work, a prewarm during park, and an
+                // in-flight cold start.
                 state.epoch = state.epoch.wrapping_add(1);
                 state.pending.clear();
+                state.restart_requested = false;
                 Ok(())
             }
             // Persistent preferences are carried by `state.settings` and
@@ -441,6 +903,9 @@ impl PlaybackController {
     /// Called by the GUI render thread once its MPV render context exists
     /// (or has been torn down). Flushes commands that were held while waiting.
     pub fn set_renderer_ready(&self, ready: bool) {
+        // Direct3D11 composition never depends on a GUI render context: the
+        // swap chain is owned by libmpv and attached to DirectComposition.
+        let ready = ready || self.engine.composition_mode;
         let mut state = self.engine.lock_state();
         if state.renderer_ready == ready {
             return;
@@ -465,6 +930,13 @@ impl PlaybackController {
     /// blocks the caller (used by the GUI render thread).
     pub fn render_source_if_ready(&self) -> Option<RenderSource> {
         self.engine.lock_state().render_source.clone()
+    }
+
+    /// `true` while a live libmpv runtime is installed in the lazy controller.
+    /// Used to reject `display-swapchain` pointers published by a cancelled
+    /// in-flight engine start whose runtime is already being torn down.
+    pub(crate) fn has_runtime(&self) -> bool {
+        self.engine.lock_state().runtime.is_some()
     }
 
     /// Requests an asynchronous engine start when the player becomes visible
@@ -493,10 +965,15 @@ impl PlaybackController {
         let runtime = {
             let mut state = self.engine.lock_state();
             state.epoch = state.epoch.wrapping_add(1);
-            state.renderer_ready = false;
+            state.renderer_ready = self.engine.composition_mode;
             state.controller = None;
             state.render_source = None;
             state.pending.clear();
+            let has_runtime = state.runtime.is_some();
+            state.park_in_flight |= has_runtime;
+            if has_runtime {
+                state.restart_requested = false;
+            }
             state.runtime.take()
         };
         if let Some(runtime) = runtime {
@@ -505,6 +982,7 @@ impl PlaybackController {
             // still shut it down synchronously instead of leaking it.
             let slot = Arc::new(Mutex::new(Some(runtime)));
             let thread_slot = slot.clone();
+            let engine = Arc::clone(&self.engine);
             let spawned = std::thread::Builder::new()
                 .name("mpv-park".to_owned())
                 .spawn(move || {
@@ -521,7 +999,11 @@ impl PlaybackController {
                     // libmpv and the D3D11 decode driver leave large shared
                     // pages in the working set after closing the player;
                     // return them to the OS now that the engine is gone.
-                    crate::process::trim_working_set();
+                    crate::process::trim_memory_aggressive();
+                    crate::process::log_memory_snapshot("player_parked");
+                    // The old actor has emitted all final events; a queued
+                    // reopen/prewarm may now start the next engine safely.
+                    LazyPlayback::finish_park(&engine);
                 });
             if let Err(error) = spawned {
                 tracing::warn!(%error, "could not spawn the mpv-park thread; stopping inline");
@@ -534,6 +1016,7 @@ impl PlaybackController {
                 {
                     tracing::warn!(%error, "libmpv playback engine did not shut down cleanly");
                 }
+                LazyPlayback::finish_park(&self.engine);
             }
         }
     }
@@ -542,7 +1025,7 @@ impl PlaybackController {
         let runtime = {
             let mut state = self.engine.lock_state();
             state.epoch = state.epoch.wrapping_add(1);
-            state.renderer_ready = false;
+            state.renderer_ready = self.engine.composition_mode;
             state.controller = None;
             state.render_source = None;
             state.pending.clear();
@@ -567,6 +1050,9 @@ mod lazy_playback_tests {
                 spatial_audio_sofa_path: None,
                 omniphony_config_path: None,
                 ytdl_path: None,
+                video_quality: VideoQualityPreset::default(),
+                audio: AudiophileAudioConfig::default(),
+                video_output: VideoOutputMode::OpenGlRenderApi,
             },
             |_| {},
         )
@@ -592,6 +1078,7 @@ mod lazy_playback_tests {
                 paths: vec!["~~/shaders/FSR.glsl".to_owned()],
             },
             PlaybackCommand::ConfigureOmniphonyAudio(OmniphonyAudioSettings::default()),
+            PlaybackCommand::SetAudiophileAudio(AudiophileAudioConfig::default()),
             PlaybackCommand::SetSpatialAudioMode(SpatialAudioMode::BinauralHrtf),
         ] {
             controller.send(command).expect("preference is recorded");
@@ -619,6 +1106,7 @@ mod lazy_playback_tests {
         assert!(labels.contains(&"SetMuted".to_owned()));
         assert!(labels.contains(&"SetVideoScale".to_owned()));
         assert!(labels.contains(&"SetHdrMode".to_owned()));
+        assert!(labels.contains(&"SetAudiophileAudio".to_owned()));
         assert!(labels.contains(&"SetSpatialAudioMode".to_owned()));
         assert!(labels.contains(&"ConfigureVideoShaders".to_owned()));
         assert!(labels.contains(&"ConfigureOmniphonyAudio".to_owned()));
@@ -904,6 +1392,15 @@ impl PlaybackEventInbox {
 struct PlayerUiProjectionCache {
     previous: Option<Arc<PlaybackState>>,
     subtitle_catalog_len: usize,
+    /// HUD-only visual projection gate (zero-FPS idle HUD optimization).
+    hud_gate: HudProjectionGate,
+}
+
+/// Set from the UI callback when the player controls become visible again; the
+/// projection consumes it to force-refresh the frozen HUD values immediately.
+#[derive(Default)]
+struct HudProjectionControl {
+    flush_requested: AtomicBool,
 }
 
 #[derive(Default)]
@@ -911,6 +1408,7 @@ struct UiStateScheduler {
     pending: AtomicBool,
     generation: AtomicU64,
     projection: Mutex<PlayerUiProjectionCache>,
+    hud: HudProjectionControl,
 }
 
 impl UiStateScheduler {
@@ -921,6 +1419,10 @@ impl UiStateScheduler {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         projection.previous = None;
         projection.subtitle_catalog_len = 0;
+        projection.hud_gate.reset();
+        self.hud
+            .flush_requested
+            .store(false, Ordering::Release);
     }
 }
 
@@ -1865,9 +2367,6 @@ impl NativePlayback {
         prepared_files: PreparedPlaybackFiles,
         local_server: crate::stream_server_host::LocalServerHost,
     ) -> anyhow::Result<Self> {
-        // Spawn the idle GPU pre-warm worker now, while no libmpv DLL is
-        // loading; the UI thread then only ever queues warming requests.
-        crate::gpu_prewarm::init_worker();
         let state = Arc::new(RwLock::new(Arc::new(PlaybackState::default())));
         let session = Arc::new(Mutex::new(SessionState::default()));
         let statistics_poll = Arc::new(Mutex::new(None));
@@ -1941,8 +2440,16 @@ impl NativePlayback {
         let omniphony_config_path = config_dir.join("omniphony").join("config.yaml");
         let event_inbox = Arc::new(PlaybackEventInbox::default());
         let runtime_event_inbox = event_inbox.clone();
+        let video_quality =
+            playback_mpv::video_quality::preset_from_config(app_config.video_quality_preset);
+        let initial_audio_config = AudiophileAudioConfig::new(
+            AudioProfile::from_id(&app_config.audio_profile).unwrap_or_default(),
+        )
+        .with_wasapi_exclusive(app_config.wasapi_exclusive)
+        .with_bitstream_passthrough(app_config.bitstream_passthrough);
         // No libmpv instance is created here: the engine starts on the first
         // real playback command and is parked again when the player closes.
+        let native_composition = native_composition_mode_enabled();
         let controller = PlaybackController::lazy(
             PlayerConfig {
                 config_dir: Some(config_dir),
@@ -1950,6 +2457,9 @@ impl NativePlayback {
                 spatial_audio_sofa_path,
                 omniphony_config_path: Some(omniphony_config_path),
                 ytdl_path: resolve_ytdl_path(),
+                video_quality,
+                audio: initial_audio_config,
+                video_output: initial_video_output(ui),
             },
             move |event| {
                 runtime_event_inbox.push(event);
@@ -1978,7 +2488,16 @@ impl NativePlayback {
         let shader_ui = ui.as_weak();
         let initial_shader_update = {
             let mut coordinator = lock_shader_coordinator(&shader_coordinator);
-            coordinator.initial_update()
+            if native_composition {
+                // vo=gpu-next on D3D11 compiles all GLSL user shaders natively
+                // (FSR 1.0 EASU+RCAS, CAS 1.2, ChromaSharpen, Anime4K), so the
+                // capability is known up front and the very first engine start
+                // already receives the configured shader list.
+                coordinator
+                    .set_context_capability(crate::shaders::ShaderContextCapability::Supported)
+            } else {
+                coordinator.initial_update()
+            }
         };
         dispatch_shader_update(&controller, &shader_ui, initial_shader_update);
 
@@ -2017,13 +2536,22 @@ impl NativePlayback {
                 }
             });
         }));
-        install_renderer(
-            ui,
-            controller.clone(),
-            state.clone(),
-            session.clone(),
-            shader_coordinator.clone(),
-        )?;
+        if native_composition {
+            install_native_composition_renderer(
+                ui,
+                controller.clone(),
+                state.clone(),
+                runtime_handle.clone(),
+            )?;
+        } else {
+            install_renderer(
+                ui,
+                controller.clone(),
+                state.clone(),
+                session.clone(),
+                shader_coordinator.clone(),
+            )?;
+        }
 
         let event_state = state.clone();
         let event_session = session.clone();
@@ -2128,6 +2656,22 @@ impl NativePlaybackBridge {
         );
     }
 
+    pub fn set_audiophile_audio(&self, config: AudiophileAudioConfig) {
+        self.controller.update_startup_config(|startup| {
+            startup.audio = config.clone();
+        });
+        log_command(
+            self.controller
+                .send(PlaybackCommand::SetAudiophileAudio(config)),
+        );
+    }
+
+    pub fn set_video_quality_preset(&self, preset: VideoQualityPreset) {
+        self.controller.update_startup_config(|startup| {
+            startup.video_quality = preset;
+        });
+    }
+
     pub fn configure_omniphony_audio(&self, settings: OmniphonyAudioSettings) {
         log_command(
             self.controller
@@ -2139,13 +2683,18 @@ impl NativePlaybackBridge {
         log_command(self.controller.send(PlaybackCommand::RecenterOmniphonyHead));
     }
 
-    pub fn stop_for_profile_switch(&self) {
+    pub fn stop_for_profile_switch(&self, ui: &MainWindow) {
         self.cancel_statistics_poll();
         self.cancel_background_tasks();
         {
             let mut session = lock_session(&self.session);
             cancel_sleep_timer(&mut session);
             *session = SessionState::default();
+        }
+        // Strict COM-safe ordering: opaque UI -> detach swap chain (blocks on
+        // DWM commit completion) -> park libmpv, all before anything else.
+        if native_composition_mode_enabled() {
+            teardown_native_composition(ui, &self.controller);
         }
         log_command(self.controller.send(PlaybackCommand::Stop));
         self.thumbnails.leave();
@@ -2226,6 +2775,7 @@ impl NativePlaybackBridge {
         ui.set_player_error("".into());
         ui.set_player_video_frame(slint::Image::default());
         ui.set_player_has_video_frame(false);
+        NATIVE_COMPOSITION.with(|cell| cell.borrow_mut().frame_revealed = false);
         ui.set_player_ab_loop_a(-1.0);
         ui.set_player_ab_loop_b(-1.0);
         log_command(
@@ -2618,6 +3168,7 @@ impl NativePlaybackBridge {
                     ui.set_player_error("".into());
                     ui.set_player_video_frame(slint::Image::default());
                     ui.set_player_has_video_frame(false);
+                    NATIVE_COMPOSITION.with(|cell| cell.borrow_mut().frame_revealed = false);
                     ui.set_player_loading(true);
                     ui.set_player_buffering(false);
                     ui.set_player_buffering_percent(0.0);
@@ -2681,6 +3232,30 @@ impl NativePlaybackBridge {
             move || {
                 if let Some(ui) = weak_ui.upgrade() {
                     reset_autohide_timer(&ui, &bridge.autohide_task, &bridge.runtime_handle);
+                }
+            }
+        });
+
+        // Controls just became visible again: flush the HUD-only Slint
+        // properties immediately (synchronously when no projection is running)
+        // so the seek bar and timestamps are live on the very first frame.
+        ui.on_player_hud_revealed({
+            let weak_ui = ui.as_weak();
+            let state = self.state.clone();
+            let session = self.session.clone();
+            let scheduler = self.ui_state_scheduler.clone();
+            let autohide_task = self.autohide_task.clone();
+            let runtime_handle = self.runtime_handle.clone();
+            move || {
+                if let Some(ui) = weak_ui.upgrade() {
+                    flush_player_ui_state_on_hud_reveal(
+                        &ui,
+                        &state,
+                        &session,
+                        &scheduler,
+                        &autohide_task,
+                        &runtime_handle,
+                    );
                 }
             }
         });
@@ -3210,6 +3785,7 @@ impl NativePlaybackBridge {
                     ui.set_player_error("".into());
                     ui.set_player_loading(true);
                     ui.set_player_status_message("Retrying the same source…".into());
+                    NATIVE_COMPOSITION.with(|cell| cell.borrow_mut().frame_revealed = false);
                 }
                 log_command(controller.send(PlaybackCommand::Load { url, start_at }));
             }
@@ -3319,7 +3895,7 @@ impl NativePlaybackBridge {
                     return;
                 };
                 if let Err(error) = crate::network_tools::open_safe_http_url(&url) {
-                    tracing::warn!(%error, %url, "blocked or failed to open stream in an external player");
+                    tracing::warn!(%error, "blocked or failed to open stream in an external player");
                 }
             }
         });
@@ -3367,7 +3943,7 @@ impl NativePlaybackBridge {
                     return;
                 };
                 if let Err(error) = crate::network_tools::open_safe_http_url(&url) {
-                    tracing::warn!(%error, %url, "blocked or failed to open video download URL");
+                    tracing::warn!(%error, "blocked or failed to open video download URL");
                 }
             }
         });
@@ -3600,6 +4176,11 @@ impl NativePlaybackBridge {
                     return;
                 }
 
+                if native_composition_mode_enabled()
+                    && let Some(ui) = weak.upgrade()
+                {
+                    teardown_native_composition(&ui, &controller);
+                }
                 unload_player(
                     &controller,
                     &core,
@@ -3718,6 +4299,11 @@ impl NativePlaybackBridge {
                 }
 
                 // Fallback: If no saved stream or play_next returned false, switch to Details for this episode
+                if native_composition_mode_enabled()
+                    && let Some(ui) = weak.upgrade()
+                {
+                    teardown_native_composition(&ui, &controller);
+                }
                 unload_player(
                     &controller,
                     &core,
@@ -3804,6 +4390,11 @@ impl NativePlaybackBridge {
                     return;
                 }
 
+                if native_composition_mode_enabled()
+                    && let Some(ui) = weak.upgrade()
+                {
+                    teardown_native_composition(&ui, &controller);
+                }
                 unload_player(
                     &controller,
                     &core,
@@ -3892,6 +4483,14 @@ impl NativePlaybackBridge {
                 }
                 if let Some(handle) = lock_autohide_task(&autohide_task).take() {
                     handle.abort();
+                }
+                // Strict COM-safe order: opaque UI -> detach swap chain
+                // (WaitForCommitCompletion) -> park libmpv -> reclaim memory,
+                // all before unload_player() sends its Stop/unload work.
+                if native_composition_mode_enabled()
+                    && let Some(ui) = weak.upgrade()
+                {
+                    teardown_native_composition(&ui, &controller);
                 }
                 unload_player(
                     &controller,
@@ -4005,6 +4604,20 @@ impl NativePlaybackBridge {
                     let fs = !ui.window().is_fullscreen();
                     ui.window().set_fullscreen(fs);
                     ui.set_is_fullscreen(fs);
+                    if fs {
+                        // Fullscreen playback hides every browsing surface: drop
+                        // cached UI bitmaps/HTTP bodies, shrink the DB page cache,
+                        // and return unreferenced pages once the shell settles.
+                        crate::image_cache::clear_memory_caches();
+                        core_env::clear_hot_cache();
+                        crate::db::shrink_memory_in_background();
+                        crate::process::log_memory_snapshot("fullscreen_enter");
+                        tokio::spawn(async {
+                            tokio::time::sleep(Duration::from_millis(750)).await;
+                            crate::process::trim_memory_aggressive();
+                            crate::process::log_memory_snapshot("fullscreen_settled");
+                        });
+                    }
                 }
             }
         });
@@ -4079,18 +4692,13 @@ impl NativePlaybackBridge {
         self.thumbnails.set_enabled(enabled, current_source);
     }
 
-    /// Pre-warm D3D11 and libmpv in parallel the instant the user clicks a stream,
-    /// overlapping engine initialization with Debrid/URL resolution.
+    /// Pre-warm libmpv on a background thread the instant the user clicks a
+    /// stream, overlapping engine initialization with Debrid/URL resolution.
     pub fn prewarm_for_playback(&self, ui: &MainWindow) {
-        let redraw_weak = ui.as_weak();
-        crate::gpu_prewarm::spawn(move || {
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(ui) = redraw_weak.upgrade() && ui.get_show_player() {
-                    ui.window().request_redraw();
-                }
-            });
-        });
         self.controller.request_start();
+        if ui.get_show_player() {
+            ui.window().request_redraw();
+        }
     }
 
     /// Preserve same-media playback state across an explicit in-player source
@@ -4584,6 +5192,64 @@ fn handle_event(
                     }
                 }
             });
+        }
+        PlaybackEvent::CompositionSwapChainChanged(swapchain) => {
+            // Marshal to the Slint UI thread: DirectComposition visuals and
+            // Slint properties are thread-affine.
+            let ui_weak = ui.clone();
+            let controller = controller.get().cloned();
+            let playback_state = state_slot.clone();
+            let runtime_handle = runtime_handle.clone();
+            match swapchain {
+                Some(ptr) => {
+                    let _ = slint::invoke_from_event_loop(move || {
+                        let Some(ui) = ui_weak.upgrade() else {
+                            return;
+                        };
+                        let Some(controller) = controller else {
+                            return;
+                        };
+                        let visible = ui.get_show_player();
+                        if !visible && !controller.has_runtime() {
+                            // A cancelled in-flight engine start can publish the
+                            // swap chain of a runtime that is already being
+                            // destroyed; never stash that stale COM pointer for
+                            // a later attach.
+                            tracing::debug!(
+                                "ignored composition swap chain from a cancelled engine start"
+                            );
+                            return;
+                        }
+                        NATIVE_COMPOSITION.with(|cell| {
+                            cell.borrow_mut().last_published_ptr = Some(ptr);
+                        });
+                        if visible {
+                            attach_native_swapchain(
+                                &ui,
+                                ptr,
+                                &playback_state,
+                                &controller,
+                                false,
+                                &runtime_handle,
+                            );
+                        } else {
+                            tracing::debug!(
+                                "stashed MPV composition swap chain while the player is hidden"
+                            );
+                        }
+                    });
+                }
+                None => {
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = ui_weak.upgrade() {
+                            clear_native_composition_surface(&ui);
+                        } else {
+                            reset_native_composition_binding(true);
+                            i_slint_renderer_skia::clear_video_swapchain();
+                        }
+                    });
+                }
+            }
         }
         PlaybackEvent::ClientMessage(args) => {
             tracing::debug!(argument_count = args.len(), "MPV client message received");
@@ -5372,6 +6038,7 @@ fn enqueue_ui_state(
                 &mut projection,
                 &autohide_task,
                 &runtime_handle,
+                &scheduler.hud,
             );
         }
         scheduler.pending.store(false, Ordering::Release);
@@ -5392,6 +6059,214 @@ fn enqueue_ui_state(
     }
 }
 
+/// Sink for the visual-only HUD values that change on every playback tick.
+/// Abstracted so the zero-FPS idle-HUD gate can be unit-tested without a
+/// window while production writes straight into the Slint component.
+trait HudVisualSink {
+    fn set_progress(&mut self, progress: f32);
+    fn set_elapsed(&mut self, text: &str);
+    fn set_total(&mut self, text: &str);
+    fn set_duration_seconds(&mut self, seconds: f32);
+    fn set_buffered_percent(&mut self, percent: f32);
+    fn set_buffering_percent(&mut self, percent: f32);
+}
+
+struct SlintHudSink<'a>(&'a MainWindow);
+
+impl HudVisualSink for SlintHudSink<'_> {
+    fn set_progress(&mut self, progress: f32) {
+        self.0.set_player_progress(progress);
+    }
+    fn set_elapsed(&mut self, text: &str) {
+        self.0.set_player_elapsed_time_str(text.into());
+    }
+    fn set_total(&mut self, text: &str) {
+        self.0.set_player_total_time_str(text.into());
+    }
+    fn set_duration_seconds(&mut self, seconds: f32) {
+        self.0.set_player_duration_seconds(seconds);
+    }
+    fn set_buffered_percent(&mut self, percent: f32) {
+        self.0.set_player_buffered_percent(percent);
+    }
+    fn set_buffering_percent(&mut self, percent: f32) {
+        self.0.set_player_buffering_percent(percent);
+    }
+}
+
+/// Idle-watching condition under which every HUD-only Slint property write is
+/// skipped: the player is visible, a real video frame is being presented, no
+/// buffering is active and the controls are auto-hidden. Slint then receives
+/// zero property invalidations (0.00 FPS UI repaints) so DWM can keep the
+/// video plane on a hardware MPO while audio/video continue through mpv.
+fn hud_visuals_suppressed(
+    show_player: bool,
+    controls_visible: bool,
+    buffering: bool,
+    has_video_frame: bool,
+) -> bool {
+    show_player && !controls_visible && !buffering && has_video_frame
+}
+
+/// Gate around the HUD visual projection: remembers whether the last tick was
+/// suppressed so revealing the controls force-refreshes every HUD field in one
+/// shot instead of waiting for the next increment diff.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct HudProjectionGate {
+    suppressed: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct HudProjectionInput<'a> {
+    previous: Option<&'a PlaybackState>,
+    state: &'a PlaybackState,
+    effective_time: f64,
+    hide_idle_hud: bool,
+    flush_requested: bool,
+    next_popup_window_secs: Option<f64>,
+}
+
+impl HudProjectionGate {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Projects HUD visuals into `sink` and returns how many property writes
+    /// occurred. `flush_requested` forces a full refresh (controls revealed).
+    fn project(&mut self, sink: &mut dyn HudVisualSink, input: HudProjectionInput<'_>) -> usize {
+        let HudProjectionInput {
+            previous,
+            state,
+            effective_time,
+            hide_idle_hud,
+            flush_requested,
+            next_popup_window_secs,
+        } = input;
+        if hide_idle_hud && !flush_requested {
+            let was_suppressed = self.suppressed;
+            self.suppressed = true;
+            // "Up Next" popup: player.slint opens it from `changed progress`
+            // when the remaining time enters the popup window. Flush progress
+            // exactly once on that crossing so the popup still appears while
+            // the rest of the HUD stays frozen.
+            if let Some(window_secs) = next_popup_window_secs
+                && window_secs > 0.0
+                && state.duration > 0.0
+                && was_suppressed
+            {
+                let remaining = state.duration - state.time;
+                let previous_remaining = previous.map(|p| p.duration - p.time);
+                let crossed = previous_remaining.is_none_or(|prev| prev > window_secs);
+                if remaining <= window_secs && crossed {
+                    let progress = (effective_time / state.duration).clamp(0.0, 1.0) as f32;
+                    sink.set_progress(progress);
+                    return 1;
+                }
+            }
+            return 0;
+        }
+        let force = self.suppressed || flush_requested;
+        self.suppressed = false;
+        write_hud_visuals(sink, previous, state, effective_time, force)
+    }
+}
+
+fn write_hud_visuals(
+    sink: &mut dyn HudVisualSink,
+    previous: Option<&PlaybackState>,
+    state: &PlaybackState,
+    effective_time: f64,
+    force: bool,
+) -> usize {
+    let mut writes = 0usize;
+    let duration = state.duration;
+    let progress = if duration > 0.0 {
+        (effective_time / duration).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    };
+    let previous_progress = previous.map(|p| {
+        if p.duration > 0.0 {
+            (p.time / p.duration).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        }
+    });
+    if force || previous_progress != Some(progress) {
+        sink.set_progress(progress);
+        writes += 1;
+    }
+    let elapsed_second = effective_time.round().max(0.0) as u64;
+    if force || previous.is_none_or(|p| p.time.round().max(0.0) as u64 != elapsed_second) {
+        sink.set_elapsed(&format_time(effective_time));
+        writes += 1;
+    }
+    let duration_second = duration.round().max(0.0) as u64;
+    if force || previous.is_none_or(|p| p.duration.round().max(0.0) as u64 != duration_second) {
+        sink.set_total(&format_time(duration));
+        sink.set_duration_seconds(duration.max(0.0) as f32);
+        writes += 1;
+    }
+    let buffered_percent = if duration > 0.0 {
+        ((state.buffered_until / duration) * 100.0).clamp(0.0, 100.0) as f32
+    } else {
+        0.0
+    };
+    let previous_buffered_percent = previous.map(|p| {
+        if p.duration > 0.0 {
+            ((p.buffered_until / p.duration) * 100.0).clamp(0.0, 100.0) as f32
+        } else {
+            0.0
+        }
+    });
+    if force || previous_buffered_percent != Some(buffered_percent) {
+        sink.set_buffered_percent(buffered_percent);
+        writes += 1;
+    }
+    let buffering_percent = state.cache_buffering_percent as f32;
+    if force || previous.is_none_or(|p| (p.cache_buffering_percent as f32) != buffering_percent) {
+        sink.set_buffering_percent(buffering_percent);
+        writes += 1;
+    }
+    writes
+}
+
+/// Synchronously re-projects the playback state when the player controls are
+/// revealed so the seek bar/timestamps are current on the exact HUD frame.
+fn flush_player_ui_state_on_hud_reveal(
+    ui: &MainWindow,
+    state: &SharedPlaybackState,
+    session: &Arc<Mutex<SessionState>>,
+    scheduler: &Arc<UiStateScheduler>,
+    autohide_task: &Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    runtime_handle: &tokio::runtime::Handle,
+) {
+    scheduler
+        .hud
+        .flush_requested
+        .store(true, Ordering::Release);
+    let mut projection = match scheduler.projection.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::WouldBlock) => {
+            // A projection is already running on this thread (controls were
+            // revealed synchronously inside apply_state_to_ui); its tail
+            // consumes the flush request and re-projects the HUD.
+            return;
+        }
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+    };
+    let snapshot = read_state(state).clone();
+    apply_state_to_ui(
+        ui,
+        snapshot,
+        session,
+        &mut projection,
+        autohide_task,
+        runtime_handle,
+        &scheduler.hud,
+    );
+}
+
 fn apply_state_to_ui(
     ui: &MainWindow,
     state: Arc<PlaybackState>,
@@ -5399,23 +6274,32 @@ fn apply_state_to_ui(
     projection: &mut PlayerUiProjectionCache,
     autohide_task: &Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     runtime_handle: &tokio::runtime::Handle,
+    hud: &HudProjectionControl,
 ) {
-    let previous = projection.previous.as_deref();
+    // Clone the previous snapshot so `projection` can be mutated while the
+    // previous state is still inspected (cheap Arc refcount increment).
+    let previous_snapshot = projection.previous.clone();
+    let previous = previous_snapshot.as_deref();
     let was_paused = previous
         .map(|previous| previous.paused)
         .unwrap_or_else(|| ui.get_player_paused());
     let is_paused = state.paused;
+
+    // DirectComposition: hide the native plane while a new file is loading,
+    // and reveal it only once the swap chain is attached + playback restarted.
+    if native_composition_mode_enabled() {
+        if state.loading && !state.loaded {
+            reset_native_frame_reveal(ui);
+        } else {
+            reveal_native_frame_if_ready(ui, &state, runtime_handle);
+        }
+    }
 
     if previous.is_none_or(|previous| previous.loading != state.loading) {
         ui.set_player_loading(state.loading);
     }
     if previous.is_none_or(|previous| previous.buffering != state.buffering) {
         ui.set_player_buffering(state.buffering);
-    }
-    if previous
-        .is_none_or(|previous| previous.cache_buffering_percent != state.cache_buffering_percent)
-    {
-        ui.set_player_buffering_percent(state.cache_buffering_percent as f32);
     }
     if previous.is_none_or(|previous| previous.paused != is_paused) {
         ui.set_player_paused(is_paused);
@@ -5448,32 +6332,37 @@ fn apply_state_to_ui(
         }
     };
 
-    let progress = if state.duration > 0.0 {
-        (effective_time / state.duration).clamp(0.0, 1.0) as f32
+    // Zero-FPS idle HUD: when the controls are auto-hidden over a playing
+    // video, skip every HUD-only property write so Slint schedules no D3D12
+    // repaints at all; the seek bar/timestamps are force-flushed the instant
+    // the controls become visible again.
+    let hide_idle_hud = hud_visuals_suppressed(
+        ui.get_show_player(),
+        ui.get_player_controls_visible(),
+        state.buffering,
+        ui.get_player_has_video_frame(),
+    );
+    let flush_hud = hud.flush_requested.swap(false, Ordering::AcqRel);
+    let next_popup_window_secs = if ui.get_player_has_next_episode() {
+        ui.get_settings_next_video_popup_duration()
+            .to_string()
+            .parse::<f64>()
+            .ok()
+            .filter(|secs| secs.is_finite() && *secs > 0.0)
     } else {
-        0.0
+        None
     };
-    let previous_progress = previous.map(|previous| {
-        if previous.duration > 0.0 {
-            (previous.time / previous.duration).clamp(0.0, 1.0) as f32
-        } else {
-            0.0
-        }
-    });
-    if previous_progress != Some(progress) {
-        ui.set_player_progress(progress);
-    }
-
-    let elapsed_second = effective_time.round().max(0.0) as u64;
-    if previous.is_none_or(|previous| previous.time.round().max(0.0) as u64 != elapsed_second) {
-        ui.set_player_elapsed_time_str(format_time(effective_time).into());
-    }
-    let duration_second = state.duration.round().max(0.0) as u64;
-    if previous.is_none_or(|previous| previous.duration.round().max(0.0) as u64 != duration_second)
-    {
-        ui.set_player_total_time_str(format_time(state.duration).into());
-        ui.set_player_duration_seconds(state.duration.max(0.0) as f32);
-    }
+    let _ = projection.hud_gate.project(
+        &mut SlintHudSink(ui),
+        HudProjectionInput {
+            previous,
+            state: &state,
+            effective_time,
+            hide_idle_hud,
+            flush_requested: flush_hud,
+            next_popup_window_secs,
+        },
+    );
 
     let audio_tracks_changed =
         previous.is_none_or(|previous| previous.audio_tracks != state.audio_tracks);
@@ -5665,26 +6554,182 @@ fn apply_state_to_ui(
         ui.set_player_hwdec(state.hardware_decoder.as_deref().unwrap_or_default().into());
     }
 
-    let buffered_percent = if state.duration > 0.0 {
-        ((state.buffered_until / state.duration) * 100.0).clamp(0.0, 100.0) as f32
-    } else {
-        0.0
-    };
-    let previous_buffered_percent = previous.map(|previous| {
-        if previous.duration > 0.0 {
-            ((previous.buffered_until / previous.duration) * 100.0).clamp(0.0, 100.0) as f32
-        } else {
-            0.0
-        }
-    });
-    if previous_buffered_percent != Some(buffered_percent) {
-        ui.set_player_buffered_percent(buffered_percent);
-    }
-
     if was_paused && !is_paused {
         reset_autohide_timer(ui, autohide_task, runtime_handle);
     }
+    // If the controls became visible synchronously while this projection was
+    // running (re-entrant hud-revealed callback could not take the lock), the
+    // outer projection consumes the pending flush and force-refreshes the HUD
+    // right now so the visible frame is already up to date.
+    if hud.flush_requested.swap(false, Ordering::AcqRel) {
+        let now_hidden = hud_visuals_suppressed(
+            ui.get_show_player(),
+            ui.get_player_controls_visible(),
+            state.buffering,
+            ui.get_player_has_video_frame(),
+        );
+        if !now_hidden {
+            let _ = projection.hud_gate.project(
+                &mut SlintHudSink(ui),
+                HudProjectionInput {
+                    previous,
+                    state: &state,
+                    effective_time,
+                    hide_idle_hud: false,
+                    flush_requested: true,
+                    next_popup_window_secs,
+                },
+            );
+        }
+    }
     projection.previous = Some(state);
+}
+
+/// Installs the DirectComposition playback bridge used by the Windows
+/// D3D12/DirectComposition renderer. No OpenGL render context or double-buffered
+/// RGBA8 textures are created: libmpv outputs zero-copy D3D11 composition
+/// frames through `display-swapchain`, which are attached to the bottom video
+/// visual of the D3D12 surface while this Slint UI renders on the top visual.
+fn install_native_composition_renderer(
+    ui: &MainWindow,
+    engine: PlaybackController,
+    playback_state: SharedPlaybackState,
+    runtime_handle: tokio::runtime::Handle,
+) -> anyhow::Result<()> {
+    tracing::info!(
+        backend = "winit",
+        renderer = "skia-d3d12-dcomp",
+        video_output = "d3d11-composition",
+        "installing DirectComposition playback bridge (zero-copy D3D11)"
+    );
+
+    // Resize / fullscreen: keep mpv's composition swap chain and the
+    // DirectComposition video viewport in physical-pixel lockstep with the
+    // window. 0x0 minimized sizes are ignored.
+    {
+        let resize_engine = engine.clone();
+        let resize_ui = ui.as_weak();
+        crate::window_hooks::register(ui, move |_window, event| {
+            if let slint::winit_030::winit::event::WindowEvent::Resized(size) = event
+                && size.width > 0
+                && size.height > 0
+                && let Some(ui) = resize_ui.upgrade()
+            {
+                apply_native_composition_request(&ui, &resize_engine, size.width, size.height);
+            }
+            slint::winit_030::EventResult::Propagate
+        });
+    }
+
+    let window_weak = ui.as_weak();
+    let mut last_player_visible: Option<bool> = None;
+    ui.window()
+        .set_rendering_notifier(move |state, _graphics_api| match state {
+            slint::RenderingState::RenderingSetup => {
+                let Some(ui) = window_weak.upgrade() else {
+                    return;
+                };
+                tracing::info!("Slint Direct3D 12 + DirectComposition rendering setup");
+                // A recreated surface starts with an empty video visual: rebind
+                // the last live mpv swap chain and re-apply the viewport rect.
+                if ui.get_show_player() {
+                    let published =
+                        NATIVE_COMPOSITION.with(|cell| cell.borrow().last_published_ptr);
+                    if let Some(ptr) = published {
+                        attach_native_swapchain(
+                            &ui,
+                            ptr,
+                            &playback_state,
+                            &engine,
+                            true,
+                            &runtime_handle,
+                        );
+                    }
+                }
+            }
+            slint::RenderingState::BeforeRendering => {
+                let Some(ui) = window_weak.upgrade() else {
+                    return;
+                };
+                let player_visible = ui.get_show_player();
+                let was_visible = last_player_visible == Some(true);
+                if last_player_visible != Some(player_visible) {
+                    last_player_visible = Some(player_visible);
+                    tracing::info!(player_visible, "native composition player visibility changed");
+                }
+                if player_visible {
+                    let attached =
+                        NATIVE_COMPOSITION.with(|cell| cell.borrow().attached_ptr.is_some());
+                    if !attached {
+                        let pending = NATIVE_COMPOSITION.with(|cell| {
+                            let binding = cell.borrow();
+                            binding.pending_ptr.or(binding.last_published_ptr)
+                        });
+                        if let Some(ptr) = pending {
+                            attach_native_swapchain(
+                                &ui,
+                                ptr,
+                                &playback_state,
+                                &engine,
+                                false,
+                                &runtime_handle,
+                            );
+                        }
+                    } else {
+                        // Re-apply the full-window (clip-free) viewport rect once
+                        // D3DSurface::resize_event has processed a new size.
+                        sync_native_viewport_rect(&ui);
+                    }
+                } else if was_visible
+                    || NATIVE_COMPOSITION.with(|cell| {
+                        let binding = cell.borrow();
+                        binding.attached_ptr.is_some() || binding.pending_ptr.is_some()
+                    })
+                    || ui.get_player_native_composition_active()
+                {
+                    // Player hidden without going through on_player_close (for
+                    // example navigation back): strict COM-safe teardown before
+                    // the engine is parked, then reset the idle player visuals.
+                    teardown_native_composition(&ui, &engine);
+                    crate::process::log_memory_snapshot("player_close_requested");
+                    let redraw_weak = window_weak.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = redraw_weak.upgrade() {
+                            ui.set_player_video_frame(slint::Image::default());
+                            ui.set_player_has_video_frame(false);
+                            ui.set_player_progress(0.0);
+                            ui.set_player_elapsed_time_str("00:00".into());
+                            ui.set_player_total_time_str("00:00".into());
+                            ui.set_player_duration_seconds(0.0);
+                            ui.set_player_buffered_percent(0.0);
+                            ui.set_player_show_skip_button(false);
+                        }
+                        i_slint_renderer_skia::purge_gpu_caches();
+                    });
+                }
+            }
+            slint::RenderingState::RenderingTeardown => {
+                tracing::info!("Slint Direct3D 12 + DirectComposition rendering teardown");
+                if let Some(ui) = window_weak.upgrade() {
+                    ui.set_player_native_composition_active(false);
+                    ui.set_player_has_video_frame(false);
+                }
+                // Detach before the D3D surface/swap chain goes away, but keep
+                // last_published_ptr so a recreated surface can re-attach it in
+                // RenderingSetup while libmpv is still running.
+                reset_native_composition_binding(false);
+                i_slint_renderer_skia::clear_video_swapchain();
+                i_slint_renderer_skia::purge_gpu_caches();
+                last_player_visible = None;
+            }
+            slint::RenderingState::AfterRendering => {}
+            _ => {}
+        })
+        .map_err(|error| {
+            anyhow!("Slint renderer cannot host the DirectComposition playback bridge: {error}")
+        })?;
+    ui.window().request_redraw();
+    Ok(())
 }
 
 fn install_renderer(
@@ -5701,7 +6746,6 @@ fn install_renderer(
     );
     let window_weak = ui.as_weak();
     let mut context: Option<RenderContext> = None;
-    let mut prewarm_spawned = false;
     let mut render_target_ready = false;
     let mut initial_surface_logged = false;
     let mut last_reported_load = None;
@@ -5748,14 +6792,17 @@ fn install_renderer(
                         return;
                     };
                     let player_visible = ui.get_show_player();
+                    let was_visible = last_player_visible == Some(true);
                     let visibility_changed = last_player_visible != Some(player_visible);
                     if visibility_changed {
                         last_player_visible = Some(player_visible);
-                        tracing::info!(player_visible, "player render visibility changed");
+                        if was_visible || player_visible {
+                            tracing::info!(player_visible, "player render visibility changed");
+                        }
                     }
 
                     if !player_visible {
-                        if visibility_changed || context.is_some() {
+                        if was_visible || context.is_some() {
                             let had_context = context.take().is_some();
                             // The player was closed: dropping the render
                             // context frees the double-buffered video textures,
@@ -5774,11 +6821,7 @@ fn install_renderer(
                             }
                             engine.set_renderer_ready(false);
                             engine.park();
-                            // Release the throwaway D3D11 pre-warm device too:
-                            // keeping it alive after the player closes pinned
-                            // ~27 driver threads and >100 MB private bytes.
-                            crate::gpu_prewarm::release();
-                            prewarm_spawned = false;
+                            crate::process::log_memory_snapshot("player_close_requested");
                             if had_context {
                                 tracing::info!(
                                     "released MPV render targets and parked the playback engine"
@@ -5802,22 +6845,7 @@ fn install_renderer(
                         return;
                     }
 
-                    // First visible player frame: warm the GPU driver once on a
-                    // background thread before creating libmpv's render context
-                    // on the UI thread (cold driver init can stall for seconds).
-                    if !prewarm_spawned {
-                        prewarm_spawned = true;
-                        let redraw_weak = window_weak.clone();
-                        crate::gpu_prewarm::spawn(move || {
-                            let _ = slint::invoke_from_event_loop(move || {
-                                if let Some(ui) = redraw_weak.upgrade() {
-                                    ui.window().request_redraw();
-                                }
-                            });
-                        });
-                    }
-
-                    if context.is_none() && crate::gpu_prewarm::is_ready() {
+                    if context.is_none() {
                         // Never start libmpv synchronously on the render
                         // thread: the lazy controller starts it on a worker
                         // and we poll for the render source between frames.
@@ -5865,13 +6893,17 @@ fn install_renderer(
                                         );
                                         match ensure_render_target(&ui, &mut render_context) {
                                             Ok(ready) => render_target_ready = ready,
-                                            Err(error) => tracing::error!(
-                                                %error,
-                                                "MPV video render target creation failed"
-                                            ),
+                                            Err(error) => {
+                                                render_target_ready = false;
+                                                ui.set_player_video_frame(slint::Image::default());
+                                                tracing::error!(
+                                                    %error,
+                                                    "MPV video render target creation failed"
+                                                );
+                                            }
                                         }
                                         let size = ui.window().size();
-                                        allocated_size = Some((
+                                        allocated_size = render_target_ready.then_some((
                                             i32::try_from(size.width).unwrap_or(i32::MAX),
                                             i32::try_from(size.height).unwrap_or(i32::MAX),
                                         ));
@@ -5881,9 +6913,13 @@ fn install_renderer(
                                         missing_context_logged = false;
                                         // The MPV render context now exists: release
                                         // held commands such as `Load`, drop decoded UI
-                                        // poster bitmaps, and purge unused Skia textures.
+                                        // poster bitmaps, clear HTTP hot cache, shrink
+                                        // DB page cache, and purge unused Skia textures.
                                         crate::image_cache::clear_memory_caches();
+                                        core_env::clear_hot_cache();
                                         i_slint_renderer_skia::purge_gpu_caches();
+                                        crate::db::shrink_memory_in_background();
+                                        crate::process::log_memory_snapshot("player_opened");
                                         engine.set_renderer_ready(true);
                                         tracing::info!(
                                             "MPV OpenGL render context created for the opened player"
@@ -5923,7 +6959,7 @@ fn install_renderer(
                     }
 
                     let Some(context) = context.as_mut() else {
-                        if !missing_context_logged && crate::gpu_prewarm::is_ready() {
+                        if !missing_context_logged {
                             missing_context_logged = true;
                             tracing::debug!(
                                 "player is visible while the MPV render context is still starting"
@@ -5949,13 +6985,18 @@ fn install_renderer(
                                 render_target_ready = ready;
                                 allocated_size = Some(requested_size);
                             }
-                            Err(error) => tracing::error!(
-                                %error,
-                                "MPV video render target creation failed"
-                            ),
+                            Err(error) => {
+                                render_target_ready = false;
+                                allocated_size = None;
+                                ui.set_player_video_frame(slint::Image::default());
+                                tracing::error!(
+                                    %error,
+                                    "MPV video render target creation failed"
+                                );
+                            }
                         }
                     }
-                    if !render_target_ready {
+                    if !render_target_ready || !context.has_pending_work() {
                         return;
                     }
                     let render_result = context.render();
@@ -6012,14 +7053,15 @@ fn install_renderer(
                                         .map(|started_at| started_at.elapsed().as_millis()),
                                     "first post-load MPV video frame submitted to Slint"
                                 );
-                                // libmpv now owns its active D3D11VA/OpenGL pipeline:
-                                // drop the throwaway pre-warm D3D11 device immediately
-                                // (~27 threads & >100 MB private RAM) and trim cold
+                                // First playable frame is on screen: shrink the
+                                // database page cache immediately and trim cold
                                 // startup pages once playback stabilizes.
-                                crate::gpu_prewarm::release_device_keep_ready();
+                                crate::db::shrink_memory_in_background();
+                                crate::process::log_memory_snapshot("first_playable_frame");
                                 tokio::spawn(async {
                                     tokio::time::sleep(Duration::from_millis(1500)).await;
-                                    crate::process::trim_working_set();
+                                    crate::process::trim_memory_aggressive();
+                                    crate::process::log_memory_snapshot("after_first_frame_trim");
                                 });
                             }
                         }
@@ -6051,7 +7093,6 @@ fn install_renderer(
                     }
                     context = None;
                     engine.set_renderer_ready(false);
-                    crate::gpu_prewarm::release();
                     let shader_update = {
                         let mut coordinator = lock_shader_coordinator(&shader_coordinator);
                         coordinator.context_torn_down()
@@ -6126,6 +7167,13 @@ fn ensure_render_target_size(
     (width, height): (i32, i32),
 ) -> anyhow::Result<bool> {
     let start = std::time::Instant::now();
+    if context.needs_video_texture_resize(width, height) {
+        // Release Slint's borrowed image and purge Skia's ImportedTextureCache
+        // *before* `glDeleteTextures` runs so the OpenGL driver never keeps
+        // orphaned fullscreen textures pinned across fullscreen toggles.
+        ui.set_player_video_frame(slint::Image::default());
+        i_slint_renderer_skia::purge_gpu_caches();
+    }
     if context.ensure_video_textures(width, height)? {
         // A previous borrowed image must not outlive targets discarded by a
         // resize. The next completed frame installs the new texture.
@@ -6524,6 +7572,252 @@ fn reset_autohide_timer(
                 }
             });
         }));
+    }
+}
+
+#[cfg(test)]
+mod native_composition_tests {
+    use super::*;
+
+    #[test]
+    fn cutout_is_transparent_only_when_all_four_conditions_hold() {
+        assert!(native_cutout_transparent(true, true, true, ""));
+        // Opaque on browse / OpenGL fallback (native composition inactive).
+        assert!(!native_cutout_transparent(false, true, true, ""));
+        // Opaque when the player is closed.
+        assert!(!native_cutout_transparent(true, false, true, ""));
+        // Opaque while loading or before the first confirmed frame.
+        assert!(!native_cutout_transparent(true, true, false, ""));
+        // Opaque whenever an error overlay is shown.
+        assert!(!native_cutout_transparent(true, true, true, "Playback unavailable"));
+        assert!(!native_cutout_transparent(false, false, false, "error"));
+    }
+
+    #[test]
+    fn composition_size_gate_dedupes_and_rejects_zero_sizes() {
+        let mut gate = CompositionSizeGate::default();
+        assert!(!gate.accept(0, 720), "minimized zero width must be rejected");
+        assert!(!gate.accept(1280, 0), "zero height must be rejected");
+        assert!(!gate.accept(0, 0), "0x0 must be rejected");
+        assert!(gate.accept(1280, 720));
+        assert!(!gate.accept(1280, 720), "duplicate size must be deduplicated");
+        assert!(gate.accept(2560, 1440));
+        assert!(!gate.accept(2560, 1440));
+        // A rejected 0x0 must never clobber the last valid applied size.
+        assert!(!gate.accept(2560, 0));
+        assert!(!gate.accept(0, 1440));
+        assert!(!gate.accept(2560, 1440));
+        assert!(gate.accept(1280, 720), "returning to an earlier size is accepted");
+        gate.reset();
+        assert!(gate.accept(1280, 720), "reset allows re-sending after re-attach");
+    }
+
+    #[test]
+    fn com_safe_teardown_clears_swapchain_before_parking_or_shutting_down_engine() {
+        let events = RefCell::new(Vec::new());
+        execute_com_safe_teardown(
+            || events.borrow_mut().push("hide_cutout"),
+            || events.borrow_mut().push("clear_video_swapchain"),
+            || events.borrow_mut().push("park_or_shutdown"),
+            || events.borrow_mut().push("purge_and_trim"),
+        );
+        assert_eq!(
+            *events.borrow(),
+            vec![
+                "hide_cutout",
+                "clear_video_swapchain",
+                "park_or_shutdown",
+                "purge_and_trim",
+            ]
+        );
+        let events = events.into_inner();
+        let clear_index = events
+            .iter()
+            .position(|event| *event == "clear_video_swapchain")
+            .unwrap();
+        let engine_index = events
+            .iter()
+            .position(|event| *event == "park_or_shutdown")
+            .unwrap();
+        assert!(
+            clear_index < engine_index,
+            "DWM must release the swap chain before the playback engine is parked or destroyed"
+        );
+    }
+
+    #[derive(Default)]
+    struct RecordingHudSink {
+        writes: Vec<(String, String)>,
+    }
+
+    impl HudVisualSink for RecordingHudSink {
+        fn set_progress(&mut self, progress: f32) {
+            self.writes.push(("progress".into(), format!("{progress:.4}")));
+        }
+        fn set_elapsed(&mut self, text: &str) {
+            self.writes.push(("elapsed".into(), text.to_owned()));
+        }
+        fn set_total(&mut self, text: &str) {
+            self.writes.push(("total".into(), text.to_owned()));
+        }
+        fn set_duration_seconds(&mut self, seconds: f32) {
+            self.writes.push(("duration".into(), format!("{seconds:.1}")));
+        }
+        fn set_buffered_percent(&mut self, percent: f32) {
+            self.writes.push(("buffered".into(), format!("{percent:.1}")));
+        }
+        fn set_buffering_percent(&mut self, percent: f32) {
+            self.writes.push(("buffering".into(), format!("{percent:.1}")));
+        }
+    }
+
+    fn playback_state(time: f64, duration: f64, buffered_until: f64) -> PlaybackState {
+        PlaybackState {
+            time,
+            duration,
+            buffered_until,
+            ..PlaybackState::default()
+        }
+    }
+
+    fn hud_input<'a>(
+        previous: Option<&'a PlaybackState>,
+        state: &'a PlaybackState,
+        effective_time: f64,
+        hide_idle_hud: bool,
+        flush_requested: bool,
+        next_popup_window_secs: Option<f64>,
+    ) -> HudProjectionInput<'a> {
+        HudProjectionInput {
+            previous,
+            state,
+            effective_time,
+            hide_idle_hud,
+            flush_requested,
+            next_popup_window_secs,
+        }
+    }
+
+    #[test]
+    fn zero_fps_idle_hud_writes_nothing_while_hidden_and_flushes_on_reveal() {
+        assert!(hud_visuals_suppressed(true, false, false, true));
+        assert!(!hud_visuals_suppressed(true, true, false, true), "controls visible => live HUD");
+        assert!(!hud_visuals_suppressed(true, false, true, true), "buffering => live HUD");
+        assert!(!hud_visuals_suppressed(true, false, false, false), "loading => live HUD");
+        assert!(!hud_visuals_suppressed(false, false, false, true), "browsing => no player HUD");
+
+        let mut gate = HudProjectionGate::default();
+        let mut sink = RecordingHudSink::default();
+        let mut previous = playback_state(0.0, 120.0, 10.0);
+        // Visible projection establishes the HUD.
+        let writes = gate.project(&mut sink, hud_input(None, &previous, 0.0, false, false, None));
+        assert!(writes > 0);
+        sink.writes.clear();
+
+        // Idle watching: controls auto-hidden + video frame confirmed. 60 ticks
+        // of progress/time/buffer changes must produce ZERO Slint writes.
+        for tick in 1..=60 {
+            let time = f64::from(tick) * 0.25;
+            let current = playback_state(time, 120.0, 10.0 + f64::from(tick) * 0.5);
+            let hidden = hud_visuals_suppressed(true, false, false, true);
+            let writes = gate.project(
+                &mut sink,
+                hud_input(Some(&previous), &current, time, hidden, false, None),
+            );
+            assert_eq!(writes, 0, "tick {tick} must not schedule a UI repaint");
+            previous = current;
+        }
+        assert!(
+            sink.writes.is_empty(),
+            "no HUD property may be written while the HUD is hidden"
+        );
+        assert!(gate.suppressed);
+
+        // Controls revealed: the immediate flush projection refreshes all stale fields.
+        let current = playback_state(15.0, 120.0, 40.0);
+        let hidden = hud_visuals_suppressed(true, true, false, true);
+        assert!(!hidden);
+        let writes = gate.project(
+            &mut sink,
+            hud_input(Some(&previous), &current, 15.0, hidden, true, None),
+        );
+        assert!(
+            writes >= 4,
+            "reveal must force-refresh the HUD immediately, got {writes} writes"
+        );
+        assert!(sink
+            .writes
+            .iter()
+            .any(|(name, value)| name == "progress" && value == "0.1250"));
+        assert!(sink
+            .writes
+            .iter()
+            .any(|(name, value)| name == "elapsed" && value == "00:15"));
+        assert!(sink
+            .writes
+            .iter()
+            .any(|(name, value)| name == "total" && value == "02:00"));
+        assert!(!gate.suppressed);
+
+        // Following visible tick with unchanged values writes nothing further.
+        let writes = gate.project(
+            &mut sink,
+            hud_input(Some(&current), &current, 15.0, false, false, None),
+        );
+        assert_eq!(writes, 0);
+    }
+
+    #[test]
+    fn idle_hud_flushes_progress_once_for_the_up_next_popup_window() {
+        let mut gate = HudProjectionGate::default();
+        let mut sink = RecordingHudSink::default();
+        let hidden = hud_visuals_suppressed(true, false, false, true);
+        // First hidden tick enters suppressed mode (no write).
+        let mut previous = playback_state(5.0, 100.0, 50.0);
+        assert_eq!(
+            gate.project(
+                &mut sink,
+                hud_input(None, &previous, 5.0, hidden, false, Some(35.0))
+            ),
+            0
+        );
+        assert!(sink.writes.is_empty());
+
+        // Still outside the 35s popup window: nothing written.
+        let current = playback_state(60.0, 100.0, 50.0);
+        assert_eq!(
+            gate.project(
+                &mut sink,
+                hud_input(Some(&previous), &current, 60.0, hidden, false, Some(35.0))
+            ),
+            0
+        );
+        previous = current;
+        assert!(sink.writes.is_empty());
+
+        // Cross into the popup window (remaining 40s -> 34s): one progress write.
+        let current = playback_state(66.0, 100.0, 50.0);
+        assert_eq!(
+            gate.project(
+                &mut sink,
+                hud_input(Some(&previous), &current, 66.0, hidden, false, Some(35.0))
+            ),
+            1
+        );
+        assert_eq!(sink.writes.len(), 1);
+        assert_eq!(sink.writes[0].0, "progress");
+        previous = current;
+
+        // Subsequent ticks inside the window stay frozen (0 repaints/sec).
+        let current = playback_state(70.0, 100.0, 50.0);
+        assert_eq!(
+            gate.project(
+                &mut sink,
+                hud_input(Some(&previous), &current, 70.0, hidden, false, Some(35.0))
+            ),
+            0
+        );
+        assert_eq!(sink.writes.len(), 1);
     }
 }
 

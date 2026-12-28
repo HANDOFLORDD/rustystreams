@@ -461,6 +461,9 @@ pub async fn update_settings(state: &AppState, payload: &Value) -> anyhow::Resul
         if let Some(v) = obj.get("cacheRoot")
             && let Some(s) = v.as_str()
         {
+            if !is_safe_cache_root(s) {
+                anyhow::bail!("Invalid cacheRoot path");
+            }
             settings.cache_root = s.to_string();
         }
         if let Some(v) = obj.get("proxyStreamsEnabled")
@@ -812,7 +815,8 @@ pub async fn get_https(
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> impl IntoResponse {
     let ip_address = match params.get("ipAddress") {
-        Some(ip) => ip,
+        Some(ip) if ip.parse::<std::net::IpAddr>().is_ok() => ip,
+        Some(_) => return (StatusCode::BAD_REQUEST, "Invalid ipAddress").into_response(),
         None => return (StatusCode::BAD_REQUEST, "Missing ipAddress").into_response(),
     };
     let auth_key = match params.get("authKey") {
@@ -1025,9 +1029,36 @@ pub async fn get_file_stats(
     Json(serde_json::to_value(stats).unwrap()).into_response()
 }
 
+fn is_safe_cache_root(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return false;
+    }
+    let path = std::path::Path::new(trimmed);
+    if !path.is_absolute() {
+        return false;
+    }
+    !path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_root_validation_rejects_relative_and_traversal() {
+        assert!(!is_safe_cache_root(""));
+        assert!(!is_safe_cache_root("relative/cache"));
+        assert!(!is_safe_cache_root("/tmp/../etc"));
+        assert!(!is_safe_cache_root("C:\\cache\\..\\Windows"));
+        assert!(!is_safe_cache_root("C:\\cache\0bad"));
+        #[cfg(windows)]
+        assert!(is_safe_cache_root("C:\\Users\\Public\\cache"));
+        #[cfg(not(windows))]
+        assert!(is_safe_cache_root("/var/tmp/stream-cache"));
+    }
 
     #[test]
     fn server_version_default_uses_crate_version() {

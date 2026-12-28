@@ -197,25 +197,53 @@ async fn create_session_internal(
         }
     };
 
-    // 2. Fetch NZB content
-    let nzb_content = match reqwest::get(&config.nzb_url).await {
-        Ok(resp) => match resp.text().await {
-            Ok(text) => text,
-            Err(e) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("Failed to read NZB content: {}", e),
-                )
-                    .into_response();
-            }
-        },
-        Err(e) => {
+    // 2. Fetch NZB content via SSRF-guarded client with bounded size (32 MiB)
+    const MAX_NZB_BYTES: usize = 32 * 1024 * 1024;
+    let parsed_nzb_url = match url::Url::parse(&config.nzb_url) {
+        Ok(url) => url,
+        Err(_) => return (StatusCode::BAD_REQUEST, "Invalid NZB URL").into_response(),
+    };
+    let nzb_headers = reqwest::header::HeaderMap::new();
+    let (resp, _) = match crate::net_guard::send_validated_request(
+        reqwest::Method::GET,
+        parsed_nzb_url,
+        &nzb_headers,
+    )
+    .await
+    {
+        Ok(pair) => pair,
+        Err(err) => {
             return (
-                StatusCode::BAD_REQUEST,
-                format!("Failed to fetch NZB URL: {}", e),
+                err.status_code(),
+                format!("Failed to fetch NZB URL: {}", err.message()),
             )
                 .into_response();
         }
+    };
+    if resp
+        .content_length()
+        .is_some_and(|len| len > MAX_NZB_BYTES as u64)
+    {
+        return (StatusCode::PAYLOAD_TOO_LARGE, "NZB exceeds size limit").into_response();
+    }
+    let nzb_content = {
+        use futures_util::StreamExt;
+        let mut stream = resp.bytes_stream();
+        let mut buf = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let Ok(chunk) = chunk else {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Failed to read NZB content",
+                )
+                    .into_response();
+            };
+            if buf.len().saturating_add(chunk.len()) > MAX_NZB_BYTES {
+                return (StatusCode::PAYLOAD_TOO_LARGE, "NZB exceeds size limit").into_response();
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        String::from_utf8_lossy(&buf).into_owned()
     };
 
     // 3. Create Session

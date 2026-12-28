@@ -104,9 +104,19 @@ fn lua_thread_main(
 }
 
 fn create_sandboxed_lua() -> mlua::Result<mlua::Lua> {
-    let lua = mlua::Lua::new();
+    // Allowlist only pure computation libraries; never load `os`, `io`,
+    // `package` (`package.loadlib`), `debug` (`debug.sethook` / registry),
+    // `coroutine`, or `ffi`.
+    let allowed_libs = mlua::StdLib::TABLE
+        | mlua::StdLib::STRING
+        | mlua::StdLib::MATH
+        | mlua::StdLib::UTF8;
+    let lua = mlua::Lua::new_with(allowed_libs, mlua::LuaOptions::default())?;
 
-    // Set instruction limit hook as execution watchdog (1M instructions)
+    // Cap Lua heap usage so a buggy or malicious plugin cannot OOM the app.
+    lua.set_memory_limit(16 * 1024 * 1024)?;
+
+    // Set instruction limit hook as execution watchdog (1M instructions).
     lua.set_hook(
         mlua::HookTriggers::new().every_nth_instruction(1_000_000),
         |_lua, _debug| {
@@ -114,17 +124,23 @@ fn create_sandboxed_lua() -> mlua::Result<mlua::Lua> {
                 "plugin exceeded execution limit (possible infinite loop)",
             ))
         },
-    );
+    )?;
 
-    // Remove dangerous standard library functions
+    // Defense-in-depth: explicitly strip dynamic code loading and escape hatches.
     let globals = lua.globals();
-    globals.raw_remove("os")?;
-    globals.raw_remove("io")?;
-    globals.raw_remove("loadfile")?;
-    globals.raw_remove("dofile")?;
-
-    // Replace `require` with a restricted version that only loads from plugin dir
-    globals.raw_remove("require")?;
+    for blocked in [
+        "os",
+        "io",
+        "package",
+        "debug",
+        "load",
+        "loadfile",
+        "dofile",
+        "require",
+        "collectgarbage",
+    ] {
+        globals.raw_remove(blocked)?;
+    }
 
     Ok(lua)
 }
@@ -168,9 +184,9 @@ fn init_lua_api(lua: &mlua::Lua, ui_weak: slint::Weak<MainWindow>) -> mlua::Resu
             let label: String = table.get("label")?;
             let icon: String = table
                 .get::<mlua::Value>("icon")
-                .and_then(|v| match v {
-                    mlua::Value::String(s) => Ok(s.to_string_lossy()),
-                    _ => Ok(String::new()),
+                .map(|v| match v {
+                    mlua::Value::String(s) => s.to_string_lossy(),
+                    _ => String::new(),
                 })
                 .unwrap_or_default();
 
@@ -313,4 +329,48 @@ fn has_lua_files(dir: &Path) -> bool {
                     .any(|e| e.path().extension().is_some_and(|ext| ext == "lua"))
             })
             .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sandbox_strips_dangerous_libraries_and_code_loaders() {
+        let lua = create_sandboxed_lua().expect("sandboxed lua");
+        for blocked in [
+            "os",
+            "io",
+            "package",
+            "debug",
+            "load",
+            "loadfile",
+            "dofile",
+            "require",
+            "collectgarbage",
+        ] {
+            let is_nil: bool = lua
+                .load(format!("return {blocked} == nil"))
+                .eval()
+                .expect("eval blocked global check");
+            assert!(is_nil, "expected global `{blocked}` to be nil in sandbox");
+        }
+
+        // Safe pure standard libraries remain functional.
+        let sum: i64 = lua
+            .load("return math.floor(math.sqrt(144)) + #string.upper('ok')")
+            .eval()
+            .expect("safe stdlib eval");
+        assert_eq!(sum, 14);
+    }
+
+    #[test]
+    fn sandbox_watchdog_terminates_infinite_loop() {
+        let lua = create_sandboxed_lua().expect("sandboxed lua");
+        let err = lua
+            .load("while true do end")
+            .exec()
+            .expect_err("infinite loop must be aborted by instruction hook");
+        assert!(err.to_string().contains("execution limit"));
+    }
 }

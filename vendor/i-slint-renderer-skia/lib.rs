@@ -59,8 +59,70 @@ pub mod vulkan_surface;
 #[cfg(any(not(target_vendor = "apple"), target_os = "macos"))]
 pub mod opengl_surface;
 
-#[cfg(any(not(target_vendor = "apple"), target_os = "macos"))]
-pub use opengl_surface::purge_gpu_caches;
+/// Releases cached Skia GPU resources for every live Skia surface on the
+/// calling (UI) thread: both Direct3D 12 surfaces (Windows) and OpenGL
+/// surfaces. Safe to call from window event hooks and Slint callbacks; it is
+/// a no-op for a context that is currently being rendered.
+pub fn purge_gpu_caches() {
+    #[cfg(target_family = "windows")]
+    d3d_surface::purge_gpu_caches();
+    #[cfg(any(not(target_vendor = "apple"), target_os = "macos"))]
+    opengl_surface::purge_opengl_gpu_caches();
+}
+
+/// Returns `true` iff at least one live DirectComposition-backed
+/// [`d3d_surface::D3DSurface`] is registered on the calling (UI) thread.
+/// Always `false` on non-Windows targets.
+#[cfg(target_family = "windows")]
+pub fn is_direct_composition_active() -> bool {
+    d3d_surface::is_direct_composition_active()
+}
+
+/// Non-Windows stub: DirectComposition is a Windows-only compositor.
+#[cfg(not(target_family = "windows"))]
+pub fn is_direct_composition_active() -> bool {
+    false
+}
+
+/// Attaches a libmpv-owned `IDXGISwapChain1*` (raw `display-swapchain`
+/// property value) to the bottom DirectComposition video visual.
+///
+/// The pointer is borrowed, never owned: it is converted with
+/// `IUnknown::from_raw_borrowed` so libmpv's COM reference is not stolen, and
+/// `IDCompositionVisual::SetContent` takes its own reference synchronously.
+#[cfg(target_family = "windows")]
+pub fn set_video_swapchain(swapchain_ptr: usize) -> Result<(), String> {
+    d3d_surface::set_video_swapchain(swapchain_ptr)
+}
+
+/// Non-Windows stub: no DirectComposition video plane exists.
+#[cfg(not(target_family = "windows"))]
+pub fn set_video_swapchain(_swapchain_ptr: usize) -> Result<(), String> {
+    Err("DirectComposition video composition is only available on Windows".to_owned())
+}
+
+/// Detaches the video swap chain from the DirectComposition video visual and
+/// waits for the commit to complete, guaranteeing that the compositor has
+/// released its COM reference to libmpv's swap chain before returning.
+#[cfg(target_family = "windows")]
+pub fn clear_video_swapchain() {
+    d3d_surface::clear_video_swapchain()
+}
+
+/// Non-Windows stub.
+#[cfg(not(target_family = "windows"))]
+pub fn clear_video_swapchain() {}
+
+/// Positions and clips the DirectComposition video visual in physical window
+/// coordinates. An empty rectangle or the full window clears the clip.
+#[cfg(target_family = "windows")]
+pub fn set_video_viewport_rect(x: f32, y: f32, width: f32, height: f32) {
+    d3d_surface::set_video_viewport_rect(x, y, width, height)
+}
+
+/// Non-Windows stub.
+#[cfg(not(target_family = "windows"))]
+pub fn set_video_viewport_rect(_x: f32, _y: f32, _width: f32, _height: f32) {}
 
 #[cfg(feature = "wgpu-28")]
 pub mod wgpu_28_surface;

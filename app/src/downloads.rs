@@ -227,15 +227,7 @@ pub fn setup_ui_callbacks(
             tokio::spawn(async move {
                 match job(&job_id).await {
                     Ok(job) => {
-                        let target = if job.destination.exists() {
-                            job.destination
-                        } else {
-                            job.destination
-                                .parent()
-                                .map(Path::to_path_buf)
-                                .unwrap_or(job.destination)
-                        };
-                        if let Err(error) = open::that_detached(target) {
+                        if let Err(error) = reveal_download_in_folder(&job.destination) {
                             set_downloads_error(&weak, error.to_string());
                         }
                     }
@@ -889,8 +881,91 @@ fn parse_source_kind(value: &str) -> DownloadSourceKind {
     }
 }
 
+/// Opens the containing folder (and selects the downloaded file in Explorer on
+/// Windows) without ever invoking `ShellExecute` on the downloaded file itself.
+fn reveal_download_in_folder(destination: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "windows")]
+    if destination.is_file() {
+        let mut arg = std::ffi::OsString::from("/select,");
+        arg.push(destination.as_os_str());
+        std::process::Command::new("explorer.exe")
+            .arg(arg)
+            .spawn()?;
+        return Ok(());
+    }
+
+    let folder = destination.parent().unwrap_or(destination);
+    if folder.is_dir() {
+        open::that_detached(folder)?;
+        Ok(())
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "download folder does not exist",
+        ))
+    }
+}
+
+fn is_dangerous_download_extension(ext: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "exe"
+            | "bat"
+            | "cmd"
+            | "com"
+            | "ps1"
+            | "psm1"
+            | "vbs"
+            | "vbe"
+            | "js"
+            | "jse"
+            | "wsf"
+            | "wsh"
+            | "msi"
+            | "msp"
+            | "scr"
+            | "pif"
+            | "hta"
+            | "lnk"
+            | "cpl"
+            | "reg"
+            | "dll"
+            | "sh"
+            | "command"
+            | "app"
+    )
+}
+
+fn is_windows_reserved_stem(stem: &str) -> bool {
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 fn sanitize_filename(value: &str) -> String {
-    let sanitized = value
+    let mut sanitized = value
         .trim()
         .chars()
         .map(|character| {
@@ -910,10 +985,23 @@ fn sanitize_filename(value: &str) -> String {
         .trim_matches([' ', '.'])
         .to_owned();
     if sanitized.is_empty() {
-        "video.mp4".to_owned()
-    } else {
-        sanitized
+        return "video.mp4".to_owned();
     }
+    let stem = Path::new(&sanitized)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    if is_windows_reserved_stem(stem) {
+        sanitized = format!("video_{sanitized}");
+    }
+    if Path::new(&sanitized)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(is_dangerous_download_extension)
+    {
+        sanitized.push_str(".mp4");
+    }
+    sanitized
 }
 
 async fn collision_safe_path(directory: &Path, filename: &str) -> PathBuf {
@@ -986,6 +1074,15 @@ mod tests {
     fn filenames_are_sanitized_without_losing_extensions() {
         assert_eq!(sanitize_filename("A/B: Episode?.mkv"), "A_B_ Episode_.mkv");
         assert_eq!(sanitize_filename("..."), "video.mp4");
+    }
+
+    #[test]
+    fn sanitize_filename_neutralizes_executables_and_reserved_names() {
+        assert_eq!(sanitize_filename("Movie.2026.exe"), "Movie.2026.exe.mp4");
+        assert_eq!(sanitize_filename("payload.bat"), "payload.bat.mp4");
+        assert_eq!(sanitize_filename("shortcut.LNK"), "shortcut.LNK.mp4");
+        assert_eq!(sanitize_filename("CON.mp4"), "video_CON.mp4");
+        assert_eq!(sanitize_filename("Episode 1.mkv"), "Episode 1.mkv");
     }
 
     #[test]

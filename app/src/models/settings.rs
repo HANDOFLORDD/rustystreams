@@ -4,7 +4,10 @@ use crate::{
     AppModel, AppModelField, MainWindow, OmniphonyAudioSettings as SlintOmniphonyAudioSettings,
 };
 use core_env::DesktopEnv;
-use playback_mpv::{OmniphonyAudioSettings as PlaybackOmniphonyAudioSettings, SpatialAudioMode};
+use playback_mpv::{
+    AudioProfile, AudiophileAudioConfig, OmniphonyAudioSettings as PlaybackOmniphonyAudioSettings,
+    SpatialAudioMode, VideoQualityPreset,
+};
 use serde::{Deserialize, Serialize};
 use server_connector::{AppServerConnector, ServerConnector};
 use slint::ComponentHandle;
@@ -770,6 +773,21 @@ pub fn setup(
     ui.set_settings_thumbnail_previews(config.thumbnail_previews_enabled);
     ui.set_settings_torrent_engine_enabled(config.local_torrent_engine_enabled);
     ui.set_settings_show_tray_icon(config.show_tray_icon);
+    let initial_video_quality =
+        playback_mpv::video_quality::preset_from_config(config.video_quality_preset);
+    ui.set_settings_video_quality_preset(initial_video_quality.display_name().into());
+    let initial_audio_profile =
+        AudioProfile::from_id(&config.audio_profile).unwrap_or_default();
+    ui.set_settings_audio_profile(initial_audio_profile.label().into());
+    ui.set_settings_wasapi_exclusive(config.wasapi_exclusive);
+    ui.set_settings_bitstream_passthrough(config.bitstream_passthrough);
+    let initial_audiophile_config = AudiophileAudioConfig::new(initial_audio_profile)
+        .with_wasapi_exclusive(config.wasapi_exclusive)
+        .with_bitstream_passthrough(config.bitstream_passthrough);
+    if let Some(playback) = native_playback {
+        playback.set_video_quality_preset(initial_video_quality);
+        playback.set_audiophile_audio(initial_audiophile_config);
+    }
     let omniphony_decoder_available =
         native_playback.is_some_and(NativePlaybackBridge::omniphony_decoder_available);
     ui.set_settings_omniphony_audio_available(omniphony_decoder_available);
@@ -1407,6 +1425,83 @@ pub fn setup(
             });
         }
     });
+    ui.on_settings_change_video_quality_preset({
+        let native_playback = native_playback.cloned();
+        let ui_weak = ui.as_weak();
+        move |value| {
+            let Some(preset) = VideoQualityPreset::parse(value.as_str()) else {
+                return;
+            };
+            let mut cfg = crate::config::load_config();
+            cfg.video_quality_preset = preset.index() as u8;
+            crate::config::save_config(&cfg);
+            if let Some(playback) = native_playback.as_ref() {
+                playback.set_video_quality_preset(preset);
+            }
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_settings_video_quality_preset(preset.display_name().into());
+            }
+        }
+    });
+    ui.on_settings_change_audio_profile({
+        let native_playback = native_playback.cloned();
+        let ui_weak = ui.as_weak();
+        move |value| {
+            let Some(profile) = AudioProfile::from_id(value.as_str()) else {
+                return;
+            };
+            let mut cfg = crate::config::load_config();
+            cfg.audio_profile = profile.id().to_owned();
+            let audio_cfg = AudiophileAudioConfig::new(profile)
+                .with_wasapi_exclusive(cfg.wasapi_exclusive)
+                .with_bitstream_passthrough(cfg.bitstream_passthrough);
+            crate::config::save_config(&cfg);
+            if let Some(playback) = native_playback.as_ref() {
+                playback.set_audiophile_audio(audio_cfg);
+            }
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_settings_audio_profile(profile.label().into());
+            }
+        }
+    });
+    ui.on_settings_change_wasapi_exclusive({
+        let native_playback = native_playback.cloned();
+        let ui_weak = ui.as_weak();
+        move |enabled| {
+            let mut cfg = crate::config::load_config();
+            cfg.wasapi_exclusive = enabled;
+            let profile = AudioProfile::from_id(&cfg.audio_profile).unwrap_or_default();
+            let audio_cfg = AudiophileAudioConfig::new(profile)
+                .with_wasapi_exclusive(enabled)
+                .with_bitstream_passthrough(cfg.bitstream_passthrough);
+            crate::config::save_config(&cfg);
+            if let Some(playback) = native_playback.as_ref() {
+                playback.set_audiophile_audio(audio_cfg);
+            }
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_settings_wasapi_exclusive(enabled);
+            }
+        }
+    });
+    ui.on_settings_change_bitstream_passthrough({
+        let native_playback = native_playback.cloned();
+        let ui_weak = ui.as_weak();
+        move |enabled| {
+            let mut cfg = crate::config::load_config();
+            cfg.bitstream_passthrough = enabled;
+            let profile = AudioProfile::from_id(&cfg.audio_profile).unwrap_or_default();
+            let audio_cfg = AudiophileAudioConfig::new(profile)
+                .with_wasapi_exclusive(cfg.wasapi_exclusive)
+                .with_bitstream_passthrough(enabled);
+            crate::config::save_config(&cfg);
+            if let Some(playback) = native_playback.as_ref() {
+                playback.set_audiophile_audio(audio_cfg);
+            }
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_settings_bitstream_passthrough(enabled);
+            }
+        }
+    });
     ui.on_settings_change_spatial_audio_mode({
         let runtime = runtime.clone();
         let native_playback = native_playback.cloned();
@@ -1868,7 +1963,7 @@ pub fn sync_data_export(
                     ui.set_settings_export_detail("".into());
                 }
                 Err(error) => {
-                    tracing::error!(%error, %url, "failed to open data export");
+                    tracing::error!(%error, "failed to open data export");
                     ui.set_settings_export_state(4);
                     ui.set_settings_export_detail(url.as_str().into());
                 }

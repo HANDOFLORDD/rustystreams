@@ -47,7 +47,6 @@ pub mod db;
 mod deep_link;
 pub mod diagnostics;
 pub mod downloads;
-mod gpu_prewarm;
 pub mod image_cache;
 pub mod integrations;
 pub mod local_library;
@@ -146,9 +145,10 @@ fn main() {
     }
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(4)
-        .max_blocking_threads(8)
-        .thread_keep_alive(Duration::from_secs(10))
+        .worker_threads(2)
+        .max_blocking_threads(6)
+        .thread_name("rs-tokio")
+        .thread_keep_alive(Duration::from_secs(5))
         .enable_all()
         .build()
     {
@@ -223,6 +223,60 @@ fn show_fatal_error_dialog(message: &str) {
     eprintln!("RustyStreams: {message}");
 }
 
+/// Selects Slint's winit backend and graphics renderer.
+///
+/// Windows defaults to Skia on Direct3D 12 with the DirectComposition
+/// dual-visual surface (`skia-d3d12-dcomp`). Setting
+/// `RUSTYSTREAMS_FORCE_OPENGL=1` or hitting a selector error falls back to
+/// Skia OpenGL (`skia-opengl`). Non-Windows targets always use Skia OpenGL.
+fn select_slint_backend() -> anyhow::Result<&'static str> {
+    #[cfg(target_os = "windows")]
+    {
+        if std::env::var_os("RUSTYSTREAMS_FORCE_OPENGL").is_some() {
+            tracing::info!(
+                "RUSTYSTREAMS_FORCE_OPENGL is set; using the Skia OpenGL fallback renderer"
+            );
+        } else {
+            match slint::BackendSelector::new()
+                .backend_name("winit".into())
+                .renderer_name("skia".into())
+                .require_d3d()
+                .select()
+            {
+                Ok(()) => {
+                    tracing::info!(
+                        backend = "winit",
+                        renderer = "skia-d3d12-dcomp",
+                        graphics_api = "direct3d12",
+                        compositor = "directcomposition",
+                        "Slint backend selected"
+                    );
+                    return Ok("skia-d3d12-dcomp");
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "Direct3D 12 / DirectComposition renderer unavailable; falling back to Skia OpenGL"
+                    );
+                }
+            }
+        }
+    }
+    slint::BackendSelector::new()
+        .backend_name("winit".into())
+        .renderer_name("skia-opengl".into())
+        .require_opengl()
+        .select()
+        .context("could not select Slint's Skia OpenGL renderer")?;
+    tracing::info!(
+        backend = "winit",
+        renderer = "skia-opengl",
+        opengl_version_policy = "highest-available-desktop",
+        "Slint backend selected"
+    );
+    Ok("skia-opengl")
+}
+
 async fn run_application() -> anyhow::Result<()> {
     let startup_started = Instant::now();
     // Core callbacks may originate on native threads (notably libmpv's actor),
@@ -263,18 +317,8 @@ async fn run_app(
         listener_task,
     } = primary_instance;
 
-    slint::BackendSelector::new()
-        .backend_name("winit".into())
-        .renderer_name("skia-opengl".into())
-        .require_opengl()
-        .select()
-        .context("could not select Slint's Skia OpenGL renderer")?;
-    tracing::info!(
-        backend = "winit",
-        renderer = "skia-opengl",
-        opengl_version_policy = "highest-available-desktop",
-        "Slint backend selected"
-    );
+    let active_renderer = select_slint_backend()?;
+    mpv_integration::set_native_composition_mode(active_renderer == "skia-d3d12-dcomp");
     process::trace_memory("after_backend_select");
     let initial_config = config::AppConfig::default();
 
@@ -305,6 +349,7 @@ async fn run_app(
     ui.set_settings_application_version(env!("CARGO_PKG_VERSION").into());
     ui.set_settings_build_version(env!("STREMIO_BUILD_VERSION").into());
     ui.set_settings_shell_version(env!("CARGO_PKG_VERSION").into());
+    ui.set_settings_active_renderer(mpv_integration::active_renderer_badge().into());
     ui.set_settings_hardware_acceleration(initial_config.hardware_acceleration);
     ui.set_settings_thumbnail_previews(initial_config.thumbnail_previews_enabled);
     ui.set_settings_tidb_show_intro(initial_config.tidb_show_intro);
@@ -368,6 +413,17 @@ async fn run_app(
     listener_task.abort();
     if let Some(reporter) = performance_reporter {
         reporter.abort();
+    }
+    // AppSession::shutdown ordering step 1+2: make the UI opaque and detach
+    // libmpv's borrowed swap chain from the DirectComposition video visual
+    // while the D3D12 surface is still alive on this UI thread. The call blocks
+    // on WaitForCommitCompletion(), guaranteeing DWM released its COM
+    // reference before the playback engine is stopped below.
+    #[cfg(target_os = "windows")]
+    if mpv_integration::native_composition_mode_enabled() {
+        ui.set_player_native_composition_active(false);
+        ui.set_player_has_video_frame(false);
+        i_slint_renderer_skia::clear_video_swapchain();
     }
     let startup_result = if startup_handle.is_finished() {
         Some(startup_handle.await)
@@ -436,6 +492,9 @@ impl AppSession {
         drop(self.tray.take());
         self.command_task.abort();
         self.download_ui_task.abort();
+        // AppSession::shutdown ordering step 2: idempotent guard in case the
+        // UI loop exited through a path that did not run the pre-drop clear.
+        i_slint_renderer_skia::clear_video_swapchain();
         let playback_result = match self.native_playback.take() {
             Some(playback) => {
                 join_with_timeout("playback", SHUTDOWN_PLAYBACK_TIMEOUT, move || {
@@ -448,6 +507,10 @@ impl AppSession {
         if let Err(error) = playback_result {
             tracing::warn!(%error, "native playback did not shut down cleanly; continuing exit");
         }
+        // AppSession::shutdown ordering step 4: reclaim Skia GPU caches and
+        // trimmed process pages once the playback engine is gone.
+        i_slint_renderer_skia::purge_gpu_caches();
+        crate::process::trim_memory_aggressive();
         if let Err(error) = self.local_server.shutdown_blocking(SHUTDOWN_SERVER_TIMEOUT) {
             tracing::warn!(%error, "embedded stream-server did not stop in time; continuing exit");
         }
@@ -529,6 +592,10 @@ async fn finish_startup(
 ) -> anyhow::Result<AppSession> {
     let ui_weak = ui.as_weak();
     process::trace_memory("finish_startup_begin");
+    // Playback file preparation (bundled shader files + capture directory)
+    // only touches the filesystem, so start it before the database open and
+    // let it overlap the entire startup hydration.
+    let playback_files_task = tokio::spawn(mpv_integration::prepare_playback_files());
 
     lock_handler::init_db_with_lock_handling(paths::get().database()).await?;
     process::trace_memory("after_db_open");
@@ -538,15 +605,20 @@ async fn finish_startup(
     secure_settings::install(credential_store.clone());
     integrations::install(credential_store.clone());
     let download_manager = Arc::new(downloads::DownloadManager::new(credential_store, 2));
-    let active_profile_id = profiles::active_profile_id()
-        .await
-        .context("could not load the active local profile")?;
-    let local_profiles = profiles::list_profiles()
-        .await
-        .context("could not load local profiles")?;
+    // Independent database reads: active profile, profile list and persisted
+    // app config are loaded concurrently right after the schema is ready.
+    let (active_profile_id, local_profiles, ()) = tokio::join!(
+        profiles::active_profile_id(),
+        profiles::list_profiles(),
+        config::init_config(),
+    );
+    let active_profile_id = active_profile_id.context("could not load the active local profile")?;
+    let local_profiles = local_profiles.context("could not load local profiles")?;
     let active_profile_id = select_startup_profile(&ui, local_profiles, active_profile_id).await?;
     core_env::set_active_profile_scope(active_profile_id.as_str());
-    config::init_config().await;
+    // Hydrate profile storage on its own task in parallel with tray/updater,
+    // credential activation and profile customization queries.
+    let storage_task = tokio::spawn(load_startup_storage());
     let mut config = config::load_config();
     // The system tray icon is opt-in (default off): without it closing the
     // main window exits the application cleanly. Created only after the
@@ -641,8 +713,6 @@ async fn finish_startup(
         paths::get().streaming_server().to_path_buf(),
         paths::get().streaming_server_cache().to_path_buf(),
     );
-    let storage_task = tokio::spawn(load_startup_storage());
-    let playback_files_task = tokio::spawn(mpv_integration::prepare_playback_files());
 
     // Await these independent tasks from Slint's local executor so the event
     // loop keeps painting and processing input while the loading UI is visible.
@@ -810,9 +880,17 @@ async fn finish_startup(
     }
 
     let discord_rpc = Arc::new(discord::DiscordRpc::new());
-    models::details::hydrate_local_reactions().await;
     let playback_selections = Arc::new(playback::PlaybackSelections::default());
-    if let Ok(Some(mode)) = profiles::setting(&active_profile_id, "stream-ranking-mode").await {
+    let ((ranking_setting, show_filtered_setting), ()) = tokio::join!(
+        async {
+            tokio::join!(
+                profiles::setting(&active_profile_id, "stream-ranking-mode"),
+                profiles::setting(&active_profile_id, "stream-show-filtered"),
+            )
+        },
+        models::details::hydrate_local_reactions(),
+    );
+    if let Ok(Some(mode)) = ranking_setting {
         let ranking_mode = match mode.as_str() {
             "Quality" => stream_ranking::RankingMode::Quality,
             "Smallest" => stream_ranking::RankingMode::Smallest,
@@ -824,7 +902,7 @@ async fn finish_startup(
         ui.set_detail_ranking_mode(mode.into());
     }
     if matches!(
-        profiles::setting(&active_profile_id, "stream-show-filtered").await,
+        show_filtered_setting,
         Ok(Some(value)) if value == "true"
     ) {
         playback_selections.set_show_filtered(true);
@@ -994,7 +1072,8 @@ async fn finish_startup(
     process::trace_memory("finish_startup_end");
     tokio::spawn(async {
         tokio::time::sleep(Duration::from_secs(4)).await;
-        process::trim_working_set();
+        process::trim_memory_aggressive();
+        process::log_memory_snapshot("after_startup_idle");
     });
     Ok(AppSession {
         local_server,
@@ -1103,7 +1182,7 @@ fn setup_live_profile_switch(
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(ui) = weak.upgrade() {
                             if let Some(playback) = playback.as_ref() {
-                                playback.stop_for_profile_switch();
+                                playback.stop_for_profile_switch(&ui);
                             }
                             playback_selections.clear();
                             metadata_enrichment::clear();
@@ -1923,13 +2002,16 @@ fn install_customization_callbacks(ui: &MainWindow, ui_weak: slint::Weak<MainWin
 }
 
 async fn load_profile_customization(ui: &MainWindow, profile: &profiles::ProfileId) {
-    let preset = profiles::setting(profile, "home-layout-preset")
-        .await
+    let (preset, manifest_value) = tokio::join!(
+        profiles::setting(profile, "home-layout-preset"),
+        profiles::setting(profile, "theme-manifest-v1"),
+    );
+    let preset = preset
         .ok()
         .flatten()
         .unwrap_or_else(|| "Side Rail".to_owned());
     ui.set_home_layout_preset(preset.into());
-    if let Ok(Some(value)) = profiles::setting(profile, "theme-manifest-v1").await
+    if let Ok(Some(value)) = manifest_value
         && let Ok(manifest) = serde_json::from_str::<customization::ThemeManifestV1>(&value)
         && manifest.validate().is_ok()
     {

@@ -92,6 +92,12 @@ pub(crate) fn as_skia_image(
         ImageInner::BackendStorage(x) => vtable::VRc::borrow(x)
             .downcast::<SkiaCachedImage>()
             .map(|x| x.image.clone()),
+        // Borrowed textures are owned by the application (playback-mpv's
+        // double-buffered video targets). `OpenGLSurface::import_opengl_texture`
+        // caches the one-entry `SkImage` wrapper per surface, so republishing the
+        // same texture for every decoded frame is a cheap refcount bump rather
+        // than a fresh backend-texture wrap, and dropping the wrapper when the
+        // texture id/size changes never touches the application's GL object.
         ImageInner::BorrowedOpenGLTexture(texture) => {
             surface.and_then(|surface| surface.import_opengl_texture(canvas, texture))
         }
@@ -151,4 +157,50 @@ fn image_buffer_to_skia_image(buffer: &SharedImageBuffer) -> Option<skia_safe::I
         None,
     );
     skia_safe::images::raster_from_data(&image_info, data, bpl)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::as_skia_image;
+    use i_slint_core::graphics::{BorrowedOpenGLTextureBuilder, Image, IntSize};
+    use i_slint_core::items::ImageFit;
+    use i_slint_core::lengths::{LogicalSize, ScaleFactor};
+    use std::num::NonZeroU32;
+
+    #[test]
+    fn borrowed_opengl_texture_requires_a_graphics_surface() {
+        let image: Image = unsafe {
+            BorrowedOpenGLTextureBuilder::new_gl_2d_rgba_texture(
+                NonZeroU32::new(1).unwrap(),
+                IntSize::new(64, 64),
+            )
+        }
+        .build();
+        let mut skia_surface = skia_safe::surfaces::raster_n32_premul((1, 1)).unwrap();
+        let skia_canvas = skia_surface.canvas();
+        let result = as_skia_image(
+            image,
+            &|| LogicalSize::new(64.0, 64.0),
+            ImageFit::Contain,
+            ScaleFactor::new(1.0),
+            skia_canvas,
+            None,
+        );
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn empty_image_never_produces_a_skia_image() {
+        let mut skia_surface = skia_safe::surfaces::raster_n32_premul((1, 1)).unwrap();
+        let skia_canvas = skia_surface.canvas();
+        let result = as_skia_image(
+            Image::default(),
+            &|| LogicalSize::new(64.0, 64.0),
+            ImageFit::Contain,
+            ScaleFactor::new(1.0),
+            skia_canvas,
+            None,
+        );
+        assert!(result.is_none());
+    }
 }

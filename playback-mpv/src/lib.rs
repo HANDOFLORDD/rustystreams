@@ -10,16 +10,24 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 mod actor;
+pub mod audio_engine;
+#[cfg(all(test, target_os = "windows"))]
+mod composition;
 mod ffi;
 mod preview;
 mod render;
 mod spatial_audio;
 mod thumbnail;
+pub mod video_quality;
 
 pub use actor::{
     AudioTrack, Chapter, EndReason, HdrMode, OmniphonyAudioSettings, PlaybackCommand,
     PlaybackController, PlaybackEvent, PlaybackRuntime, PlaybackState, PlayerConfig,
-    SpatialAudioMode, SubtitleTrack,
+    SpatialAudioMode, SubtitleTrack, VideoOutputMode,
+};
+pub use audio_engine::{
+    AudioChainRequest, AudioHostPlatform, AudioOption, AudioProfile, AudiophileAudioConfig,
+    ChainBypass, ChainStage, ComposedAudioChain, CrossfeedEngine, SourceChannelLayout,
 };
 pub use ffi::{ApiVersion, HEADER_CLIENT_API_VERSION, MpvError};
 pub use preview::{
@@ -33,4 +41,8 @@ pub use render::{
 pub use thumbnail::{
     ThumbnailConfig, ThumbnailController, ThumbnailEvent, ThumbnailFrame, ThumbnailQuality,
     ThumbnailRequest, ThumbnailRuntime, ThumbnailSource, ThumbnailUnavailableReason,
+};
+pub use video_quality::{
+    DebandController, HdrComputePeak, HdrPipelineMode, HdrTuning, VideoApplyReport,
+    VideoQualityConfig, VideoQualityPreset,
 };

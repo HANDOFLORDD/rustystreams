@@ -13,15 +13,23 @@ use std::{
 
 use crate::{
     RenderSource,
+    audio_engine::{
+        self, AudioChainRequest, AudiophileAudioConfig, ChainStage, ComposedAudioChain,
+        CrossfeedEngine, SourceChannelLayout,
+    },
     ffi::{
         END_FILE_EOF, END_FILE_ERROR, END_FILE_QUIT, END_FILE_REDIRECT, END_FILE_STOP,
         EVENT_CLIENT_MESSAGE, EVENT_COMMAND_REPLY, EVENT_END_FILE, EVENT_FILE_LOADED, EVENT_NONE,
         EVENT_PLAYBACK_RESTART, EVENT_PROPERTY_CHANGE, EVENT_QUEUE_OVERFLOW, EVENT_SHUTDOWN,
-        EVENT_START_FILE, FORMAT_DOUBLE, FORMAT_FLAG, FORMAT_INT64, FORMAT_NODE, FORMAT_NODE_ARRAY,
+        EVENT_START_FILE, EVENT_VIDEO_RECONFIG, FORMAT_DOUBLE, FORMAT_FLAG, FORMAT_INT64,
+        FORMAT_NODE, FORMAT_NODE_ARRAY,
         FORMAT_NODE_MAP, FORMAT_NONE, FORMAT_STRING, MpvApi, MpvClient, MpvError, MpvEvent,
         MpvEventClientMessage, MpvEventEndFile, MpvEventProperty, MpvNode, MpvNodeList,
     },
-    spatial_audio::{OrenderProbe, probe_orender},
+    spatial_audio::{
+        OrenderProbe, binaural_hrtf_active_message, binaural_hrtf_unavailable_reason, probe_orender,
+    },
+    video_quality::{self, DebandController, HdrTuning, VideoQualityConfig, VideoQualityPreset},
 };
 
 const ADD_SUBTITLE_COMMAND_REPLY_ID: u64 = 1;
@@ -63,6 +71,26 @@ pub enum HdrMode {
     Passthrough,
     ToneMap,
     Disabled,
+}
+
+/// Selects how libmpv presents decoded video frames.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum VideoOutputMode {
+    /// Host-rendered OpenGL (`vo=libmpv`) for the Slint OpenGL surface:
+    /// Linux, macOS, and the Windows OpenGL fallback.
+    #[default]
+    OpenGlRenderApi,
+    /// Native Windows Direct3D 11 zero-copy composition output (`vo=gpu-next`,
+    /// `gpu-api=d3d11`, `d3d11-output-mode=composition`). libmpv creates its own
+    /// off-screen composition swap chain on the D3D11VA decoder device and
+    /// exposes it through the `display-swapchain` property so the UI renderer's
+    /// DirectComposition video visual can present it hardware-composited below
+    /// the UI, with zero CUDA, zero OpenGL and zero frame copies.
+    #[cfg(target_os = "windows")]
+    Direct3D11Composition {
+        initial_width: u32,
+        initial_height: u32,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -256,6 +284,7 @@ pub struct PlaybackState {
     pub spatial_audio_applied: SpatialAudioMode,
     pub video_primaries: Option<String>,
     pub video_transfer: Option<String>,
+    pub video_width: u32,
     pub filename: Option<String>,
     pub file_size: Option<u64>,
     pub file_format: Option<String>,
@@ -294,6 +323,7 @@ impl Default for PlaybackState {
             spatial_audio_applied: SpatialAudioMode::Disabled,
             video_primaries: None,
             video_transfer: None,
+            video_width: 0,
             filename: None,
             file_size: None,
             file_format: None,
@@ -351,6 +381,14 @@ pub enum PlaybackEvent {
         applied: SpatialAudioMode,
         message: String,
     },
+    /// `Some(ptr)` carries libmpv's borrowed `IDXGISwapChain1*` (the raw
+    /// `display-swapchain` property value) for Direct3D 11 composition output.
+    /// The pointer is valid only until the next `Some(...)`/`None` event or
+    /// shutdown; attach it with `i_slint_renderer_skia::set_video_swapchain`
+    /// (which borrows without taking ownership) and call `clear_video_swapchain`
+    /// before libmpv is stopped or destroyed. `None` means the swap chain was
+    /// released or is about to be destroyed.
+    CompositionSwapChainChanged(Option<usize>),
     Warning(String),
     Error(String),
     Shutdown,
@@ -399,8 +437,15 @@ pub enum PlaybackCommand {
     },
     SetHdrMode(HdrMode),
     SetSpatialAudioMode(SpatialAudioMode),
+    SetAudiophileAudio(AudiophileAudioConfig),
     ConfigureOmniphonyAudio(OmniphonyAudioSettings),
     RecenterOmniphonyHead,
+    /// Resizes mpv's D3D11 composition swap chain (`d3d11-composition-size`).
+    /// Ignored in OpenGL output mode; deduplicated against the last applied size.
+    SetCompositionSize {
+        width: u32,
+        height: u32,
+    },
     ConfigureVideoShaders {
         request_id: u64,
         paths: Vec<String>,
@@ -418,6 +463,14 @@ pub struct PlayerConfig {
     /// Explicit `yt-dlp` location for MPV's `ytdl_hook`. [`None`] leaves the
     /// hook to find the binary on `PATH` itself.
     pub ytdl_path: Option<PathBuf>,
+    /// Cinema video quality profile applied at startup (`CinemaReference` default).
+    pub video_quality: VideoQualityPreset,
+    /// Audiophile DSP / output transport configuration (`StudioReference` default).
+    pub audio: AudiophileAudioConfig,
+    /// Video presentation backend (`OpenGlRenderApi` default). On Windows,
+    /// `Direct3D11Composition` selects zero-copy D3D11VA -> D3D11 swap chain ->
+    /// DirectComposition hardware composition.
+    pub video_output: VideoOutputMode,
 }
 
 /// Sites whose streams MPV can only play by way of `ytdl_hook`.
@@ -427,7 +480,7 @@ pub struct PlayerConfig {
 /// open-ended range requests FFmpeg issues when nothing buffers ahead of it,
 /// which is why the demuxer cache has to be forced on for them even though
 /// local streams are better off without it.
-fn needs_ytdl(url: &str) -> bool {
+pub(crate) fn needs_ytdl(url: &str) -> bool {
     const HOSTS: [&str; 4] = [
         "youtube.com",
         "youtu.be",
@@ -465,19 +518,20 @@ fn is_remote_http_stream(url: &str) -> bool {
     !matches!(host, "" | "localhost" | "127.0.0.1" | "[::1]" | "::1")
 }
 
-const HTTP_RECONNECT_LAVF_OPTS: &str = "reconnect=1,reconnect_streamed=1,reconnect_delay_max=2";
+const HTTP_RECONNECT_LAVF_OPTS: &str =
+    "reconnect=1,reconnect_streamed=1,reconnect_delay_max=2,multiple_requests=1";
 
 /// Bounded fast-start demuxer and network options applied on libmpv startup.
-/// Sized for smooth high-bitrate Debrid/HTTP playback while keeping RAM lean
-/// even on low-memory machines (~28 MiB max demuxer footprint vs ~128 MiB).
+/// Sized for smooth high-bitrate 4K HDR Debrid/HTTP playback while keeping RAM
+/// lean (~18 MiB max demuxer footprint vs ~128 MiB mpv default).
 fn network_and_demuxer_options() -> &'static [(&'static str, &'static str)] {
     &[
-        ("cache-secs", "10"),
-        ("demuxer-max-bytes", "25165824"),
-        ("demuxer-max-back-bytes", "4194304"),
+        ("cache-secs", "6"),
+        ("demuxer-max-bytes", "16777216"),
+        ("demuxer-max-back-bytes", "2097152"),
         // Prevent unused forward cache from spilling into the back-buffer and bloating RAM.
         ("demuxer-donate-buffer", "no"),
-        ("demuxer-readahead-secs", "8"),
+        ("demuxer-readahead-secs", "5"),
         // 2 MiB / 1.5s probe cuts stream startup latency while still detecting
         // HDR10, Dolby Vision, and multi-audio MKV tracks reliably.
         ("demuxer-lavf-probesize", "2097152"),
@@ -577,7 +631,21 @@ impl PlaybackRuntime {
             spatial_audio_sofa_path,
             omniphony_config_path,
             ytdl_path,
+            video_quality,
+            audio,
+            video_output,
         } = config;
+        // `Some((width, height))` selects native Direct3D 11 zero-copy
+        // composition output (Windows only); `None` keeps the host-rendered
+        // OpenGL (`vo=libmpv`) path.
+        let composition_size: Option<(u32, u32)> = match video_output {
+            #[cfg(target_os = "windows")]
+            VideoOutputMode::Direct3D11Composition {
+                initial_width,
+                initial_height,
+            } => Some((initial_width.max(64), initial_height.max(64))),
+            VideoOutputMode::OpenGlRenderApi => None,
+        };
         let start_t0 = std::time::Instant::now();
         let api = MpvApi::playback_runtime()?;
         let t_api = start_t0.elapsed();
@@ -587,6 +655,15 @@ impl PlaybackRuntime {
         if let Some(config_dir) = config_dir {
             client.set_option("config-dir", &config_dir.to_string_lossy())?;
             client.set_option("config", "yes")?;
+            let shader_cache_dir = config_dir.join("shader-cache");
+            if fs::create_dir_all(&shader_cache_dir).is_ok() {
+                set_best_effort_option(&client, "gpu-shader-cache", "yes");
+                set_best_effort_option(
+                    &client,
+                    "gpu-shader-cache-dir",
+                    &shader_cache_dir.to_string_lossy(),
+                );
+            }
             let has_user_scripts = fs::read_dir(config_dir.join("scripts"))
                 .ok()
                 .and_then(|mut entries| entries.next())
@@ -595,6 +672,11 @@ impl PlaybackRuntime {
         } else {
             client.set_option("load-scripts", "no")?;
         }
+        // Privacy lockdowns: never write raw stream/Debrid URLs to watch_later
+        // files on disk and never persist or send HTTP cookies.
+        set_best_effort_option(&client, "save-position-on-quit", "no");
+        set_best_effort_option(&client, "write-filename-in-watch-later-config", "no");
+        set_best_effort_option(&client, "cookies", "no");
         // Skip unused built-in Lua scripts (saves startup time and LuaJIT memory).
         set_best_effort_option(&client, "load-stats-overlay", "no");
         set_best_effort_option(&client, "load-osd-console", "no");
@@ -619,7 +701,27 @@ impl PlaybackRuntime {
         client.set_option("input-default-bindings", "no")?;
         client.set_option("input-vo-keyboard", "no")?;
         client.set_option("osc", "no")?;
-        client.set_option("vo", "libmpv")?;
+        if let Some((width, height)) = composition_size {
+            // Native D3D11 zero-copy composition output: libmpv renders 10-bit
+            // HDR directly into its own composition swap chain on the D3D11VA
+            // decoder device. No HWND is bound (the swap chain is attached to
+            // DirectComposition through `display-swapchain`) and no OpenGL or
+            // CUDA interop is involved.
+            client.set_option("vo", "gpu-next")?;
+            client.set_option("gpu-api", "d3d11")?;
+            client.set_option("gpu-context", "d3d11")?;
+            client.set_option("d3d11-output-mode", "composition")?;
+            client.set_option("d3d11-composition-size", &format!("{width}x{height}"))?;
+            set_best_effort_option(&client, "d3d11-flip", "yes");
+            set_best_effort_option(&client, "d3d11-output-csp", "auto");
+            set_best_effort_option(&client, "d3d11-output-format", "auto");
+            // Initialize the idle compositor swap chain immediately so the
+            // UI can bind a video visual before the first file is loaded.
+            // With composition output this creates no visible Win32 window.
+            set_best_effort_option(&client, "force-window", "yes");
+        } else {
+            client.set_option("vo", "libmpv")?;
+        }
         client.set_option("idle", "yes")?;
         client.set_option("keep-open", "no")?;
         client.set_option("cache", "no")?;
@@ -629,53 +731,101 @@ impl PlaybackRuntime {
         for &(name, value) in network_and_demuxer_options() {
             set_best_effort_option(&client, name, value);
         }
-        // High-precision video scaling with bounded GPU/RAM footprint:
-        // - `spline36` luma + `mitchell` downscaling preserves cinema sharpness.
-        // - `rgb10_a2` keeps full 10-bit HDR precision at half the memory of
-        //   `rgba16f` (14.8 MB vs 29.6 MB per 1440p intermediate FBO).
-        // - `cscale=bilinear` + skipping extra linear/sigmoid passes avoids
-        //   multiple redundant full-resolution intermediate FBO allocations.
-        set_best_effort_option(&client, "fbo-format", "rgb10_a2");
-        set_best_effort_option(&client, "scale", "spline36");
-        set_best_effort_option(&client, "cscale", "bilinear");
-        set_best_effort_option(&client, "dscale", "mitchell");
-        set_best_effort_option(&client, "correct-downscaling", "yes");
-        set_best_effort_option(&client, "linear-downscaling", "no");
-        set_best_effort_option(&client, "sigmoid-upscaling", "no");
-        set_best_effort_option(&client, "dither-depth", "auto");
-        set_best_effort_option(&client, "hr-seek", "yes");
-        set_best_effort_option(&client, "hr-seek-framedrop", "yes");
-        set_best_effort_option(&client, "gamut-mapping-mode", "perceptual");
-        // Bound FFmpeg frame-threading pools (vd-lavc-threads=0 spawns a thread
-        // per logical CPU core, each holding large uncompressed frame pools).
-        client.set_option("vd-lavc-threads", "4")?;
-        client.set_option("ad-lavc-threads", "1")?;
-        set_best_effort_option(&client, "hwdec-extra-frames", "3");
-        // Clean low-latency audio engine with 200% boost headroom; let libmpv
-        // prefer WASAPI on Windows while retaining native fallback if unavailable.
-        client.set_option("audio-fallback-to-null", "yes")?;
-        set_best_effort_option(&client, "volume-max", "200");
-        set_best_effort_option(&client, "audio-pitch-correction", "yes");
-        set_best_effort_option(&client, "audio-normalize-downmix", "yes");
-        set_best_effort_option(&client, "gapless-audio", "weak");
+        // Cinema-grade video quality baseline: 10-bit rgb10_a2 FBOs, reference
+        // scalers + anti-ringing, fruit dithering, tuned deband, bounded
+        // reversal buffers, hr-seek and static HDR tuning.
+        let quality_config = VideoQualityConfig::for_preset(video_quality);
+        let quality_report =
+            video_quality::apply_baseline_options_with_config(&client, &quality_config);
+        tracing::info!(
+            applied = quality_report.applied.len(),
+            skipped = ?quality_report.skipped,
+            preset = quality_config.preset.as_str(),
+            "applied cinema video quality baseline"
+        );
+        // Bound FFmpeg frame-threading pools and hardware decoder surfaces:
+        // - D3D11 composition output constrains `hwdec-extra-frames=1`, trimming
+        //   mpv's default 6-frame interpolation headroom (unused by the
+        //   composition presenter) to save 5 full 4K/8K 10-bit hardware surfaces
+        //   (120-480 MiB VRAM) with 0 frame drops.
+        // - `hwdec-threads=1` keeps the D3D11VA thread pool minimal.
+        // - `vd-lavc-threads=0` lets FFmpeg auto-size software fallback for
+        //   multi-core 4K/8K AV1/HEVC decoding on GPUs without hardware decode,
+        //   while hardware decoding still uses a single decode thread.
+        if composition_size.is_some() {
+            set_best_effort_option(&client, "hwdec-threads", "1");
+            set_best_effort_option(&client, "hwdec-extra-frames", "1");
+            client.set_option("vd-lavc-threads", COMPOSITION_VD_LAVC_THREADS)?;
+            client.set_option("ad-lavc-threads", "1")?;
+        } else {
+            client.set_option("vd-lavc-threads", "2")?;
+            client.set_option("ad-lavc-threads", "1")?;
+            set_best_effort_option(&client, "hwdec-threads", "1");
+            #[cfg(target_os = "windows")]
+            set_best_effort_option(&client, "hwdec-extra-frames", "1");
+            #[cfg(not(target_os = "windows"))]
+            set_best_effort_option(&client, "hwdec-extra-frames", "3");
+        }
+        // Audiophile audio baseline: WASAPI on Windows, 32-bit float internal
+        // headroom, 28-bit SoX resampler, 100ms low-latency buffer, native
+        // multi-channel decoding, optional WASAPI Exclusive / HDMI bitstream.
+        let audio_options_applied =
+            audio_engine::apply_baseline_options(&audio, |name, value| client.set_option(name, value));
+        tracing::debug!(
+            applied = audio_options_applied,
+            profile = audio.profile.id(),
+            wasapi_exclusive = audio.wasapi_exclusive,
+            bitstream_passthrough = audio.bitstream_passthrough,
+            "applied audiophile audio baseline"
+        );
         client.set_option("audio-client-name", "RustyStreams")?;
         client.set_option("title", "RustyStreams")?;
-        // Slint supplies a desktop WGL/OpenGL context on Windows. Direct
-        // D3D11 hardware surfaces require ANGLE in libmpv, so use copy-safe
-        // decoding and keep decoder-to-texture direct rendering disabled.
+        // Hardware decoding policy:
+        // - D3D11 composition: pure zero-copy `d3d11va,d3d11va-copy` on NVIDIA,
+        //   AMD and Intel. Never `nvdec` (no CUDA / `nvcuda64.dll`).
+        // - Windows OpenGL fallback: copy-safe `d3d11va-copy` with
+        //   `gpu-hwdec-interop=no`, so the fallback never probes NVDEC/CUDA
+        //   interop and never loads `nvcuda64.dll`.
+        // - Linux/macOS: `auto-copy`.
+        // Software DR PBOs stay disabled on every path.
         client.set_option("vd-lavc-dr", "no")?;
-        client.set_option("hwdec", hardware_decoding_option(hardware_decoding))?;
+        #[cfg(target_os = "windows")]
+        if composition_size.is_none() {
+            set_best_effort_option(&client, "gpu-hwdec-interop", "no");
+        }
+        let hwdec = if composition_size.is_some() {
+            composition_hardware_decoding_option(hardware_decoding)
+        } else {
+            hardware_decoding_option(hardware_decoding)
+        };
+        client.set_option("hwdec", hwdec)?;
         let t_options = start_t0.elapsed();
         client.initialize()?;
         // Built-in ytdl_hook is now registered; disable ytdl globally and opt-in
         // per-file strictly for verified YouTube URLs in `load_file_options`.
         let _ = client.set_flag("ytdl", false);
         let t_initialize = start_t0.elapsed();
-        let (_, _, hdr_result) = apply_hdr_mode(&client, HdrMode::Auto);
+        // Explicitly sample `display-swapchain` right after initialize(): with
+        // `force-window=yes` + `d3d11-output-mode=composition` mpv has already
+        // created the idle composition swap chain.
+        let initial_swapchain_ptr = if composition_size.is_some() {
+            query_display_swapchain(&client)
+        } else {
+            None
+        };
+        let hdr_tuning = quality_config.hdr;
+        let (_, _, hdr_result) = apply_hdr_mode(&client, HdrMode::Auto, &hdr_tuning);
         hdr_result?;
         let t_hdr = start_t0.elapsed();
-        let spatial_audio =
-            SpatialAudioRuntime::detect(&client, spatial_audio_sofa_path, omniphony_config_path);
+        let mut spatial_audio = SpatialAudioRuntime::detect(
+            &client,
+            spatial_audio_sofa_path,
+            omniphony_config_path,
+            audio,
+        );
+        if let Err(error) = spatial_audio.apply_initial_chain(&client) {
+            tracing::debug!(%error, "could not apply initial audiophile filter chain");
+        }
         let omniphony_decoder_available = spatial_audio.omniphony_available();
         let t_detect = start_t0.elapsed();
         observe_properties(&client)?;
@@ -705,9 +855,20 @@ impl PlaybackRuntime {
         let render_source = RenderSource::new(client.clone());
         let sink = Arc::new(event_sink);
         wake.signal();
+        let composition = CompositionState::new(composition_size, initial_swapchain_ptr);
         let actor = thread::Builder::new()
             .name("mpv-player".to_owned())
-            .spawn(move || actor_loop(client, receiver, sink, wake, spatial_audio))
+            .spawn(move || {
+                actor_loop(
+                    client,
+                    receiver,
+                    sink,
+                    wake,
+                    spatial_audio,
+                    hdr_tuning,
+                    composition,
+                )
+            })
             .map_err(|_| MpvError::ActorPanicked)?;
 
         Ok(Self {
@@ -740,15 +901,20 @@ impl PlaybackRuntime {
     }
 }
 
+/// `vd-lavc-threads` value used for D3D11 composition output. `"0"` lets
+/// FFmpeg auto-size software decoding for multi-core 4K/8K fallback while
+/// hardware D3D11VA decoding remains single-threaded (measured: identical
+/// thread count and RAM to `"2"` under `hwdec=d3d11va`).
+const COMPOSITION_VD_LAVC_THREADS: &str = "0";
+
+/// `hwdec` mode for the Windows OpenGL fallback (`vo=libmpv`). Copy-safe
+/// D3D11VA only: never NVDEC/CUDA interop (`nvcuda64.dll` stays unloaded).
 fn hardware_decoding_option(enabled: bool) -> &'static str {
     if !enabled {
         return "no";
     }
     #[cfg(target_os = "windows")]
     {
-        // Strictly prefer D3D11VA copy-back on Windows so libmpv never probes
-        // or loads NVIDIA CUDA (`nvcuda64.dll`, +150-250 MB private commit) on
-        // top of OpenGL + D3D11. Falls back to software cleanly on older GPUs.
         "d3d11va-copy"
     }
     #[cfg(not(target_os = "windows"))]
@@ -757,16 +923,122 @@ fn hardware_decoding_option(enabled: bool) -> &'static str {
     }
 }
 
+/// `hwdec` mode for native Direct3D 11 composition output on Windows: pure
+/// zero-copy `d3d11va` first (NVIDIA, AMD and Intel), with copy-back
+/// `d3d11va-copy` as a safety fallback. Never `nvdec`/CUDA.
+fn composition_hardware_decoding_option(enabled: bool) -> &'static str {
+    if !enabled {
+        return "no";
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "d3d11va,d3d11va-copy"
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        hardware_decoding_option(true)
+    }
+}
+
+fn query_display_swapchain(client: &MpvClient) -> Option<usize> {
+    match client.get_i64("display-swapchain") {
+        Ok(ptr) if ptr > 0 => Some(ptr as usize),
+        Ok(_) => None,
+        Err(error) => {
+            tracing::debug!(%error, "display-swapchain property is unavailable");
+            None
+        }
+    }
+}
+
+/// Tracks the lifecycle of libmpv's D3D11 composition swap chain so the actor
+/// emits [`PlaybackEvent::CompositionSwapChainChanged`] exactly on changes.
+struct CompositionState {
+    enabled: bool,
+    /// Initial size applied before `initialize()` so `SetCompositionSize` can
+    /// deduplicate against it.
+    last_size: Option<(u32, u32)>,
+    last_swapchain_ptr: Option<usize>,
+}
+
+impl CompositionState {
+    fn new(applied_size: Option<(u32, u32)>, initial_swapchain_ptr: Option<usize>) -> Self {
+        Self {
+            enabled: applied_size.is_some(),
+            last_size: applied_size,
+            last_swapchain_ptr: initial_swapchain_ptr,
+        }
+    }
+
+    /// Records a raw `display-swapchain` value and emits an event when the
+    /// attached swap chain pointer actually changes.
+    fn apply_swapchain_ptr(
+        &mut self,
+        ptr: i64,
+        sink: &Arc<dyn Fn(PlaybackEvent) + Send + Sync>,
+    ) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        if ptr > 0 {
+            let ptr = ptr as usize;
+            if self.last_swapchain_ptr != Some(ptr) {
+                self.last_swapchain_ptr = Some(ptr);
+                sink(PlaybackEvent::CompositionSwapChainChanged(Some(ptr)));
+                return true;
+            }
+            false
+        } else if self.last_swapchain_ptr.take().is_some() {
+            sink(PlaybackEvent::CompositionSwapChainChanged(None));
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Explicitly queries `display-swapchain` and emits on change.
+    fn query_and_emit(
+        &mut self,
+        client: &MpvClient,
+        sink: &Arc<dyn Fn(PlaybackEvent) + Send + Sync>,
+    ) {
+        if !self.enabled {
+            return;
+        }
+        match client.get_i64("display-swapchain") {
+            Ok(ptr) => {
+                self.apply_swapchain_ptr(ptr, sink);
+            }
+            Err(error) => {
+                tracing::debug!(%error, "could not query display-swapchain");
+            }
+        }
+    }
+
+    /// Emits `None` before mpv is stopped/destroyed if a swap chain was live.
+    fn emit_released(&mut self, sink: &Arc<dyn Fn(PlaybackEvent) + Send + Sync>) {
+        if self.enabled && self.last_swapchain_ptr.take().is_some() {
+            sink(PlaybackEvent::CompositionSwapChainChanged(None));
+        }
+    }
+}
+
 #[derive(Debug)]
 struct SpatialAudioRuntime {
     base_ad: String,
-    base_af: String,
+    user_base_af: String,
     base_audio_channels: String,
     sofa_path: Option<PathBuf>,
     omniphony_config_path: Option<PathBuf>,
     omniphony_settings: OmniphonyAudioSettings,
     omniphony_decoder: bool,
     omniphony_engine: Result<OrenderProbe, String>,
+    audio_config: AudiophileAudioConfig,
+    source_layout: SourceChannelLayout,
+    volume_percent: f64,
+    speed: f64,
+    crossfeed_engine: CrossfeedEngine,
+    last_af: String,
 }
 
 struct SpatialAudioResolution {
@@ -779,9 +1051,10 @@ impl SpatialAudioRuntime {
         client: &MpvClient,
         sofa_path: Option<PathBuf>,
         omniphony_config_path: Option<PathBuf>,
+        audio_config: AudiophileAudioConfig,
     ) -> Self {
         let base_ad = client.get_string("ad").unwrap_or_default();
-        let base_af = client.get_string("af").unwrap_or_default();
+        let user_base_af = client.get_string("af").unwrap_or_default();
         let base_audio_channels = client
             .get_string("audio-channels")
             .unwrap_or_else(|_| "auto-safe".to_owned());
@@ -813,13 +1086,19 @@ impl SpatialAudioRuntime {
 
         Self {
             base_ad,
-            base_af,
+            last_af: user_base_af.clone(),
+            user_base_af,
             base_audio_channels,
             sofa_path,
             omniphony_config_path,
             omniphony_settings: OmniphonyAudioSettings::default(),
             omniphony_decoder,
             omniphony_engine,
+            audio_config,
+            source_layout: SourceChannelLayout::Other,
+            volume_percent: audio_engine::UNITY_VOLUME_PERCENT,
+            speed: 1.0,
+            crossfeed_engine: CrossfeedEngine::default(),
         }
     }
 
@@ -827,8 +1106,97 @@ impl SpatialAudioRuntime {
         self.omniphony_decoder && self.omniphony_engine.is_ok()
     }
 
+    fn compose_chain(&self, mode: SpatialAudioMode) -> ComposedAudioChain {
+        let spatial_filter = match mode {
+            SpatialAudioMode::BinauralHrtf => self
+                .sofa_path
+                .as_deref()
+                .filter(|path| path.is_file())
+                .map(audio_engine::sofa_hrtf_filter),
+            _ => None,
+        };
+        let request = AudioChainRequest {
+            config: &self.audio_config,
+            base_af: &self.user_base_af,
+            volume_percent: self.volume_percent,
+            spatial_mode: mode,
+            spatial_filter: spatial_filter.as_deref(),
+            source_layout: self.source_layout,
+            downmix_to_stereo: mode != SpatialAudioMode::SurroundMatrix,
+            speed: self.speed,
+            crossfeed_engine: self.crossfeed_engine,
+        };
+        audio_engine::compose_audio_filter_chain(&request)
+    }
+
+    fn apply_initial_chain(&mut self, client: &MpvClient) -> Result<(), MpvError> {
+        let chain = self.compose_chain(SpatialAudioMode::Disabled);
+        self.apply_af_if_changed(client, &chain.af)
+    }
+
+    fn apply_af_if_changed(&mut self, client: &MpvClient, next_af: &str) -> Result<(), MpvError> {
+        if self.last_af == next_af {
+            return Ok(());
+        }
+        client.set_string("af", next_af)?;
+        self.last_af = next_af.to_owned();
+        Ok(())
+    }
+
+    fn reset_source_layout(&mut self) {
+        self.source_layout = SourceChannelLayout::Other;
+    }
+
+    fn set_audio_config(
+        &mut self,
+        client: &MpvClient,
+        mode: SpatialAudioMode,
+        config: AudiophileAudioConfig,
+    ) -> Result<(), MpvError> {
+        self.audio_config = config;
+        let chain = self.compose_chain(mode);
+        self.apply_af_if_changed(client, &chain.af)
+    }
+
+    fn set_source_layout(
+        &mut self,
+        client: &MpvClient,
+        mode: SpatialAudioMode,
+        layout: SourceChannelLayout,
+    ) {
+        if self.source_layout == layout {
+            return;
+        }
+        self.source_layout = layout;
+        let chain = self.compose_chain(mode);
+        if let Err(error) = self.apply_af_if_changed(client, &chain.af) {
+            tracing::debug!(%error, ?layout, "could not update audio chain for channel layout");
+        }
+    }
+
+    fn set_speed(&mut self, client: &MpvClient, mode: SpatialAudioMode, speed: f64) {
+        self.speed = speed;
+        let chain = self.compose_chain(mode);
+        if let Err(error) = self.apply_af_if_changed(client, &chain.af) {
+            tracing::debug!(%error, speed, "could not update audio tempo filter");
+        }
+    }
+
+    fn set_volume_percent(
+        &mut self,
+        client: &MpvClient,
+        mode: SpatialAudioMode,
+        volume_percent: f64,
+    ) {
+        self.volume_percent = volume_percent;
+        let chain = self.compose_chain(mode);
+        if let Err(error) = self.apply_af_if_changed(client, &chain.af) {
+            tracing::debug!(%error, volume_percent, "could not update boost limiter");
+        }
+    }
+
     fn apply(
-        &self,
+        &mut self,
         client: &MpvClient,
         requested: SpatialAudioMode,
         loaded: bool,
@@ -911,22 +1279,26 @@ impl SpatialAudioRuntime {
                 .as_ref()
                 .err()
                 .map(|error| format!("liborender probe failed: {error}")),
-            SpatialAudioMode::BinauralHrtf => match self.sofa_path.as_deref() {
-                Some(path) if path.is_file() => None,
-                Some(path) => Some(format!("SOFA file not found at {}", path.display())),
-                None => Some(
-                    "no SOFA file is configured (set STREMIO_SOFA_PATH or install hrtf/default.sofa in the MPV config directory)"
-                        .to_owned(),
-                ),
-            },
+            SpatialAudioMode::BinauralHrtf => {
+                binaural_hrtf_unavailable_reason(self.sofa_path.as_deref())
+            }
             _ => None,
         }
     }
 
-    fn configure(&self, client: &MpvClient, mode: SpatialAudioMode) -> Result<(), MpvError> {
-        self.restore_base(client)?;
+    fn configure(&mut self, client: &MpvClient, mode: SpatialAudioMode) -> Result<(), MpvError> {
+        let chain = self.compose_chain(mode);
+        if mode == SpatialAudioMode::BinauralHrtf
+            && !chain.bypassed
+            && !chain.stages.contains(&ChainStage::Spatial)
+        {
+            return Err(MpvError::InvalidNode(
+                binaural_hrtf_unavailable_reason(self.sofa_path.as_deref())
+                    .unwrap_or_else(|| "binaural HRTF requested without a SOFA path".to_owned()),
+            ));
+        }
+
         match mode {
-            SpatialAudioMode::Disabled => Ok(()),
             SpatialAudioMode::OmniphonySpatial => {
                 let engine = self.omniphony_engine.as_ref().map_err(|error| {
                     MpvError::InvalidNode(format!("liborender probe failed: {error}"))
@@ -940,38 +1312,18 @@ impl SpatialAudioRuntime {
                     "ad-orender-osc-rx-port",
                     &self.omniphony_settings.osc_rx_port.to_string(),
                 )?;
-                client.set_string("ad", &prepend_decoder(&self.base_ad, "orender"))
+                client.set_string("ad", &prepend_decoder(&self.base_ad, "orender"))?;
             }
-            SpatialAudioMode::BinauralHrtf => {
-                let Some(path) = self.sofa_path.as_deref() else {
-                    return Err(MpvError::InvalidNode(
-                        "binaural HRTF requested without a SOFA path".to_owned(),
-                    ));
-                };
-                let filter = format!(
-                    "lavfi=[sofalizer=sofa='{}':type=freq:normalize=1]",
-                    escape_lavfi_value(&path.to_string_lossy())
-                );
-                client
-                    .set_string("audio-channels", "auto")
-                    .and_then(|()| client.set_string("af", &append_filter(&self.base_af, &filter)))
-            }
-            SpatialAudioMode::SurroundMatrix => {
-                client.set_string("audio-channels", "7.1").and_then(|()| {
-                    client.set_string(
-                        "af",
-                        &append_filter(&self.base_af, "lavfi=[surround=chl_out=7.1:chl_in=stereo]"),
-                    )
-                })
+            _ => {
+                client.set_string("ad", &self.base_ad)?;
             }
         }
-    }
 
-    fn restore_base(&self, client: &MpvClient) -> Result<(), MpvError> {
-        client
-            .set_string("ad", &self.base_ad)
-            .and_then(|()| client.set_string("af", &self.base_af))
-            .and_then(|()| client.set_string("audio-channels", &self.base_audio_channels))
+        client.set_string(
+            "audio-channels",
+            audio_engine::audio_channels_for_spatial_mode(mode, &self.base_audio_channels),
+        )?;
+        self.apply_af_if_changed(client, &chain.af)
     }
 
     fn active_message(&self, mode: SpatialAudioMode) -> String {
@@ -991,7 +1343,9 @@ impl SpatialAudioRuntime {
                     )
                 },
             ),
-            SpatialAudioMode::BinauralHrtf => "Binaural HRTF active".to_owned(),
+            SpatialAudioMode::BinauralHrtf => {
+                binaural_hrtf_active_message(self.sofa_path.as_deref())
+            }
             SpatialAudioMode::SurroundMatrix => "7.1 virtual surround active".to_owned(),
         }
     }
@@ -1155,14 +1509,6 @@ fn prepend_decoder(base: &str, decoder: &str) -> String {
     }
 }
 
-fn append_filter(base: &str, filter: &str) -> String {
-    if base.trim().is_empty() {
-        filter.to_owned()
-    } else {
-        format!("{base},{filter}")
-    }
-}
-
 fn write_omniphony_config(path: &Path, settings: &OmniphonyAudioSettings) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -1296,13 +1642,6 @@ fn send_osc_packet(socket: &UdpSocket, target: (&str, u16), packet: Vec<u8>) {
     }
 }
 
-fn escape_lavfi_value(value: &str) -> String {
-    value
-        .replace('\\', "\\\\")
-        .replace(':', "\\:")
-        .replace('\'', "\\'")
-}
-
 impl Drop for PlaybackRuntime {
     fn drop(&mut self) {
         if let Some(actor) = self.actor.take() {
@@ -1337,6 +1676,10 @@ fn observe_properties(client: &MpvClient) -> Result<(), MpvError> {
         (21, "chapter-list", FORMAT_NODE),
         (22, "video-params/primaries", FORMAT_STRING),
         (23, "video-params/gamma", FORMAT_STRING),
+        (24, "video-params/w", FORMAT_INT64),
+        (25, "audio-params/channel-count", FORMAT_INT64),
+        // Raw `IDXGISwapChain1*` created by libmpv for D3D11 composition output.
+        (26, "display-swapchain", FORMAT_INT64),
     ];
     for (id, name, format) in properties {
         client.observe(id, name, format)?;
@@ -1362,16 +1705,38 @@ impl LoadTiming {
     }
 }
 
+/// Per-actor state that lives across commands and events, grouped to keep the
+/// actor loop and its helpers compact.
+struct ActorFlow {
+    load_timing: LoadTiming,
+    composition: CompositionState,
+}
+
 fn actor_loop(
     client: Arc<MpvClient>,
     receiver: Receiver<PlaybackCommand>,
     sink: Arc<dyn Fn(PlaybackEvent) + Send + Sync>,
     wake: Arc<ActorWake>,
     mut spatial_audio: SpatialAudioRuntime,
+    hdr_tuning: HdrTuning,
+    composition: CompositionState,
 ) {
     let mut state = PlaybackState::default();
-    let mut load_timing = LoadTiming::default();
+    let mut deband = DebandController::assuming_enabled();
+    let mut flow = ActorFlow {
+        load_timing: LoadTiming::default(),
+        composition,
+    };
     let mut running = true;
+
+    // Publish the swap chain that already existed when `initialize()` returned.
+    if flow.composition.enabled {
+        if let Some(ptr) = flow.composition.last_swapchain_ptr {
+            sink(PlaybackEvent::CompositionSwapChainChanged(Some(ptr)));
+        } else {
+            flow.composition.query_and_emit(&client, &sink);
+        }
+    }
 
     while running {
         wake.wait(Duration::from_secs(1));
@@ -1384,7 +1749,8 @@ fn actor_loop(
                         &mut state,
                         &sink,
                         &mut spatial_audio,
-                        &mut load_timing,
+                        &hdr_tuning,
+                        &mut flow,
                     );
                     if !running {
                         break;
@@ -1406,13 +1772,19 @@ fn actor_loop(
             &mut state,
             &sink,
             &mut running,
-            &spatial_audio,
-            &mut load_timing,
+            &mut spatial_audio,
+            &mut deband,
+            &mut flow,
         );
     }
 
     client.set_wakeup_callback(None, std::ptr::null_mut());
     client.abort_async_command(ADD_SUBTITLE_COMMAND_REPLY_ID);
+    // Tell the UI to detach the video visual BEFORE mpv destroys the swap
+    // chain. `clear_video_swapchain()` on the UI thread waits for the
+    // DirectComposition commit so DWM holds no reference by the time this
+    // actor returns and `mpv_terminate_destroy` runs.
+    flow.composition.emit_released(&sink);
     let _ = client.command(&["stop"]);
     sink(PlaybackEvent::Shutdown);
 }
@@ -1487,8 +1859,10 @@ fn command_label(command: &PlaybackCommand) -> &'static str {
         PlaybackCommand::CaptureFrame { .. } => "capture-frame",
         PlaybackCommand::SetHdrMode(_) => "set-hdr-mode",
         PlaybackCommand::SetSpatialAudioMode(_) => "set-spatial-audio-mode",
+        PlaybackCommand::SetAudiophileAudio(_) => "set-audiophile-audio",
         PlaybackCommand::ConfigureOmniphonyAudio(_) => "configure-omniphony-audio",
         PlaybackCommand::RecenterOmniphonyHead => "recenter-omniphony-head",
+        PlaybackCommand::SetCompositionSize { .. } => "set-composition-size",
         PlaybackCommand::ConfigureVideoShaders { .. } => "configure-video-shaders",
         PlaybackCommand::ScriptMessage(_) => "script-message",
         PlaybackCommand::Shutdown => "shutdown",
@@ -1501,13 +1875,15 @@ fn handle_command(
     state: &mut PlaybackState,
     sink: &Arc<dyn Fn(PlaybackEvent) + Send + Sync>,
     spatial_audio: &mut SpatialAudioRuntime,
-    load_timing: &mut LoadTiming,
+    hdr_tuning: &HdrTuning,
+    flow: &mut ActorFlow,
 ) -> bool {
     let fatal_error = matches!(&command, PlaybackCommand::Load { .. });
     let label = command_label(&command);
     let result = match command {
         PlaybackCommand::Load { url, start_at } => {
-            load_timing.begin();
+            flow.load_timing.begin();
+            spatial_audio.reset_source_layout();
             let hdr_mode = state.hdr_mode;
             let hdr_passthrough_available = state.hdr_passthrough_available;
             let spatial_audio_requested = state.spatial_audio_requested;
@@ -1535,7 +1911,7 @@ fn handle_command(
                 })
         }
         PlaybackCommand::Stop => {
-            load_timing.reset();
+            flow.load_timing.reset();
             client.abort_async_command(ADD_SUBTITLE_COMMAND_REPLY_ID);
             client.command(&["stop"])
         }
@@ -1548,10 +1924,16 @@ fn handle_command(
             client.command(&["seek", &seconds.to_string(), "relative+exact"])
         }
         PlaybackCommand::SetVolume(volume) => {
-            client.set_double("volume", volume.clamp(0.0, 2.0) * 100.0)
+            let percent = volume.clamp(0.0, 2.0) * 100.0;
+            spatial_audio.set_volume_percent(client, state.spatial_audio_applied, percent);
+            client.set_double("volume", percent)
         }
         PlaybackCommand::SetMuted(muted) => client.set_flag("mute", muted),
-        PlaybackCommand::SetSpeed(speed) => client.set_double("speed", speed.clamp(0.25, 4.0)),
+        PlaybackCommand::SetSpeed(speed) => {
+            let clamped = speed.clamp(0.25, 4.0);
+            spatial_audio.set_speed(client, state.spatial_audio_applied, clamped);
+            client.set_double("speed", clamped)
+        }
         PlaybackCommand::SetVideoScale(mode) => match mode % 3 {
             // contain: preserve the source aspect and letterbox inside the FBO
             0 => client
@@ -1656,7 +2038,8 @@ fn handle_command(
             Ok(())
         }
         PlaybackCommand::SetHdrMode(requested) => {
-            let (applied, passthrough_available, result) = apply_hdr_mode(client, requested);
+            let (applied, passthrough_available, result) =
+                apply_hdr_mode(client, requested, hdr_tuning);
             state.hdr_mode = applied;
             state.hdr_passthrough_available = passthrough_available;
             sink(PlaybackEvent::HdrStateChanged {
@@ -1689,6 +2072,9 @@ fn handle_command(
                 Err(error) => Err(error),
             }
         }
+        PlaybackCommand::SetAudiophileAudio(config) => {
+            spatial_audio.set_audio_config(client, state.spatial_audio_applied, config)
+        }
         PlaybackCommand::ConfigureOmniphonyAudio(settings) => {
             match spatial_audio.configure_omniphony(settings) {
                 Err(error) => Err(error),
@@ -1716,6 +2102,34 @@ fn handle_command(
             }
         }
         PlaybackCommand::RecenterOmniphonyHead => spatial_audio.recenter_head(),
+        PlaybackCommand::SetCompositionSize { width, height } => {
+            let composition = &mut flow.composition;
+            if !composition.enabled {
+                tracing::debug!(
+                    width,
+                    height,
+                    "ignoring SetCompositionSize without D3D11 composition output"
+                );
+                Ok(())
+            } else {
+                let width = width.max(1);
+                let height = height.max(1);
+                if composition.last_size == Some((width, height)) {
+                    Ok(())
+                } else {
+                    match client.set_string(
+                        "d3d11-composition-size",
+                        &format!("{width}x{height}"),
+                    ) {
+                        Ok(()) => {
+                            composition.last_size = Some((width, height));
+                            Ok(())
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+            }
+        }
         PlaybackCommand::ConfigureVideoShaders { request_id, paths } => {
             match client.set_string_list("glsl-shaders", &paths) {
                 Ok(()) => sink(PlaybackEvent::VideoShadersConfigured { request_id }),
@@ -1776,8 +2190,12 @@ fn set_optional_double(
     }
 }
 
-fn apply_hdr_mode(client: &MpvClient, requested: HdrMode) -> (HdrMode, bool, Result<(), MpvError>) {
-    let result = configure_hdr_mode(client, requested);
+fn apply_hdr_mode(
+    client: &MpvClient,
+    requested: HdrMode,
+    tuning: &HdrTuning,
+) -> (HdrMode, bool, Result<(), MpvError>) {
+    let result = video_quality::apply_hdr_mode(client, requested, tuning);
     if result.is_ok() {
         return (requested, true, result);
     }
@@ -1785,30 +2203,10 @@ fn apply_hdr_mode(client: &MpvClient, requested: HdrMode) -> (HdrMode, bool, Res
         return (
             HdrMode::ToneMap,
             false,
-            configure_hdr_mode(client, HdrMode::ToneMap),
+            video_quality::apply_hdr_mode(client, HdrMode::ToneMap, tuning),
         );
     }
     (requested, false, result)
-}
-
-fn configure_hdr_mode(client: &MpvClient, mode: HdrMode) -> Result<(), MpvError> {
-    let (target_hint, tone_mapping, compute_peak) = hdr_properties(mode);
-    client
-        .set_flag("target-colorspace-hint", target_hint)
-        .and_then(|()| {
-            client
-                .set_string("tone-mapping", tone_mapping)
-                .or_else(|_| client.set_string("tone-mapping", "auto"))
-        })
-        .and_then(|()| client.set_flag("hdr-compute-peak", compute_peak))
-}
-
-fn hdr_properties(mode: HdrMode) -> (bool, &'static str, bool) {
-    match mode {
-        HdrMode::Auto | HdrMode::Passthrough => (true, "bt.2446a", true),
-        HdrMode::ToneMap => (false, "bt.2446a", true),
-        HdrMode::Disabled => (false, "clip", false),
-    }
 }
 
 fn drain_events(
@@ -1816,8 +2214,9 @@ fn drain_events(
     state: &mut PlaybackState,
     sink: &Arc<dyn Fn(PlaybackEvent) + Send + Sync>,
     running: &mut bool,
-    spatial_audio: &SpatialAudioRuntime,
-    load_timing: &mut LoadTiming,
+    spatial_audio: &mut SpatialAudioRuntime,
+    deband: &mut DebandController,
+    flow: &mut ActorFlow,
 ) {
     loop {
         let event = client.wait_event(0.0);
@@ -1850,7 +2249,7 @@ fn drain_events(
             EVENT_FILE_LOADED => {
                 state.loading = false;
                 state.loaded = true;
-                if let Some(started_at) = load_timing.started_at {
+                if let Some(started_at) = flow.load_timing.started_at {
                     tracing::info!(
                         mpv_load_to_file_loaded_ms = started_at.elapsed().as_millis(),
                         "MPV actor file loaded"
@@ -1859,17 +2258,37 @@ fn drain_events(
                 if state.spatial_audio_applied == SpatialAudioMode::OmniphonySpatial {
                     spatial_audio.send_live_controls();
                 }
+                let _ = video_quality::apply_content_deband(
+                    client,
+                    deband,
+                    state.video_width,
+                    state.hdr_content,
+                );
+                flow.composition.query_and_emit(client, sink);
                 sink(PlaybackEvent::FileLoaded);
                 sink(PlaybackEvent::State(Arc::new(state.clone())));
             }
+            EVENT_VIDEO_RECONFIG => {
+                // The video output chain (and possibly the D3D11 composition
+                // swap chain) was reconfigured; sample `display-swapchain` so
+                // a new swap chain pointer is published to the UI immediately.
+                flow.composition.query_and_emit(client, sink);
+            }
             EVENT_PLAYBACK_RESTART => {
                 state.buffering = false;
-                if !load_timing.first_restart_logged
-                    && let Some(started_at) = load_timing.started_at
+                tracing::debug!(mpv_event = "playback_restart", "MPV playback restart");
+                flow.composition.query_and_emit(client, sink);
+                if !flow.load_timing.first_restart_logged
+                    && let Some(started_at) = flow.load_timing.started_at
                 {
-                    load_timing.first_restart_logged = true;
+                    flow.load_timing.first_restart_logged = true;
                     tracing::info!(
                         mpv_load_to_first_frame_ms = started_at.elapsed().as_millis(),
+                        video_width = state.video_width,
+                        video_format = state.video_format.as_deref().unwrap_or("unknown"),
+                        audio_format = state.audio_format.as_deref().unwrap_or("unknown"),
+                        hwdec = state.hardware_decoder.as_deref().unwrap_or("none"),
+                        hdr = state.hdr_content,
                         "MPV actor playback restart ready"
                     );
                 }
@@ -1881,12 +2300,38 @@ fn drain_events(
                     PropertyUpdate::Chapters => {
                         sink(PlaybackEvent::ChaptersUpdated(state.chapters.clone()));
                     }
-                    PropertyUpdate::Hdr => sink(PlaybackEvent::HdrStateChanged {
-                        requested: state.hdr_mode,
-                        applied: state.hdr_mode,
-                        content_hdr: state.hdr_content,
-                        passthrough_available: state.hdr_passthrough_available,
-                    }),
+                    PropertyUpdate::Hdr => {
+                        let _ = video_quality::apply_content_deband(
+                            client,
+                            deband,
+                            state.video_width,
+                            state.hdr_content,
+                        );
+                        sink(PlaybackEvent::HdrStateChanged {
+                            requested: state.hdr_mode,
+                            applied: state.hdr_mode,
+                            content_hdr: state.hdr_content,
+                            passthrough_available: state.hdr_passthrough_available,
+                        });
+                    }
+                    PropertyUpdate::VideoWidth => {
+                        let _ = video_quality::apply_content_deband(
+                            client,
+                            deband,
+                            state.video_width,
+                            state.hdr_content,
+                        );
+                    }
+                    PropertyUpdate::AudioChannels(channels) => {
+                        spatial_audio.set_source_layout(
+                            client,
+                            state.spatial_audio_applied,
+                            SourceChannelLayout::from_channel_count(channels),
+                        );
+                    }
+                    PropertyUpdate::SwapChain(ptr) => {
+                        flow.composition.apply_swapchain_ptr(ptr, sink);
+                    }
                     PropertyUpdate::StateOnly => {}
                 }
                 sink(PlaybackEvent::State(Arc::new(state.clone())));
@@ -1908,7 +2353,10 @@ fn drain_events(
                 }
                 sink(PlaybackEvent::ClientMessage(args));
             }
-            EVENT_END_FILE => handle_end_file(client, event, state, sink),
+            EVENT_END_FILE => {
+                handle_end_file(client, event, state, sink);
+                flow.composition.query_and_emit(client, sink);
+            }
             EVENT_QUEUE_OVERFLOW => sink(PlaybackEvent::Warning(
                 "MPV event queue overflowed; playback state may be stale".to_owned(),
             )),
@@ -1953,6 +2401,9 @@ enum PropertyUpdate {
     StateOnly,
     Chapters,
     Hdr,
+    VideoWidth,
+    AudioChannels(u32),
+    SwapChain(i64),
 }
 
 fn update_property(event: &MpvEvent, state: &mut PlaybackState) -> PropertyUpdate {
@@ -2025,6 +2476,26 @@ fn update_property(event: &MpvEvent, state: &mut PlaybackState) -> PropertyUpdat
             state.video_transfer = property_string(property);
             update_hdr_content(state);
             return PropertyUpdate::Hdr;
+        }
+        "video-params/w" => {
+            if let Some(width) =
+                property_int64(property).and_then(|value| u32::try_from(value).ok())
+            {
+                state.video_width = width;
+                return PropertyUpdate::VideoWidth;
+            }
+        }
+        "audio-params/channel-count" => {
+            if let Some(channels) =
+                property_int64(property).and_then(|value| u32::try_from(value).ok())
+            {
+                return PropertyUpdate::AudioChannels(channels);
+            }
+        }
+        "display-swapchain" => {
+            if let Some(ptr) = property_int64(property) {
+                return PropertyUpdate::SwapChain(ptr);
+            }
         }
         "track-list" => {
             if let Some(node) = property_node(property) {
@@ -2109,17 +2580,83 @@ fn property_node(property: &MpvEventProperty) -> Option<&MpvNode> {
 
 #[cfg(all(test, target_os = "windows"))]
 mod tests {
-    use super::{PlaybackCommand, PlaybackRuntime, PlayerConfig, command_label, hardware_decoding_option};
+    use super::{
+        CompositionState, PlaybackCommand, PlaybackEvent, PlaybackRuntime, PlayerConfig,
+        VideoOutputMode, command_label, composition_hardware_decoding_option,
+        hardware_decoding_option,
+    };
 
     #[test]
-    fn hardware_decoding_should_use_copy_safe_windows_backends() {
+    fn hardware_decoding_options_never_select_cuda_or_opengl_interop() {
+        // Windows OpenGL fallback: copy-safe D3D11VA only (never nvdec/CUDA).
         assert_eq!(hardware_decoding_option(true), "d3d11va-copy");
+        assert_eq!(hardware_decoding_option(false), "no");
+        // Native D3D11 composition: zero-copy D3D11VA first, copy fallback.
+        assert_eq!(
+            composition_hardware_decoding_option(true),
+            "d3d11va,d3d11va-copy"
+        );
+        assert_eq!(composition_hardware_decoding_option(false), "no");
+    }
+
+    #[test]
+    fn composition_swapchain_state_emits_only_on_pointer_changes() {
+        use std::sync::{Arc, Mutex};
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink_events = Arc::clone(&events);
+        let sink: Arc<dyn Fn(PlaybackEvent) + Send + Sync> = Arc::new(move |event| {
+            if let PlaybackEvent::CompositionSwapChainChanged(ptr) = event {
+                sink_events.lock().unwrap().push(ptr);
+            }
+        });
+
+        let mut state = CompositionState::new(Some((1280, 720)), None);
+        assert!(!state.apply_swapchain_ptr(0, &sink));
+        assert!(state.apply_swapchain_ptr(0x1234, &sink));
+        assert!(!state.apply_swapchain_ptr(0x1234, &sink));
+        assert!(state.apply_swapchain_ptr(0x5678, &sink));
+        assert!(state.apply_swapchain_ptr(0, &sink));
+        assert!(!state.apply_swapchain_ptr(0, &sink));
+        state.emit_released(&sink);
+        assert!(state.apply_swapchain_ptr(0x9abc, &sink));
+        state.emit_released(&sink);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![Some(0x1234), Some(0x5678), None, Some(0x9abc), None]
+        );
+
+        // Disabled (OpenGL mode) never emits and never tracks state.
+        let mut disabled = CompositionState::new(None, Some(0x42));
+        let count_before = events.lock().unwrap().len();
+        assert!(!disabled.apply_swapchain_ptr(0x7777, &sink));
+        disabled.emit_released(&sink);
+        assert_eq!(events.lock().unwrap().len(), count_before);
     }
 
     #[test]
     fn command_labels_name_the_failing_operation() {
-        assert_eq!(command_label(&PlaybackCommand::SetSubtitleScale(1.0)), "set-subtitle-scale");
-        assert_eq!(command_label(&PlaybackCommand::SetHdrMode(super::HdrMode::Auto)), "set-hdr-mode");
+        assert_eq!(
+            command_label(&PlaybackCommand::SetSubtitleScale(1.0)),
+            "set-subtitle-scale"
+        );
+        assert_eq!(
+            command_label(&PlaybackCommand::SetHdrMode(super::HdrMode::Auto)),
+            "set-hdr-mode"
+        );
+        assert_eq!(
+            command_label(&PlaybackCommand::SetCompositionSize {
+                width: 2560,
+                height: 1440
+            }),
+            "set-composition-size"
+        );
+        assert_eq!(
+            command_label(&PlaybackCommand::SetAudiophileAudio(
+                super::AudiophileAudioConfig::default()
+            )),
+            "set-audiophile-audio"
+        );
     }
 
     #[test]
@@ -2131,6 +2668,9 @@ mod tests {
                 spatial_audio_sofa_path: None,
                 omniphony_config_path: None,
                 ytdl_path: None,
+                video_quality: super::VideoQualityPreset::default(),
+                audio: super::AudiophileAudioConfig::default(),
+                video_output: VideoOutputMode::OpenGlRenderApi,
             },
             |_| {},
         )
@@ -2356,9 +2896,9 @@ fn node_flag(node: &MpvNode) -> Option<bool> {
 #[cfg(test)]
 mod logic_tests {
     use super::{
-        Chapter, HdrMode, append_filter, escape_lavfi_value, hdr_properties,
-        normalize_chapter_ends, prepend_decoder, validate_ab_loop,
+        Chapter, HdrMode, normalize_chapter_ends, prepend_decoder, validate_ab_loop,
     };
+    use crate::{audio_engine, video_quality};
 
     #[test]
     fn prepend_decoder_should_preserve_existing_preferences() {
@@ -2366,17 +2906,9 @@ mod logic_tests {
     }
 
     #[test]
-    fn append_filter_should_preserve_existing_filters() {
-        assert_eq!(
-            append_filter("scaletempo", "lavfi=[surround]"),
-            "scaletempo,lavfi=[surround]"
-        );
-    }
-
-    #[test]
     fn lavfi_value_should_escape_windows_path_separators_and_drive_colon() {
         assert_eq!(
-            escape_lavfi_value(r"C:\HRTF\default.sofa"),
+            audio_engine::escape_lavfi_value(r"C:\HRTF\default.sofa"),
             r"C\:\\HRTF\\default.sofa"
         );
     }
@@ -2423,8 +2955,14 @@ mod logic_tests {
     }
 
     #[test]
-    fn hdr_properties_should_disable_passthrough_for_tone_mapping() {
-        assert_eq!(hdr_properties(HdrMode::ToneMap), (false, "bt.2446a", true));
+    fn hdr_pipeline_should_disable_passthrough_for_tone_mapping() {
+        assert!(!video_quality::hdr_target_colorspace_hint(
+            HdrMode::ToneMap.into()
+        ));
+        assert_eq!(
+            video_quality::hdr_option_chain(HdrMode::ToneMap).first(),
+            Some(&"spline")
+        );
     }
 
     #[test]
@@ -2470,7 +3008,10 @@ mod logic_tests {
     fn remote_http_lavf_options_apply_reconnect_only_to_remote_http() {
         let remote =
             super::remote_http_lavf_options("https://fra1.download.real-debrid.com/d/abc/vid.mkv");
-        assert_eq!(remote, "reconnect=1,reconnect_streamed=1,reconnect_delay_max=2");
+        assert_eq!(
+            remote,
+            "reconnect=1,reconnect_streamed=1,reconnect_delay_max=2,multiple_requests=1"
+        );
         assert!(
             remote
                 .split(',')

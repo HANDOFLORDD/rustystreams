@@ -1,6 +1,6 @@
 [package]
 name = "rustystreams"
-version = "1.0.11"
+version = "1.0.12"
 authors = ["perpetus <perpetus.github@gmail.com>", "RustyStreams contributors"]
 edition = "2024"
 license = "GPL-3.0-only"
@@ -55,6 +55,7 @@ minidumper.workspace = true
 mimalloc = "0.1.52"
 arboard = { version = "3.6.1", default-features = false }
 hex = "0.4.3"
+sha2 = "0.11.0"
 open = "5.4.1"
 percent-encoding.workspace = true
 self_update.workspace = true
@@ -76,7 +77,7 @@ hotpath = { version = "0.23.2", default-features = false }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_UI_Shell", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_ProcessStatus", "Win32_System_Threading"] }
 # Ergonomic COM for the taskbar thumbnail toolbar (ITaskbarList3) and the
-# notification-area tray host, plus D3D11 for the background GPU-driver pre-warm.
+# notification-area tray host.
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_System_Com",
@@ -87,9 +88,6 @@ windows = { version = "0.62", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
     "Win32_Graphics_Gdi",
-    "Win32_Graphics_Direct3D",
-    "Win32_Graphics_Direct3D11",
-    "Win32_Graphics_Dxgi",
 ] }
 
 

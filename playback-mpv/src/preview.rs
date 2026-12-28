@@ -363,16 +363,18 @@ fn configure_client(client: &MpvClient, config: &PreviewConfig) -> Result<(), Mp
         ("volume", "60"),
         ("sid", "no"),
         ("sub-auto", "no"),
-        ("ytdl", "yes"),
+        ("ytdl", "no"),
         ("ytdl-format", PREVIEW_YTDL_FORMAT),
         ("hwdec", preview_hwdec(config.hardware_decoding)),
         ("screenshot-sw", "yes"),
-        ("vd-lavc-threads", "2"),
+        ("vd-lavc-threads", "1"),
         ("vd-lavc-fast", "yes"),
         ("cache", "yes"),
-        ("cache-secs", "6"),
-        ("demuxer-max-bytes", "8388608"),
-        ("demuxer-max-back-bytes", "2097152"),
+        ("cache-secs", "3"),
+        ("demuxer-max-bytes", "4194304"),
+        ("demuxer-max-back-bytes", "1048576"),
+        ("demuxer-donate-buffer", "no"),
+        ("hr-seek", "no"),
         ("sws-scaler", "fast-bilinear"),
         ("loop-file", if config.loop_playback { "inf" } else { "no" }),
     ];
@@ -390,16 +392,17 @@ fn configure_client(client: &MpvClient, config: &PreviewConfig) -> Result<(), Mp
 }
 
 const fn preview_hwdec(hardware_decoding: bool) -> &'static str {
-    if !hardware_decoding {
-        return "no";
-    }
+    let _ = hardware_decoding;
+    // Hover trailers are decoded at 480x270 with a single software thread.
+    // On Windows, spawning a second D3D11VA device + driver worker threads
+    // costs ~25 threads and >100 MB private commit just for a muted popup clip.
     #[cfg(target_os = "windows")]
     {
-        "d3d11va-copy"
+        "no"
     }
     #[cfg(not(target_os = "windows"))]
     {
-        "auto-copy"
+        if hardware_decoding { "auto-copy" } else { "no" }
     }
 }
 
@@ -567,7 +570,11 @@ fn load_source(
     } else {
         0.0
     };
-    let load_options = format!("start={start:.6},pause=no");
+    let load_options = if crate::actor::needs_ytdl(&source.url) {
+        format!("start={start:.6},pause=no,ytdl=yes")
+    } else {
+        format!("start={start:.6},pause=no")
+    };
     // MPV 0.38 and newer place the playlist index before per-file options:
     // loadfile <url> <flags> <index> <options>.
     client

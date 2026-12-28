@@ -19,6 +19,22 @@ use crate::ffi::{
     RENDER_PARAM_SKIP_RENDERING, RENDER_UPDATE_FRAME,
 };
 
+/// Maximum number of texture units whose `TEXTURE_2D` and sampler bindings are
+/// captured before and restored after an MPV render call.
+///
+/// MPV's `vo_gpu` OpenGL backend binds its input planes, 3D LUT, dither map and
+/// user-shader hook textures sequentially starting at `GL_TEXTURE0`; even the
+/// largest built-in pass stays well below 16 units. Slint's Skia renderer never
+/// lets MPV see more than its own bindings either, so units above this cap are
+/// never touched by MPV and do not need to be queried or restored. Capping is
+/// important on NVIDIA, where `GL_MAX_TEXTURE_IMAGE_UNITS` is 32 and querying
+/// every unit costs ~100 synchronous driver calls per frame.
+const MAX_TRACKED_TEXTURE_UNITS: usize = 16;
+
+/// `MPV_RENDER_PARAM_DEPTH` from `mpv/render.h` (`playback-mpv/src/ffi.rs` only
+/// exposes the render parameters this crate used historically).
+const RENDER_PARAM_DEPTH: c_int = 5;
+
 /// OpenGL function resolver supplied by Slint while its context is current.
 pub type OpenGlProcAddress<'a> = &'a dyn Fn(&CStr) -> *const c_void;
 
@@ -68,9 +84,17 @@ impl std::fmt::Display for VideoShaderUnsupportedReason {
 
 #[derive(Clone, Copy)]
 struct TextureUnitState {
-    unit: u32,
     texture_2d: Option<glow::NativeTexture>,
     sampler: Option<glow::NativeSampler>,
+}
+
+const EMPTY_TEXTURE_UNIT: TextureUnitState = TextureUnitState {
+    texture_2d: None,
+    sampler: None,
+};
+
+fn tracked_texture_unit_count(fragment_texture_units: u32) -> usize {
+    (fragment_texture_units as usize).min(MAX_TRACKED_TEXTURE_UNITS)
 }
 
 #[derive(Clone, Copy)]
@@ -96,7 +120,9 @@ struct OpenGlState {
     pixel_pack_buffer: Option<glow::NativeBuffer>,
     pixel_unpack_buffer: Option<glow::NativeBuffer>,
     active_texture: u32,
-    texture_units: Vec<TextureUnitState>,
+    texture_units: [TextureUnitState; MAX_TRACKED_TEXTURE_UNITS],
+    texture_unit_count: usize,
+    unpack_row_length: i32,
     viewport: [c_int; 4],
     scissor_box: [c_int; 4],
     clear_color: [f32; 4],
@@ -142,6 +168,7 @@ struct OpenGlCapabilities {
     texture_swizzle: bool,
     rasterizer_discard: bool,
     sized_rgba8: bool,
+    row_length: bool,
     desktop_multisample: bool,
     framebuffer_srgb: bool,
 }
@@ -179,6 +206,10 @@ impl OpenGlCapabilities {
             },
             rasterizer_discard: at_least(3, 0),
             sized_rgba8: !is_embedded || major >= 3,
+            // GL_UNPACK_ROW_LENGTH is core in desktop OpenGL and OpenGL ES 3.0,
+            // but not in OpenGL ES 2.0 (where PixelStorei would raise
+            // GL_INVALID_ENUM on the shared Slint context).
+            row_length: !is_embedded || major >= 3,
             // These enable flags are desktop GL state. Querying them on GLES can
             // produce GL_INVALID_ENUM and contaminate the shared context.
             desktop_multisample: !is_embedded,
@@ -229,14 +260,8 @@ impl OpenGlContextCapabilities {
         }
     }
 
-    fn texture_units(self, active_texture: u32) -> Vec<u32> {
-        let mut units = (0..self.fragment_texture_units)
-            .map(|index| glow::TEXTURE0 + index)
-            .collect::<Vec<_>>();
-        if !units.contains(&active_texture) {
-            units.push(active_texture);
-        }
-        units
+    fn tracked_texture_unit_count(self) -> usize {
+        tracked_texture_unit_count(self.fragment_texture_units)
     }
 }
 
@@ -244,12 +269,17 @@ fn prepare_for_mpv(gl: &glow::Context, context_capabilities: OpenGlContextCapabi
     // SAFETY: Slint's rendering notifier guarantees that this context is
     // current. The surrounding OpenGlStateGuard restores every changed value.
     unsafe {
-        let active_texture = gl.get_parameter_i32(glow::ACTIVE_TEXTURE) as u32;
-        for unit in context_capabilities.texture_units(active_texture) {
+        // MPV binds its own input textures on the units it uses, but it never
+        // binds sampler objects. Leftover Slint sampler objects on those units
+        // would override MPV's texture filtering, and leftover Slint textures
+        // could leak into an unbound sampler. Clear both on the bounded set of
+        // units MPV can possibly touch (not every unit the driver advertises).
+        for index in 0..context_capabilities.tracked_texture_unit_count() {
+            let unit = glow::TEXTURE0 + index as u32;
             gl.active_texture(unit);
             gl.bind_texture(glow::TEXTURE_2D, None);
             if context_capabilities.state.sampler_objects {
-                gl.bind_sampler(unit - glow::TEXTURE0, None);
+                gl.bind_sampler(index as u32, None);
             }
         }
         gl.active_texture(glow::TEXTURE0);
@@ -288,18 +318,21 @@ impl OpenGlState {
             gl.get_parameter_f32_slice(glow::COLOR_CLEAR_VALUE, &mut clear_color);
             gl.get_parameter_f32_slice(glow::BLEND_COLOR, &mut blend_color);
             let active_texture = gl.get_parameter_i32(glow::ACTIVE_TEXTURE) as u32;
-            let mut texture_units =
-                Vec::with_capacity(context_capabilities.fragment_texture_units as usize + 1);
-            for unit in context_capabilities.texture_units(active_texture) {
-                gl.active_texture(unit);
-                texture_units.push(TextureUnitState {
-                    unit,
+            let texture_unit_count = context_capabilities.tracked_texture_unit_count();
+            let mut texture_units = [EMPTY_TEXTURE_UNIT; MAX_TRACKED_TEXTURE_UNITS];
+            for (index, slot) in texture_units
+                .iter_mut()
+                .enumerate()
+                .take(texture_unit_count)
+            {
+                gl.active_texture(glow::TEXTURE0 + index as u32);
+                *slot = TextureUnitState {
                     texture_2d: native_texture(gl.get_parameter_i32(glow::TEXTURE_BINDING_2D)),
                     sampler: capabilities
                         .sampler_objects
                         .then(|| native_sampler(gl.get_parameter_i32(glow::SAMPLER_BINDING)))
                         .flatten(),
-                });
+                };
             }
             gl.active_texture(active_texture);
             let (draw_framebuffer, read_framebuffer) = if capabilities.separate_framebuffers {
@@ -336,6 +369,12 @@ impl OpenGlState {
                     .flatten(),
                 active_texture,
                 texture_units,
+                texture_unit_count,
+                unpack_row_length: if capabilities.row_length {
+                    gl.get_parameter_i32(glow::UNPACK_ROW_LENGTH)
+                } else {
+                    0
+                },
                 viewport,
                 scissor_box,
                 clear_color,
@@ -410,16 +449,24 @@ impl OpenGlState {
                 gl.bind_buffer(glow::PIXEL_PACK_BUFFER, self.pixel_pack_buffer);
                 gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, self.pixel_unpack_buffer);
             }
-            for texture_unit in self.texture_units {
-                gl.active_texture(texture_unit.unit);
+            for (index, texture_unit) in self
+                .texture_units
+                .iter()
+                .enumerate()
+                .take(self.texture_unit_count)
+            {
+                gl.active_texture(glow::TEXTURE0 + index as u32);
                 gl.bind_texture(glow::TEXTURE_2D, texture_unit.texture_2d);
                 if self.capabilities.sampler_objects {
-                    gl.bind_sampler(texture_unit.unit - glow::TEXTURE0, texture_unit.sampler);
+                    gl.bind_sampler(index as u32, texture_unit.sampler);
                 }
             }
             gl.active_texture(self.active_texture);
             gl.pixel_store_i32(glow::PACK_ALIGNMENT, self.pack_alignment);
             gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, self.unpack_alignment);
+            if self.capabilities.row_length {
+                gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, self.unpack_row_length);
+            }
             gl.blend_equation_separate(self.blend_equation_rgb, self.blend_equation_alpha);
             gl.blend_func_separate(
                 self.blend_source_rgb,
@@ -669,6 +716,15 @@ fn create_render_target(
             if capabilities.texture_swizzle {
                 gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_SWIZZLE_A, glow::ONE as i32);
             }
+            // Deliberately RGBA8 rather than RGB10_A2: Slint 1.17's
+            // `BorrowedOpenGLTexture` carries no pixel-format field, its
+            // builder contract is `GL_RGBA` (`new_gl_2d_rgba_texture`), and
+            // `OpenGLSurface::import_opengl_texture` wraps the target as
+            // `glow::RGBA8` / `ColorType::RGBA8888`. libmpv already renders
+            // its internal FBOs in RGB10_A2 and dithers to this 8-bit
+            // compositing target, which Skia then blends into the 8-bit
+            // window surface, so an RGB10_A2 intermediate would add VRAM risk
+            // without any visible precision gain.
             let texture_internal_format = if capabilities.sized_rgba8 {
                 glow::RGBA8
             } else {
@@ -1028,10 +1084,29 @@ impl RenderContext {
         self.diagnostics.clone()
     }
 
+    /// Returns `true` when `ensure_video_textures(width, height)` will replace
+    /// an existing texture generation (allowing the caller to drop any borrowed
+    /// Skia/Slint handles *before* `glDeleteTextures` runs).
+    pub fn needs_video_texture_resize(&self, width: i32, height: i32) -> bool {
+        width > 0
+            && height > 0
+            && self
+                .render_targets
+                .as_ref()
+                .is_some_and(|targets| !targets.has_size(width, height))
+    }
+
     /// Allocates the double-buffered private video textures on first use.
     ///
     /// Returns `true` when the targets were created or recreated. Both texture
     /// IDs remain owned by this render context until resize or teardown.
+    ///
+    /// On a size change the previous generation is deleted *before* the new
+    /// targets are allocated so a fullscreen toggle or resize never holds two
+    /// full-resolution generations in VRAM at the same time. If allocation of
+    /// the new generation fails, no targets remain installed and the next call
+    /// (or a later frame) retries from a clean slate; the caller can no longer
+    /// borrow the discarded textures.
     pub fn ensure_video_textures(&mut self, width: i32, height: i32) -> Result<bool, MpvError> {
         if width <= 0 || height <= 0 {
             return Ok(false);
@@ -1043,19 +1118,35 @@ impl RenderContext {
         {
             return Ok(false);
         }
-        let targets = create_render_targets(&self.gl, self.capabilities, width, height)?;
-        if let Some(previous) = self.render_targets.replace(targets) {
+        if let Some(previous) = self.render_targets.take() {
             for target in previous.slots {
                 delete_render_target(&self.gl, target);
             }
+            // Flush deletions so the GL driver can reclaim the old FBO backing
+            // storage immediately instead of keeping orphaned fullscreen surfaces
+            // resident alongside the new generation.
+            // SAFETY: Slint guarantees this OpenGL context is current.
+            unsafe { self.gl.flush() };
         }
         self.force_render = true;
         self.frame_pending = false;
+        let targets = create_render_targets(&self.gl, self.capabilities, width, height)?;
+        self.render_targets = Some(targets);
         Ok(true)
     }
 
     pub fn has_video_textures(&self) -> bool {
         self.render_targets.is_some()
+    }
+
+    /// Whether [`Self::render`] has any pending work (a queued libmpv frame, a
+    /// forced redraw after target creation, or an unprocessed update callback).
+    ///
+    /// UI redraws driven by mouse movement, animations and timers can call this
+    /// before acquiring any GL state when the video surface does not need to
+    /// change, keeping hover/OSD animations completely decoupled from libmpv.
+    pub fn has_pending_work(&self) -> bool {
+        self.force_render || self.frame_pending || self._redraw.pending.load(Ordering::Acquire)
     }
 
     /// Drains libmpv's advanced-control update callback.
@@ -1067,13 +1158,17 @@ impl RenderContext {
         if !self._redraw.pending.swap(false, Ordering::AcqRel) {
             return Ok(false);
         }
-        let state_guard = OpenGlStateGuard::new(&self.gl, self.capabilities);
-        prepare_for_mpv(&self.gl, self.capabilities);
+        // `mpv_render_context_update()` only drains libmpv's dispatch queue and
+        // checks for a queued frame; it does not touch OpenGL state, so it runs
+        // without paying for state capture unless a hidden frame actually has
+        // to be skipped below.
         // SAFETY: Called on the render-context owner thread while Slint's
         // OpenGL context is current.
         let update_flags = unsafe { (self.client.api.render_update)(self.context.as_ptr()) };
         let has_frame = update_flags & RENDER_UPDATE_FRAME != 0;
-        let result = if has_frame && !render_visible {
+        if has_frame && !render_visible {
+            let state_guard = OpenGlStateGuard::new(&self.gl, self.capabilities);
+            prepare_for_mpv(&self.gl, self.capabilities);
             let mut skip: c_int = 1;
             let mut params = [
                 MpvRenderParam {
@@ -1087,15 +1182,13 @@ impl RenderContext {
             ];
             // SAFETY: The same OpenGL context used to create the render context
             // is current. MPV explicitly permits skip rendering without an FBO.
-            self.client.api.result(unsafe {
+            let result = self.client.api.result(unsafe {
                 (self.client.api.render)(self.context.as_ptr(), params.as_mut_ptr())
-            })
-        } else {
-            Ok(())
-        };
-        drop(state_guard);
-        self.capture_gl_error();
-        result?;
+            });
+            drop(state_guard);
+            self.capture_gl_error();
+            result?;
+        }
         if has_frame {
             self.frame_pending = render_visible;
         }
@@ -1113,8 +1206,10 @@ impl RenderContext {
             return Ok(RenderOutcome::NoFrame);
         }
 
-        let state_guard = OpenGlStateGuard::new(&self.gl, self.capabilities);
-        prepare_for_mpv(&self.gl, self.capabilities);
+        // Drain libmpv's update flag *before* capturing GL state: the update
+        // call does not touch OpenGL, and most Slint redraws (mouse hover, OSD
+        // animations, progress ticks) carry no new MPV frame. Capturing and
+        // restoring ~100 driver state values for those redraws was pure waste.
         if update_requested {
             // SAFETY: Called on the render-context owner thread while Slint's
             // OpenGL context is current.
@@ -1123,17 +1218,17 @@ impl RenderContext {
                 self.frame_pending = true;
             }
         }
+        if self.render_targets.is_none() || (!self.frame_pending && !self.force_render) {
+            return Ok(RenderOutcome::NoFrame);
+        }
+
+        let state_guard = OpenGlStateGuard::new(&self.gl, self.capabilities);
+        prepare_for_mpv(&self.gl, self.capabilities);
 
         let Some(targets) = self.render_targets.as_ref() else {
             drop(state_guard);
-            self.capture_gl_error();
             return Ok(RenderOutcome::NoFrame);
         };
-        if !self.frame_pending && !self.force_render {
-            drop(state_guard);
-            self.capture_gl_error();
-            return Ok(RenderOutcome::NoFrame);
-        }
         let frame_ready = self.frame_pending;
         let render_index = targets.next_render_index;
         let target = &targets.slots[render_index];
@@ -1146,6 +1241,7 @@ impl RenderContext {
         let width = target.width;
         let height = target.height;
         let mpv_internal_format = target.mpv_internal_format;
+        let mut depth: c_int = 8;
 
         // SAFETY: The target belongs to this current context. Clearing first
         // guarantees deterministic black letterboxing.
@@ -1169,6 +1265,10 @@ impl RenderContext {
         // applies a second coordinate conversion and turns the frame upside
         // down (confirmed on Slint's Skia OpenGL render path).
         let mut flip_y: c_int = 0;
+        // The libmpv 0.42 OpenGL backend (`libmpv_gl.c:wrap_fbo`) ignores
+        // `internal_format` and falls back to an 8-bit depth unless
+        // MPV_RENDER_PARAM_DEPTH is supplied; pass it explicitly so dithering
+        // matches the 8-bit RGBA8 compositing target.
         let mut params = [
             MpvRenderParam {
                 param_type: RENDER_PARAM_OPENGL_FBO,
@@ -1177,6 +1277,10 @@ impl RenderContext {
             MpvRenderParam {
                 param_type: RENDER_PARAM_FLIP_Y,
                 data: (&mut flip_y as *mut c_int).cast(),
+            },
+            MpvRenderParam {
+                param_type: RENDER_PARAM_DEPTH,
+                data: (&mut depth as *mut c_int).cast(),
             },
             MpvRenderParam {
                 param_type: RENDER_PARAM_INVALID,
@@ -1257,8 +1361,9 @@ fn is_software_gl_renderer(renderer: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        OpenGlCapabilities, OpenGlContextProfile, OpenGlDiagnostics, OpenGlProfile,
-        VideoShaderSupport, VideoShaderUnsupportedReason,
+        MAX_TRACKED_TEXTURE_UNITS, OpenGlCapabilities, OpenGlContextProfile, OpenGlDiagnostics,
+        OpenGlProfile, VideoShaderSupport, VideoShaderUnsupportedReason,
+        tracked_texture_unit_count,
     };
 
     fn diagnostics(major: u32, minor: u32, profile: OpenGlProfile) -> OpenGlDiagnostics {
@@ -1307,6 +1412,26 @@ mod tests {
         assert!(!capabilities.texture_swizzle);
         assert!(!capabilities.rasterizer_discard);
         assert!(!capabilities.sized_rgba8);
+        assert!(!capabilities.row_length);
+    }
+
+    #[test]
+    fn row_length_pixel_store_is_available_on_desktop_and_gles_3_only() {
+        assert!(OpenGlCapabilities::from_version(2, 1, false).row_length);
+        assert!(OpenGlCapabilities::from_version(3, 3, false).row_length);
+        assert!(OpenGlCapabilities::from_version(3, 0, true).row_length);
+        assert!(!OpenGlCapabilities::from_version(2, 0, true).row_length);
+    }
+
+    #[test]
+    fn texture_unit_tracking_is_capped_for_large_desktop_drivers() {
+        assert_eq!(MAX_TRACKED_TEXTURE_UNITS, 16);
+        assert_eq!(tracked_texture_unit_count(32), MAX_TRACKED_TEXTURE_UNITS);
+        assert_eq!(tracked_texture_unit_count(64), MAX_TRACKED_TEXTURE_UNITS);
+        assert_eq!(tracked_texture_unit_count(16), 16);
+        assert_eq!(tracked_texture_unit_count(8), 8);
+        assert_eq!(tracked_texture_unit_count(1), 1);
+        assert_eq!(tracked_texture_unit_count(0), 0);
     }
 
     #[test]

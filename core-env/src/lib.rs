@@ -24,6 +24,8 @@ use stremio_core::{
 
 mod http_cache;
 
+pub use http_cache::clear_hot_cache;
+
 static HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 static LOOPBACK_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 static TOKIO_HANDLE: OnceLock<Handle> = OnceLock::new();
@@ -70,10 +72,9 @@ fn default_http_headers() -> reqwest::header::HeaderMap {
     headers
 }
 
-fn http_client_builder() -> reqwest::ClientBuilder {
-    reqwest::Client::builder()
+fn http_client_builder(include_browser_origin: bool) -> reqwest::ClientBuilder {
+    let mut builder = reqwest::Client::builder()
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Stremio/4.4.168 Chrome/110.0.0.0 Safari/537.36")
-        .default_headers(default_http_headers())
         .tcp_nodelay(true)
         .tcp_keepalive(Some(Duration::from_secs(15)))
         .pool_max_idle_per_host(4)
@@ -83,11 +84,19 @@ fn http_client_builder() -> reqwest::ClientBuilder {
         .pool_idle_timeout(Duration::from_secs(10))
         .http2_keep_alive_interval(Some(Duration::from_secs(10)))
         .http2_keep_alive_timeout(Duration::from_secs(5))
-        .http2_keep_alive_while_idle(false)
+        .http2_keep_alive_while_idle(false);
+    if include_browser_origin {
+        builder = builder.default_headers(default_http_headers());
+    }
+    builder
 }
 
-fn build_http_client(connect_timeout: Duration, request_timeout: Duration) -> reqwest::Client {
-    match http_client_builder()
+fn build_http_client(
+    connect_timeout: Duration,
+    request_timeout: Duration,
+    include_browser_origin: bool,
+) -> reqwest::Client {
+    match http_client_builder(include_browser_origin)
         .connect_timeout(connect_timeout)
         .timeout(request_timeout)
         .build()
@@ -102,12 +111,14 @@ fn build_http_client(connect_timeout: Duration, request_timeout: Duration) -> re
 
 fn get_http_client() -> &'static reqwest::Client {
     HTTP_CLIENT
-        .get_or_init(|| build_http_client(Duration::from_secs(3), Duration::from_secs(8)))
+        .get_or_init(|| build_http_client(Duration::from_secs(3), Duration::from_secs(8), true))
 }
 
 fn get_loopback_http_client() -> &'static reqwest::Client {
     LOOPBACK_HTTP_CLIENT.get_or_init(|| {
-        build_http_client(LOOPBACK_CONNECT_TIMEOUT, LOOPBACK_REQUEST_TIMEOUT)
+        // Loopback requests to the embedded stream-server must NOT send browser
+        // `Origin` headers (which the server rejects to prevent web CSRF).
+        build_http_client(LOOPBACK_CONNECT_TIMEOUT, LOOPBACK_REQUEST_TIMEOUT, false)
     })
 }
 
@@ -646,8 +657,9 @@ pub(crate) async fn get_db_conn() -> Result<AsyncMappedMutexGuard<'static, turso
         let conn = db.connect().map_err(|e| EnvError::Other(e.to_string()))?;
         conn.execute_batch(
             "PRAGMA synchronous = NORMAL;
-             PRAGMA temp_store = MEMORY;
-             PRAGMA cache_size = -2000;
+             PRAGMA temp_store = FILE;
+             PRAGMA cache_size = -2048;
+             PRAGMA mmap_size = 0;
              PRAGMA busy_timeout = 5000;",
         )
         .await

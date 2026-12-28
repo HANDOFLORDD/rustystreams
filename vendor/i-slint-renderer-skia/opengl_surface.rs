@@ -16,7 +16,10 @@ use glutin::{
     surface::{SurfaceAttributesBuilder, WindowSurface},
 };
 use i_slint_core::api::{GraphicsAPI, PhysicalSize as PhysicalWindowSize, Window};
-use i_slint_core::graphics::{BorrowedOpenGLTexture, RequestedGraphicsAPI, RequestedOpenGLVersion};
+use i_slint_core::graphics::{
+    BorrowedOpenGLTexture, BorrowedOpenGLTextureOrigin, RequestedGraphicsAPI,
+    RequestedOpenGLVersion,
+};
 use i_slint_core::partial_renderer::DirtyRegion;
 use i_slint_core::platform::PlatformError;
 use i_slint_core::renderer::DrawOutcome;
@@ -54,13 +57,116 @@ impl Drop for GlutinContext {
 
 /// Cap for Skia's GPU resource cache (textures, buffers, atlases). Without a
 /// limit Skia keeps every rendered poster/backdrop tile alive for the lifetime
-/// of the window, which on Windows also keeps the NVIDIA driver's allocations
-/// resident. 24 MiB is ample for a 1280x720 window while staying bounded.
-const GPU_RESOURCE_CACHE_LIMIT_BYTES: usize = 12 * 1024 * 1024;
+/// of the window. Setting the cap below a single 2560x1440 RGBA8 surface
+/// (14.75 MiB) caused Skia to purge and recreate transient layers on every
+/// video frame (24-60 Hz), inflating NVIDIA's WGL/WDDM deferred reuse pool.
+/// 48 MiB holds 2-3 fullscreen layers cleanly without per-frame texture churn,
+/// while [`purge_gpu_caches`] still frees everything immediately on minimize,
+/// player open, and player close.
+const GPU_RESOURCE_CACHE_LIMIT_BYTES: usize = 48 * 1024 * 1024;
 
 /// Resources unused for this long are returned to the driver on the next
 /// rendered frame (e.g. posters scrolled out of view).
-const GPU_CACHE_IDLE_CLEANUP: Duration = Duration::from_secs(1);
+const GPU_CACHE_IDLE_CLEANUP: Duration = Duration::from_secs(5);
+
+/// Identity of a borrowed OpenGL texture as seen by Skia. Slint's video
+/// surface alternates between two GL textures for the lifetime of a playback,
+/// so this key usually matches from one frame to the next even though a new
+/// `slint::Image` is published for every decoded frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct BorrowedTextureKey {
+    texture_id: NonZeroU32,
+    width: i32,
+    height: i32,
+    origin: BorrowedOpenGLTextureOrigin,
+}
+
+fn borrowed_texture_key(
+    texture_id: NonZeroU32,
+    width: u32,
+    height: u32,
+    origin: BorrowedOpenGLTextureOrigin,
+) -> Option<BorrowedTextureKey> {
+    let width = i32::try_from(width).ok().filter(|width| *width > 0)?;
+    let height = i32::try_from(height).ok().filter(|height| *height > 0)?;
+    Some(BorrowedTextureKey {
+        texture_id,
+        width,
+        height,
+        origin,
+    })
+}
+
+/// Cached `SkImage` borrowing an imported OpenGL texture.
+///
+/// Without this cache every decoded video frame re-created a
+/// `GrBackendTexture` and an `SkImage` for the same underlying GL texture
+/// object, churning Skia's resource cache and GL wrappers 24-60 times per
+/// second. Skipping the re-wrap is safe because the `SkImage` only borrows the
+/// GL texture storage: libmpv updates the texture contents in place, and the
+/// wrapper becomes stale as soon as the texture id, size or origin changes.
+struct ImportedOpenGlTexture {
+    key: BorrowedTextureKey,
+    image: skia_safe::Image,
+}
+
+/// Two-entry MRU cache for borrowed textures.
+///
+/// libmpv renders into a *pair* of alternating FBO textures, so frame N uses
+/// texture A and frame N+1 uses texture B before returning to A. A single-entry
+/// cache would miss on every frame; keeping the two most recently used
+/// wrappers makes every frame a cache hit while staying bounded to two
+/// `SkImage` wrapper objects (no pixel storage is duplicated: both images
+/// merely borrow the application's GL textures).
+struct ImportedTextureCache {
+    entries: [Option<ImportedOpenGlTexture>; 2],
+}
+
+impl ImportedTextureCache {
+    fn new() -> Self {
+        Self {
+            entries: [None, None],
+        }
+    }
+
+    fn get(&mut self, key: BorrowedTextureKey) -> Option<skia_safe::Image> {
+        if self.entries[0]
+            .as_ref()
+            .is_some_and(|entry| entry.key == key)
+        {
+            return self.entries[0].as_ref().map(|entry| entry.image.clone());
+        }
+        if self.entries[1]
+            .as_ref()
+            .is_some_and(|entry| entry.key == key)
+        {
+            self.entries.swap(0, 1);
+            return self.entries[0].as_ref().map(|entry| entry.image.clone());
+        }
+        None
+    }
+
+    fn clear_texture(&mut self, texture_id: NonZeroU32) {
+        for slot in &mut self.entries {
+            if slot
+                .as_ref()
+                .is_some_and(|entry| entry.key.texture_id == texture_id)
+            {
+                *slot = None;
+            }
+        }
+    }
+
+    fn insert(&mut self, key: BorrowedTextureKey, image: skia_safe::Image) {
+        self.clear_texture(key.texture_id);
+        self.entries[1] = self.entries[0].take();
+        self.entries[0] = Some(ImportedOpenGlTexture { key, image });
+    }
+
+    fn clear(&mut self) {
+        self.entries = [None, None];
+    }
+}
 
 /// Registered per-surface handle used by [`purge_gpu_caches`] to release
 /// Skia's GPU resources on minimize, hide and player close without waiting
@@ -69,6 +175,7 @@ struct GpuCacheHandle {
     gr_context: Rc<RefCell<skia_safe::gpu::DirectContext>>,
     glutin_context: Rc<GlutinContext>,
     glutin_surface: Rc<glutin::surface::Surface<glutin::surface::WindowSurface>>,
+    imported_texture: Rc<RefCell<ImportedTextureCache>>,
 }
 
 thread_local! {
@@ -78,7 +185,15 @@ thread_local! {
 /// Releases Skia's cached GPU resources (textures, buffers, atlases) on the
 /// calling (UI) thread. Safe to call from window event hooks and Slint
 /// callbacks; it is a no-op if a context is currently being rendered.
+///
+/// This is the unified entry point: it purges both OpenGL surfaces and (on
+/// Windows) Direct3D 12 surfaces.
 pub fn purge_gpu_caches() {
+    crate::purge_gpu_caches();
+}
+
+/// OpenGL-only half of [`crate::purge_gpu_caches`].
+pub(crate) fn purge_opengl_gpu_caches() {
     GPU_CACHE_HANDLES.with(|handles| {
         let mut handles = handles.borrow_mut();
         handles.retain(|weak| {
@@ -94,6 +209,11 @@ pub fn purge_gpu_caches() {
                 return true;
             }
             if let Ok(mut gr_context) = handle.gr_context.try_borrow_mut() {
+                // Drop the cached SkImage wrapping the application's borrowed
+                // GL texture before purging Skia's resources, so the driver
+                // texture is no longer referenced by any Skia wrapper when the
+                // application deletes or resizes its render targets.
+                handle.imported_texture.borrow_mut().clear();
                 gr_context.free_gpu_resources();
                 gr_context.perform_deferred_cleanup(
                     Duration::from_secs(0),
@@ -112,6 +232,7 @@ pub struct OpenGLSurface {
     gr_context: Rc<RefCell<skia_safe::gpu::DirectContext>>,
     glutin_context: Rc<GlutinContext>,
     glutin_surface: Rc<glutin::surface::Surface<glutin::surface::WindowSurface>>,
+    imported_texture: Rc<RefCell<ImportedTextureCache>>,
     _cache_handle: Rc<GpuCacheHandle>,
     minimized_cleared: Cell<bool>,
 }
@@ -176,6 +297,7 @@ impl super::Surface for OpenGLSurface {
             // once and skip all rendering until it is restored.
             if !self.minimized_cleared.replace(true) {
                 let mut gr_context = self.gr_context.borrow_mut();
+                self.imported_texture.borrow_mut().clear();
                 gr_context.free_gpu_resources();
                 gr_context.perform_deferred_cleanup(
                     Duration::from_secs(0),
@@ -196,6 +318,9 @@ impl super::Surface for OpenGLSurface {
         if let Some((width, height)) = width.zip(height)
             && (width != surface.width() || height != surface.height())
         {
+            // The application may recreate its borrowed video textures for
+            // the new size; never keep a SkImage wrapper for the old ones.
+            self.imported_texture.borrow_mut().clear();
             *surface = Self::create_internal_surface(
                 self.fb_info,
                 current_context,
@@ -214,6 +339,12 @@ impl super::Surface for OpenGLSurface {
             u8::try_from(self.glutin_surface.buffer_age()).unwrap_or_default(),
         );
         skia_canvas.restore();
+
+        // The rendering notifier may run libmpv on this shared context between
+        // Skia draw calls. Even though playback-mpv restores the driver state,
+        // invalidate Skia's cached texture-unit bindings once per frame so the
+        // next Skia draw re-binds its own textures/samplers defensively.
+        gr_context.reset_gl_texture_bindings();
 
         if let Some(pre_present_callback) = pre_present_callback.borrow_mut().as_mut() {
             pre_present_callback();
@@ -271,26 +402,41 @@ impl super::Surface for OpenGLSurface {
             ..
         }: &BorrowedOpenGLTexture,
     ) -> Option<skia_safe::Image> {
-        unsafe {
+        let Some(key) = borrowed_texture_key(*texture_id, size.width, size.height, *origin) else {
+            // Invalid or zero-sized texture: drop any stale wrapper.
+            self.imported_texture.borrow_mut().clear();
+            return None;
+        };
+        if let Some(image) = self.imported_texture.borrow_mut().get(key) {
+            return Some(image);
+        }
+
+        // Release any stale wrapper for this GL texture name (same id but a new
+        // size or origin) before wrapping it again so Skia never keeps two
+        // GrTextures pointing at the same texture object.
+        self.imported_texture
+            .borrow_mut()
+            .clear_texture(*texture_id);
+
+        let mut recording_context = canvas.recording_context()?;
+        let image = unsafe {
             let mut texture_info = skia_safe::gpu::gl::TextureInfo::from_target_and_id(
                 glow::TEXTURE_2D,
                 texture_id.get(),
             );
             texture_info.format = glow::RGBA8;
             let backend_texture = skia_safe::gpu::backend_textures::make_gl(
-                (size.width as _, size.height as _),
+                (key.width, key.height),
                 skia_safe::gpu::Mipmapped::No,
                 texture_info,
                 "Borrowed GL texture",
             );
             skia_safe::image::Image::from_texture(
-                canvas.recording_context().as_mut().unwrap(),
+                &mut recording_context,
                 &backend_texture,
-                match origin {
-                    i_slint_core::graphics::BorrowedOpenGLTextureOrigin::TopLeft => {
-                        skia_safe::gpu::SurfaceOrigin::TopLeft
-                    }
-                    i_slint_core::graphics::BorrowedOpenGLTextureOrigin::BottomLeft => {
+                match key.origin {
+                    BorrowedOpenGLTextureOrigin::TopLeft => skia_safe::gpu::SurfaceOrigin::TopLeft,
+                    BorrowedOpenGLTextureOrigin::BottomLeft => {
                         skia_safe::gpu::SurfaceOrigin::BottomLeft
                     }
                     _ => unimplemented!(
@@ -298,10 +444,18 @@ impl super::Surface for OpenGLSurface {
                     ),
                 },
                 skia_safe::ColorType::RGBA8888,
-                skia_safe::AlphaType::Unpremul,
+                // libmpv renders opaque video into the FBO and the texture is
+                // created with GL_TEXTURE_SWIZZLE_A = GL_ONE. Declaring the
+                // image opaque lets Skia skip unpremul conversion and take its
+                // opaque draw fast path.
+                skia_safe::AlphaType::Opaque,
                 None,
             )
-        }
+        }?;
+        self.imported_texture
+            .borrow_mut()
+            .insert(key, image.clone());
+        Some(image)
     }
 }
 
@@ -400,10 +554,12 @@ impl OpenGLSurface {
         let gr_context = Rc::new(RefCell::new(gr_context));
         let glutin_context = Rc::new(GlutinContext::new(current_glutin_context));
         let glutin_surface = Rc::new(glutin_surface);
+        let imported_texture = Rc::new(RefCell::new(ImportedTextureCache::new()));
         let cache_handle = Rc::new(GpuCacheHandle {
             gr_context: Rc::clone(&gr_context),
             glutin_context: Rc::clone(&glutin_context),
             glutin_surface: Rc::clone(&glutin_surface),
+            imported_texture: Rc::clone(&imported_texture),
         });
         GPU_CACHE_HANDLES.with(|handles| {
             let mut handles = handles.borrow_mut();
@@ -416,6 +572,7 @@ impl OpenGLSurface {
             gr_context,
             glutin_context,
             glutin_surface,
+            imported_texture,
             _cache_handle: cache_handle,
             minimized_cleared: Cell::new(false),
         })
@@ -676,6 +833,9 @@ impl OpenGLSurface {
 
 impl Drop for OpenGLSurface {
     fn drop(&mut self) {
+        // Drop the borrowed-texture wrappers while the application's GL context
+        // is still alive; they point at textures owned by playback-mpv.
+        self.imported_texture.borrow_mut().clear();
         // Make sure that the context is current before Skia calls glDelete***
         // In the event that this fails for some reason (lost GL context), convey that to Skia so that it doesn't try to call
         // glDelete***
@@ -685,5 +845,112 @@ impl Drop for OpenGLSurface {
             );
             self.gr_context.borrow_mut().abandon();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BorrowedTextureKey, ImportedTextureCache, borrowed_texture_key};
+    use i_slint_core::graphics::BorrowedOpenGLTextureOrigin;
+    use std::num::NonZeroU32;
+
+    fn dummy_image() -> skia_safe::Image {
+        let info = skia_safe::ImageInfo::new(
+            (1, 1),
+            skia_safe::ColorType::RGBA8888,
+            skia_safe::AlphaType::Premul,
+            None,
+        );
+        skia_safe::images::raster_from_data(&info, skia_safe::Data::new_copy(&[0u8; 4]), 4).unwrap()
+    }
+
+    fn key(texture_id: u32, width: i32, height: i32) -> BorrowedTextureKey {
+        BorrowedTextureKey {
+            texture_id: NonZeroU32::new(texture_id).unwrap(),
+            width,
+            height,
+            origin: BorrowedOpenGLTextureOrigin::TopLeft,
+        }
+    }
+
+    #[test]
+    fn borrowed_texture_key_rejects_zero_and_overflowing_dimensions() {
+        let texture_id = NonZeroU32::new(7).unwrap();
+        let top_left = BorrowedOpenGLTextureOrigin::TopLeft;
+        assert!(borrowed_texture_key(texture_id, 0, 720, top_left).is_none());
+        assert!(borrowed_texture_key(texture_id, 1280, 0, top_left).is_none());
+        assert!(borrowed_texture_key(texture_id, u32::MAX, 720, top_left).is_none());
+        assert_eq!(
+            borrowed_texture_key(texture_id, 2560, 1440, top_left),
+            Some(BorrowedTextureKey {
+                texture_id,
+                width: 2560,
+                height: 1440,
+                origin: top_left,
+            })
+        );
+    }
+
+    #[test]
+    fn borrowed_texture_key_distinguishes_id_size_and_origin() {
+        let base = BorrowedTextureKey {
+            texture_id: NonZeroU32::new(1).unwrap(),
+            width: 2560,
+            height: 1440,
+            origin: BorrowedOpenGLTextureOrigin::TopLeft,
+        };
+        let other_texture = BorrowedTextureKey {
+            texture_id: NonZeroU32::new(2).unwrap(),
+            ..base
+        };
+        let other_size = BorrowedTextureKey {
+            width: 1280,
+            ..base
+        };
+        let other_origin = BorrowedTextureKey {
+            origin: BorrowedOpenGLTextureOrigin::BottomLeft,
+            ..base
+        };
+        assert_ne!(base, other_texture);
+        assert_ne!(base, other_size);
+        assert_ne!(base, other_origin);
+    }
+
+    #[test]
+    fn imported_texture_cache_hits_both_alternating_video_textures() {
+        let mut cache = ImportedTextureCache::new();
+        let first = key(1, 2560, 1440);
+        let second = key(6, 2560, 1440);
+        cache.insert(first, dummy_image());
+        cache.insert(second, dummy_image());
+        assert!(cache.get(first).is_some());
+        assert!(cache.get(second).is_some());
+        assert!(cache.get(first).is_some());
+        assert!(cache.get(second).is_some());
+    }
+
+    #[test]
+    fn imported_texture_cache_is_bounded_and_invalidates_resized_ids() {
+        let mut cache = ImportedTextureCache::new();
+        let first = key(1, 1280, 720);
+        let second = key(2, 1280, 720);
+        let third = key(3, 1280, 720);
+        cache.insert(first, dummy_image());
+        cache.insert(second, dummy_image());
+        cache.insert(third, dummy_image());
+        // Only the two most recently used wrappers survive.
+        assert!(cache.get(first).is_none());
+        assert!(cache.get(third).is_some());
+        assert!(cache.get(second).is_some());
+
+        // A resized or re-origined texture with the same GL name misses and
+        // the old wrapper can be evicted before re-wrapping.
+        let resized_third = key(3, 2560, 1440);
+        assert!(cache.get(resized_third).is_none());
+        cache.clear_texture(third.texture_id);
+        assert!(cache.get(third).is_none());
+
+        cache.clear();
+        assert!(cache.get(second).is_none());
     }
 }

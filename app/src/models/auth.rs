@@ -285,7 +285,7 @@ pub fn setup(ui: &MainWindow, runtime: &Arc<Runtime<DesktopEnv, AppModel>>) {
     ui.on_request_password_reset({
         move |email| {
             if !is_valid_email(email.as_str()) {
-                tracing::warn!(%email, "ignored password reset for an invalid email address");
+                tracing::warn!("ignored password reset for an invalid email address");
                 return;
             }
             let mut reset_url = match url::Url::parse(&format!("{STREMIO_URL}/reset-password/")) {

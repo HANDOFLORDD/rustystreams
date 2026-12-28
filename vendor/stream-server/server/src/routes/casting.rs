@@ -1,3 +1,4 @@
+use crate::net_guard;
 use crate::state::AppState;
 use axum::{
     Json, Router,
@@ -11,6 +12,7 @@ use serde_json::json;
 use std::process::Stdio;
 use tokio::process::Command;
 use tokio_util::io::ReaderStream;
+use url::Url;
 
 #[derive(Debug, Deserialize)]
 pub struct TranscodeParams {
@@ -59,12 +61,36 @@ pub async fn get_device(Path(dev_id): Path<String>) -> impl IntoResponse {
         .into_response()
 }
 
+fn parse_validated_video_url(raw: &str) -> Result<Url, (StatusCode, &'static str)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return Err((StatusCode::BAD_REQUEST, "Invalid video URL"));
+    }
+    let url = Url::parse(trimmed).map_err(|_| (StatusCode::BAD_REQUEST, "Invalid video URL"))?;
+    net_guard::validate_url_syntax(&url)
+        .map_err(|_| (StatusCode::FORBIDDEN, "Blocked video URL"))?;
+    Ok(url)
+}
+
 pub async fn transcode(Query(params): Query<TranscodeParams>) -> Response {
-    let video_url = params.video;
-    let offset = params.time.unwrap_or(0.0);
+    let parsed_url = match parse_validated_video_url(&params.video) {
+        Ok(url) => url,
+        Err((status, msg)) => return (status, msg).into_response(),
+    };
+    if let Err(err) = net_guard::resolve_and_validate_url(&parsed_url).await {
+        return (err.status_code(), format!("Blocked video URL: {}", err.message())).into_response();
+    }
+    let video_url: String = parsed_url.into();
+    let offset = params
+        .time
+        .filter(|t| t.is_finite() && *t >= 0.0)
+        .unwrap_or(0.0);
     let is_fmp4 = params.fmp4.is_some();
 
     let mut args = vec![
+        "-nostdin".to_string(),
+        "-protocol_whitelist".to_string(),
+        "http,https,tcp,tls".to_string(),
         "-copyts".to_string(),
         "-ss".to_string(),
         offset.to_string(),
@@ -104,7 +130,10 @@ pub async fn transcode(Query(params): Query<TranscodeParams>) -> Response {
 
     let mut cmd = Command::new("ffmpeg");
     crate::hide_tokio_console_window(&mut cmd);
-    cmd.args(&args).stdout(Stdio::piped()).stderr(Stdio::null());
+    cmd.kill_on_drop(true)
+        .args(&args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -164,4 +193,29 @@ pub async fn player_control(
     });
 
     Json(response_json)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transcode_rejects_local_files_flags_and_ssrf_targets() {
+        for bad in [
+            "",
+            "-f lavfi",
+            "/etc/passwd",
+            "C:\\Windows\\win.ini",
+            "file:///etc/passwd",
+            "concat:/etc/passwd",
+            "http://127.0.0.1:11470/settings",
+            "http://169.254.169.254/latest/meta-data/",
+        ] {
+            assert!(
+                parse_validated_video_url(bad).is_err(),
+                "expected {bad:?} to be rejected"
+            );
+        }
+        assert!(parse_validated_video_url("https://example.com/movie.mkv").is_ok());
+    }
 }

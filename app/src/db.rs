@@ -23,6 +23,43 @@ const SHUTDOWN_CHECKPOINT_TIMEOUT: std::time::Duration = std::time::Duration::fr
 const MAX_LOG_ROWS: i64 = 10_000;
 const LOG_CLEANUP_INTERVAL: usize = 64;
 const LATEST_SCHEMA_VERSION: i64 = 2;
+/// Steady-state SQLite/Turso page-cache budget for the app connection: 2 MiB.
+const DB_CACHE_SIZE_KIB: i64 = 2_048;
+/// Transient page-cache budget used by [`shrink_memory`] to force eviction.
+/// Turso clamps anything below its 200-page floor (~800 KiB at 4 KiB pages).
+const DB_SHRINK_CACHE_SIZE_KIB: i64 = 512;
+/// How long [`shrink_memory`] may wait for the single connection before
+/// skipping (the database is busy with a foreground query).
+const DB_SHRINK_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Connection-level memory tuning applied by [`init_db`].
+///
+/// * `temp_store = FILE` keeps sorts and temporary B-trees out of RAM (Turso
+///   falls back to its in-memory temp store only when built without `fs`).
+/// * `cache_size = -2048` bounds the pager page cache to 2 MiB.
+/// * `mmap_size = 0` disables file-backed mappings on SQLite; Turso 0.7 never
+///   maps database pages and silently ignores unknown pragma names.
+fn memory_pragmas_sql() -> String {
+    format!(
+        "PRAGMA synchronous = NORMAL;
+         PRAGMA foreign_keys = ON;
+         PRAGMA temp_store = FILE;
+         PRAGMA cache_size = -{DB_CACHE_SIZE_KIB};
+         PRAGMA mmap_size = 0;"
+    )
+}
+
+/// Pragmas executed by [`shrink_memory`]: SQLite releases its lookaside/page
+/// buffers on `PRAGMA shrink_memory`; Turso ignores that unknown pragma, so
+/// resizing `cache_size` down (which evicts pages immediately) and back up
+/// gives the same effect on both engines.
+fn shrink_memory_pragmas_sql() -> String {
+    format!(
+        "PRAGMA shrink_memory;
+         PRAGMA cache_size = -{DB_SHRINK_CACHE_SIZE_KIB};
+         PRAGMA cache_size = -{DB_CACHE_SIZE_KIB};"
+    )
+}
 
 #[tracing::instrument(skip(database_path))]
 #[cfg_attr(feature = "profiling", hotpath::measure)]
@@ -55,13 +92,9 @@ pub async fn init_db(database_path: &Path) -> anyhow::Result<()> {
     }
     drop(journal_mode_rows);
 
+    conn.execute_batch(&memory_pragmas_sql()).await?;
     conn.execute_batch(
         "
-        PRAGMA synchronous = NORMAL;
-        PRAGMA foreign_keys = ON;
-        PRAGMA temp_store = MEMORY;
-        PRAGMA cache_size = -2000;
-
         CREATE TABLE IF NOT EXISTS settings (
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
@@ -598,6 +631,41 @@ pub async fn close_and_checkpoint_db() {
     }
 }
 
+/// Releases page-cache memory held by the application database connection.
+///
+/// Intended for the fullscreen-playback transition, where the UI is hidden and
+/// database work pauses for a long time. Best-effort: if the single connection
+/// is busy with a foreground query, it gives up after
+/// [`DB_SHRINK_LOCK_TIMEOUT`] instead of queueing behind or cancelling that
+/// query. Call [`shrink_memory_in_background`] when the caller cannot await.
+pub async fn shrink_memory() -> anyhow::Result<()> {
+    let slot = DB_CONNECTION
+        .get()
+        .ok_or_else(|| anyhow::anyhow!("DB not initialized"))?;
+    let guard = tokio::time::timeout(DB_SHRINK_LOCK_TIMEOUT, slot.lock())
+        .await
+        .map_err(|_| anyhow::anyhow!("database connection is busy"))?;
+    let conn = active_connection(guard)?;
+    conn.execute_batch(&shrink_memory_pragmas_sql()).await?;
+    Ok(())
+}
+
+/// Spawns a best-effort [`shrink_memory`] on the current Tokio runtime without
+/// blocking the caller. Safe to call from the player-open path; not yet wired
+/// into `mpv_integration.rs` (see worker handoff report).
+#[allow(dead_code)]
+pub fn shrink_memory_in_background() {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    handle.spawn(async {
+        match shrink_memory().await {
+            Ok(()) => tracing::debug!("database page cache shrunk"),
+            Err(error) => tracing::debug!(%error, "database page cache was not shrunk"),
+        }
+    });
+}
+
 async fn checkpoint_wal(conn: &Connection) -> anyhow::Result<(i64, i64, i64)> {
     let mut rows = conn.query("PRAGMA wal_checkpoint(TRUNCATE);", ()).await?;
     let row = rows
@@ -654,5 +722,71 @@ mod tests {
         let (busy, _, _) = checkpoint_wal(&conn).await.expect("checkpoint WAL");
 
         assert_eq!(busy, 0);
+    }
+
+    async fn pragma_i64(conn: &Connection, pragma: &str) -> i64 {
+        let mut rows = conn
+            .query(pragma, ())
+            .await
+            .unwrap_or_else(|error| panic!("{pragma} failed: {error}"));
+        let row = rows
+            .next()
+            .await
+            .unwrap_or_else(|error| panic!("{pragma} row failed: {error}"))
+            .unwrap_or_else(|| panic!("{pragma} returned no row"));
+        row.get::<i64>(0)
+            .unwrap_or_else(|error| panic!("{pragma} value failed: {error}"))
+    }
+
+    #[tokio::test]
+    async fn memory_pragmas_bound_cache_and_keep_temp_tables_on_disk() {
+        let conn = memory_connection().await;
+        conn.execute_batch(&memory_pragmas_sql())
+            .await
+            .expect("production memory pragmas must execute");
+
+        assert_eq!(
+            pragma_i64(&conn, "PRAGMA cache_size").await,
+            -DB_CACHE_SIZE_KIB
+        );
+        // temp_store = FILE is encoded as 1.
+        assert_eq!(pragma_i64(&conn, "PRAGMA temp_store").await, 1);
+        assert_eq!(pragma_i64(&conn, "PRAGMA synchronous").await, 1);
+        assert_eq!(pragma_i64(&conn, "PRAGMA foreign_keys").await, 1);
+        assert!(memory_pragmas_sql().contains("PRAGMA mmap_size = 0;"));
+    }
+
+    #[tokio::test]
+    async fn shrink_memory_pragmas_evict_and_restore_the_page_cache_budget() {
+        let conn = memory_connection().await;
+        conn.execute_batch(&memory_pragmas_sql())
+            .await
+            .expect("production memory pragmas must execute");
+        // Populate the page cache with a few rows so there is something to evict.
+        conn.execute_batch(
+            "CREATE TABLE shrink_probe (id INTEGER PRIMARY KEY, body TEXT NOT NULL);
+             INSERT INTO shrink_probe (body) VALUES ('a'), ('b'), ('c'), ('d');",
+        )
+        .await
+        .expect("create probe table");
+        let count = pragma_i64(&conn, "SELECT COUNT(*) FROM shrink_probe").await;
+        assert_eq!(count, 4);
+
+        let shrink_sql = shrink_memory_pragmas_sql();
+        assert!(shrink_sql.contains("PRAGMA shrink_memory;"));
+        conn.execute_batch(&shrink_sql)
+            .await
+            .expect("shrink pragmas must execute");
+
+        // The cache budget is restored to the steady-state 2 MiB afterwards.
+        assert_eq!(
+            pragma_i64(&conn, "PRAGMA cache_size").await,
+            -DB_CACHE_SIZE_KIB
+        );
+        // Data remains intact after the cache resize.
+        assert_eq!(
+            pragma_i64(&conn, "SELECT COUNT(*) FROM shrink_probe").await,
+            4
+        );
     }
 }

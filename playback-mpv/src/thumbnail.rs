@@ -42,7 +42,9 @@ impl Default for ThumbnailConfig {
         Self {
             max_width: 320,
             max_height: 200,
-            cache_capacity_bytes: 16 * 1024 * 1024,
+            // ~16 decoded 320×200 RGBA frames (256 KiB each). Deeper history
+            // only costs RAM: hover always coalesces to the newest timestamp.
+            cache_capacity_bytes: 4 * 1024 * 1024,
             fast_seek_interval: Duration::from_millis(50),
             exact_seek_delay: Duration::from_millis(100),
             load_timeout: Duration::from_secs(15),
@@ -372,41 +374,68 @@ fn validate_config(config: &ThumbnailConfig) -> Result<(), MpvError> {
     Ok(())
 }
 
+/// Tight, bounded libmpv options for the secondary timeline-thumbnail decoder.
+///
+/// Hover previews only need tiny keyframe stills, so the worker runs with one
+/// software decode thread (no per-core frame-thread pools), a 2 MiB forward and
+/// 1 MiB back demuxer cache, a 1 MiB probe budget and no high-resolution seek,
+/// keeping the whole secondary libmpv client in single-digit megabytes.
+const THUMBNAIL_CLIENT_OPTIONS: &[(&str, &str)] = &[
+    ("config", "no"),
+    ("load-scripts", "no"),
+    ("terminal", "no"),
+    ("input-default-bindings", "no"),
+    ("input-vo-keyboard", "no"),
+    ("osc", "no"),
+    ("idle", "yes"),
+    ("pause", "yes"),
+    ("keep-open", "yes"),
+    ("vo", "null"),
+    ("audio", "no"),
+    ("ad", "no"),
+    ("aid", "no"),
+    ("sid", "no"),
+    ("sub-auto", "no"),
+    ("ytdl", "no"),
+    ("screenshot-sw", "yes"),
+    ("vd-lavc-threads", "1"),
+    ("vd-lavc-fast", "yes"),
+    ("vd-lavc-skiploopfilter", "all"),
+    ("vd-lavc-dr", "no"),
+    ("cache", "yes"),
+    ("cache-pause", "no"),
+    ("cache-secs", "0"),
+    ("demuxer-readahead-secs", "0"),
+    ("demuxer-max-bytes", "2097152"),
+    ("demuxer-max-back-bytes", "1048576"),
+    ("demuxer-donate-buffer", "no"),
+    ("demuxer-lavf-probesize", "1048576"),
+    ("demuxer-lavf-analyzeduration", "1.0"),
+    ("hr-seek", "no"),
+    ("sws-scaler", "fast-bilinear"),
+];
+
 fn configure_client(client: &MpvClient, config: &ThumbnailConfig) -> Result<(), MpvError> {
-    let options = [
-        ("config", "no"),
-        ("load-scripts", "no"),
-        ("terminal", "no"),
-        ("input-default-bindings", "no"),
-        ("input-vo-keyboard", "no"),
-        ("osc", "no"),
-        ("idle", "yes"),
-        ("pause", "yes"),
-        ("keep-open", "yes"),
-        ("vo", "null"),
-        ("audio", "no"),
-        ("ad", "no"),
-        ("aid", "no"),
-        ("sid", "no"),
-        ("sub-auto", "no"),
-        ("ytdl", "no"),
-        ("hwdec", thumbnail_hwdec(config.hardware_decoding)),
-        ("screenshot-sw", "yes"),
-        ("vd-lavc-threads", "2"),
-        ("vd-lavc-fast", "yes"),
-        ("vd-lavc-skiploopfilter", "all"),
-        ("vd-lavc-dr", "no"),
-        ("cache", "yes"),
-        ("cache-pause", "no"),
-        ("cache-secs", "0"),
-        ("demuxer-readahead-secs", "0"),
-        ("demuxer-max-bytes", "8388608"),
-        ("demuxer-max-back-bytes", "8388608"),
-        ("sws-scaler", "fast-bilinear"),
-    ];
-    for (name, value) in options {
+    for &(name, value) in THUMBNAIL_CLIENT_OPTIONS {
         client.set_option(name, value)?;
     }
+    for &(name, value) in &[
+        ("load-stats-overlay", "no"),
+        ("load-osd-console", "no"),
+        ("load-auto-profiles", "no"),
+        ("load-select", "no"),
+        ("load-commands", "no"),
+        ("save-position-on-quit", "no"),
+        ("write-filename-in-watch-later-config", "no"),
+        ("cookies", "no"),
+        ("video-reversal-buffer", "0"),
+        ("audio-reversal-buffer", "0"),
+    ] {
+        let _ = client.set_option(name, value);
+    }
+    #[cfg(target_os = "windows")]
+    let _ = client.set_option("sub-font-provider", "directwrite");
+    client.set_option("hwdec", thumbnail_hwdec(config.hardware_decoding))?;
     Ok(())
 }
 
@@ -638,7 +667,10 @@ fn load_source(
     apply_scale_filter(client, config, rotation, hdr, state)?;
 
     let position = start.min((duration - 0.001).max(0.0));
-    seek(client, position, "absolute+exact")
+    // Prewarm to the nearest keyframe instead of frame-exact decoding: avoids
+    // decoding an entire 4K HEVC GOP in software (~2.5 s + full DPB spike)
+    // before hover thumbnails even become ready.
+    seek(client, position, "absolute+keyframes")
         .map_err(|error| ThumbnailUnavailableReason::LoadFailed(error.to_string()))?;
     match wait_for_event(
         client,
@@ -660,6 +692,30 @@ fn load_source(
     }
 }
 
+/// Builds the libmpv `vf` graph for the thumbnail worker.
+///
+/// The downscale runs *before* the HDR tone-mapping pipeline on purpose:
+/// `zscale=transfer=linear,format=gbrpf32le,tonemap=hable` expands every frame
+/// to 32-bit float GBR (16 bytes/pixel) before it reaches the screenshot. At
+/// full 3840×2160 that is ~100 MiB of filter buffers in flight per frame; on
+/// the 320×200 preview size it is ~0.7 MiB. `scale` keeps the source pixel
+/// format (e.g. 10-bit YUV) and colour metadata by default, so the downscaled
+/// frame feeds `zscale` with its PQ/BT.2020 tags intact. `force_divisible_by=2`
+/// keeps 4:2:0 chroma subsampling legal on any aspect ratio, and bilinear
+/// flags make the 4K→320px reduction cheap and soft enough for a hover tile.
+fn thumbnail_filter(width: u32, height: u32, hdr: bool) -> String {
+    let scale = format!(
+        "scale=w={width}:h={height}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=bilinear"
+    );
+    if hdr {
+        format!(
+            "{scale},zscale=transfer=linear,format=gbrpf32le,tonemap=hable,zscale=transfer=bt709"
+        )
+    } else {
+        scale
+    }
+}
+
 fn apply_scale_filter(
     client: &MpvClient,
     config: &ThumbnailConfig,
@@ -672,21 +728,20 @@ fn apply_scale_filter(
     } else {
         (config.max_width, config.max_height)
     };
-    let scale = format!("scale=w={width}:h={height}:force_original_aspect_ratio=decrease");
     if hdr {
-        let hdr_filter = format!(
-            "zscale=transfer=linear,format=gbrpf32le,tonemap=hable,zscale=transfer=bt709,{scale}"
-        );
+        let hdr_filter = thumbnail_filter(width, height, true);
         if client.set_string("vf", &hdr_filter).is_ok() {
             return Ok(());
         }
         if !state.hdr_filter_warning_emitted {
-            tracing::debug!("thumbnail HDR filter unavailable; falling back to ordinary conversion");
+            tracing::debug!(
+                "thumbnail HDR filter unavailable; falling back to ordinary conversion"
+            );
             state.hdr_filter_warning_emitted = true;
         }
     }
     client
-        .set_string("vf", &scale)
+        .set_string("vf", &thumbnail_filter(width, height, false))
         .map_err(|error| ThumbnailUnavailableReason::LoadFailed(error.to_string()))
 }
 
@@ -1832,5 +1887,79 @@ mod tests {
         );
         cache.clear();
         assert!(cache.get(CacheKey::new(1, 1.0)).is_none());
+    }
+
+    fn thumbnail_option(name: &str) -> Option<&'static str> {
+        THUMBNAIL_CLIENT_OPTIONS
+            .iter()
+            .find_map(|&(key, value)| (key == name).then_some(value))
+    }
+
+    #[test]
+    fn default_config_keeps_the_frame_cache_small() {
+        let config = ThumbnailConfig::default();
+        assert_eq!(config.cache_capacity_bytes, 4 * 1024 * 1024);
+        assert!(validate_config(&config).is_ok());
+        // One 320×200 RGBA frame is 256 KiB, so 4 MiB holds ~16 frames.
+        let frame_bytes = usize::try_from(config.max_width * config.max_height * 4).unwrap();
+        assert!(config.cache_capacity_bytes / frame_bytes >= 8);
+    }
+
+    #[test]
+    fn client_options_bound_decoder_threads_and_demuxer_memory() {
+        assert_eq!(thumbnail_option("vd-lavc-threads"), Some("1"));
+        assert_eq!(thumbnail_option("vd-lavc-dr"), Some("no"));
+        assert_eq!(thumbnail_option("cache-secs"), Some("0"));
+        assert_eq!(thumbnail_option("demuxer-readahead-secs"), Some("0"));
+        assert_eq!(thumbnail_option("demuxer-max-bytes"), Some("2097152"));
+        assert_eq!(thumbnail_option("demuxer-max-back-bytes"), Some("1048576"));
+        assert_eq!(thumbnail_option("demuxer-donate-buffer"), Some("no"));
+        assert_eq!(thumbnail_option("demuxer-lavf-probesize"), Some("1048576"));
+        assert_eq!(
+            thumbnail_option("demuxer-lavf-analyzeduration"),
+            Some("1.0")
+        );
+        assert_eq!(thumbnail_option("hr-seek"), Some("no"));
+        assert_eq!(thumbnail_option("config"), Some("no"));
+        assert_eq!(thumbnail_option("audio"), Some("no"));
+        let forward: usize = thumbnail_option("demuxer-max-bytes")
+            .and_then(|value| value.parse().ok())
+            .expect("numeric forward cache limit");
+        let back: usize = thumbnail_option("demuxer-max-back-bytes")
+            .and_then(|value| value.parse().ok())
+            .expect("numeric back cache limit");
+        assert!(forward <= 2 * 1024 * 1024);
+        assert!(back <= 1024 * 1024);
+    }
+
+    #[test]
+    fn hdr_filter_downscales_before_the_float_tonemap_pipeline() {
+        let filter = thumbnail_filter(320, 200, true);
+        let scale = filter.find("scale=w=320:h=200").expect("scale stage");
+        let linearize = filter
+            .find("zscale=transfer=linear")
+            .expect("linearize stage");
+        let float_gbr = filter.find("format=gbrpf32le").expect("float GBR stage");
+        let tonemap = filter.find("tonemap=hable").expect("tonemap stage");
+        let bt709 = filter.find("zscale=transfer=bt709").expect("BT.709 stage");
+
+        assert!(scale < linearize, "downscale must run first: {filter}");
+        assert!(linearize < float_gbr && float_gbr < tonemap && tonemap < bt709);
+        assert!(filter.contains("force_original_aspect_ratio=decrease"));
+        assert!(filter.contains("force_divisible_by=2"));
+        // The only scale stage is the leading downscale: no full-resolution
+        // float32 frame can ever reach the tone mapper.
+        assert_eq!(filter.matches("scale=w=").count(), 1);
+    }
+
+    #[test]
+    fn sdr_filter_is_a_single_downscale_without_tonemapping() {
+        let filter = thumbnail_filter(200, 320, false);
+        assert!(filter.starts_with("scale=w=200:h=320"));
+        assert!(filter.contains("force_original_aspect_ratio=decrease"));
+        assert!(filter.contains("force_divisible_by=2"));
+        assert!(!filter.contains("zscale"));
+        assert!(!filter.contains("tonemap"));
+        assert!(!filter.contains("gbrpf32le"));
     }
 }

@@ -123,10 +123,11 @@ impl PreviewPlayer {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
         *lock_controller(&self.shared.controller) = None;
-        if let Some(runtime) = runtime
-            && let Err(error) = runtime.shutdown()
-        {
-            tracing::debug!(%error, "hover preview worker did not stop cleanly");
+        if let Some(runtime) = runtime {
+            if let Err(error) = runtime.shutdown() {
+                tracing::debug!(%error, "hover preview worker did not stop cleanly");
+            }
+            crate::process::trim_memory_aggressive();
         }
         lock_state(&self.shared.state).worker_ready = false;
     }
@@ -316,6 +317,7 @@ impl PreviewPlayer {
         }
         lock_state(&self.shared.state).worker_ready = false;
         drop(runtime_slot);
+        crate::process::trim_memory_aggressive();
         true
     }
 

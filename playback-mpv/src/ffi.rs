@@ -29,6 +29,9 @@ pub const EVENT_START_FILE: c_int = 6;
 pub const EVENT_END_FILE: c_int = 7;
 pub const EVENT_FILE_LOADED: c_int = 8;
 pub const EVENT_CLIENT_MESSAGE: c_int = 16;
+/// `MPV_EVENT_VIDEO_RECONFIG` (18 in `mpv/client.h`): the video output chain
+/// was reconfigured (resolution, output size, or swap chain changed).
+pub const EVENT_VIDEO_RECONFIG: c_int = 18;
 pub const EVENT_PLAYBACK_RESTART: c_int = 21;
 pub const EVENT_PROPERTY_CHANGE: c_int = 22;
 pub const EVENT_QUEUE_OVERFLOW: c_int = 24;

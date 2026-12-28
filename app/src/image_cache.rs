@@ -98,21 +98,34 @@ static READY_CACHE_DIRS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
 static REFRESH_PENDING: AtomicBool = AtomicBool::new(false);
 static MAINTENANCE_STARTED: AtomicBool = AtomicBool::new(false);
 
-/// Base decoded-image cache (8 MiB) plus a short-lived working set (8 MiB)
+/// Base decoded-image cache (6 MiB) plus a short-lived working set (6 MiB)
 /// for the images the current screen is actually using. Together they cap the
-/// decoded RGBA textures held in RAM at 16 MiB (and therefore also the GPU
-/// textures Slint derives from them).
-const MEMORY_CAPACITY_BYTES: u64 = 8 * 1024 * 1024;
-const REQUIRED_IMAGE_CAPACITY_BYTES: u64 = 8 * 1024 * 1024;
+/// decoded RGBA textures held in RAM at 12 MiB (and therefore also the GPU
+/// textures Slint derives from them). A 320×480 poster is ~600 KiB and a
+/// 1280×720 backdrop is ~3.5 MiB, so 12 MiB still covers a full visible row
+/// plus the active details hero without pop-in.
+const MEMORY_CAPACITY_BYTES: u64 = 6 * 1024 * 1024;
+const REQUIRED_IMAGE_CAPACITY_BYTES: u64 = 6 * 1024 * 1024;
 const REQUIRED_IMAGE_IDLE_TTL: Duration = Duration::from_secs(45);
 const DISK_CAPACITY_BYTES: u64 = 1536 * 1024 * 1024;
 const DISK_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+/// Per-image decoder allocation ceiling (compressed source, decoded bitmap and
+/// resize scratch combined). Prevents a decompression bomb from spiking RAM by
+/// hundreds of megabytes while still fitting an 8K 8-bit RGBA image.
+const MAX_DECODE_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_CONCURRENT_DOWNLOADS: usize = 8;
 const MAX_CONCURRENT_DISK_READS: usize = 4;
-const MAX_CONCURRENT_DECODES: usize = 3;
-const MAX_FETCH_WORKERS: usize = 16;
+/// Oversized art decodes at full source resolution before being downscaled;
+/// two concurrent decoders bound the transient decode spike while keeping
+/// visible cards filling in quickly.
+const MAX_CONCURRENT_DECODES: usize = 2;
+/// Matches [`MAX_CONCURRENT_DOWNLOADS`]: extra fetch tasks would only park on
+/// the network semaphore while retaining their queued keys and buffers.
+const MAX_FETCH_WORKERS: usize = 8;
 const MAX_RETRY_ATTEMPTS: u32 = 3;
+/// Bound for negative-result bookkeeping (failed URLs waiting for backoff).
+const DOWNLOAD_STATE_CAPACITY: u64 = 4_096;
 
 struct FetchJob {
     key: ImageKey,
@@ -182,6 +195,11 @@ pub fn get_backdrop_image_ref(
 /// Drops all decoded RGBA buffers from both in-memory image caches (disk cache
 /// stays warm for instant reload). Called when entering fullscreen video
 /// playback or minimizing to tray so unused poster bitmaps don't linger in RAM.
+///
+/// Also releases the secondary in-memory bookkeeping that would otherwise stay
+/// allocated for the rest of the session: failed-download backoff entries are
+/// evicted (in-flight markers are kept so an active fetch is never duplicated),
+/// and the fetch queue and pending-refresh set shrink their backing allocations.
 pub fn clear_memory_caches() {
     if let Some(cache) = REQUIRED_IMAGE_CACHE.get() {
         cache.invalidate_all();
@@ -191,6 +209,38 @@ pub fn clear_memory_caches() {
         cache.invalidate_all();
         cache.run_pending_tasks();
     }
+    if let Some(state) = DOWNLOAD_STATE.get() {
+        trim_download_state(state);
+    }
+    if let Some(queue) = FETCH_QUEUE.get() {
+        let mut queue = queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        queue.jobs.shrink_to_fit();
+    }
+    if let Some(urls) = REFRESH_URLS.get() {
+        urls.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .shrink_to_fit();
+    }
+}
+
+/// Drops failed/backoff entries from the download-state cache and flushes
+/// moka's pending maintenance so their keys are freed immediately. Entries
+/// marked [`DownloadState::InProgress`] are kept because an active fetch still
+/// relies on them to suppress duplicate requests.
+fn trim_download_state(state: &Cache<ImageKey, DownloadState>) {
+    let stale: Vec<ImageKey> = state
+        .iter()
+        .filter_map(|(key, value)| match value {
+            DownloadState::InProgress => None,
+            DownloadState::Failed { .. } => Some(key.as_ref().clone()),
+        })
+        .collect();
+    for key in stale {
+        state.invalidate(&key);
+    }
+    state.run_pending_tasks();
 }
 
 /// Drops the decoded backdrop copy of `url` from both memory caches. Called
@@ -313,7 +363,7 @@ fn image_cache() -> &'static Cache<ImageKey, ImageEntry> {
 fn download_state() -> &'static Cache<ImageKey, DownloadState> {
     DOWNLOAD_STATE.get_or_init(|| {
         Cache::builder()
-            .max_capacity(10_000)
+            .max_capacity(DOWNLOAD_STATE_CAPACITY)
             .time_to_idle(Duration::from_secs(30 * 60))
             .build()
     })
@@ -342,7 +392,11 @@ fn client() -> &'static reqwest::Client {
             .default_headers(headers)
             .timeout(Duration::from_secs(20))
             .connect_timeout(Duration::from_secs(8))
-            .pool_max_idle_per_host(4)
+            // Keep at most two warm keep-alive sockets per CDN shard and drop
+            // them quickly when browsing pauses: each idle TLS connection holds
+            // read/write buffers and a socket that a lean app has no use for.
+            .pool_max_idle_per_host(2)
+            .pool_idle_timeout(Duration::from_secs(20))
             .build()
             .unwrap_or_default()
     })
@@ -690,13 +744,25 @@ fn box_blur_vertical(src: &[u8], dst: &mut [u8], width: usize, height: usize, ra
     }
 }
 
+/// Creates an image reader with a bounded decoder allocation budget so a
+/// hostile or malformed poster cannot balloon transient RAM with a
+/// decompression bomb.
+fn bounded_image_reader(bytes: &[u8]) -> Result<image::ImageReader<Cursor<&[u8]>>, String> {
+    let mut reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|error| error.to_string())?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
+    reader.limits(limits);
+    Ok(reader)
+}
+
 fn decode_image_raw(bytes: &[u8], variant: ImageVariant) -> Result<ImageEntry, String> {
     use image::ImageDecoder as _;
 
-    let reader = image::ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
+    let decoder = bounded_image_reader(bytes)?
+        .into_decoder()
         .map_err(|error| error.to_string())?;
-    let decoder = reader.into_decoder().map_err(|error| error.to_string())?;
     let (width, height) = decoder.dimensions();
     let (max_width, max_height) = (variant.max_width(), variant.max_height());
 
@@ -739,7 +805,9 @@ fn decode_image_raw(bytes: &[u8], variant: ImageVariant) -> Result<ImageEntry, S
     // Oversized source: decode, then downscale to fit the display size class
     // (aspect ratio preserved) before the image ever reaches a Skia texture or
     // an in-memory cache.
-    let image = image::load_from_memory(bytes).map_err(|error| error.to_string())?;
+    let image = bounded_image_reader(bytes)?
+        .decode()
+        .map_err(|error| error.to_string())?;
     let image = if image.width() > max_width || image.height() > max_height {
         image.resize(
             max_width,
@@ -990,11 +1058,12 @@ fn finish_ui_refresh() {
 #[cfg(test)]
 mod tests {
     use super::{
-        ImageVariant, MAX_RESPONSE_BYTES, MEMORY_CAPACITY_BYTES, REQUIRED_IMAGE_CAPACITY_BYTES,
-        REQUIRED_IMAGE_IDLE_TTL, cache_path, decode_image, release_backdrop, required_image_cache,
-        sanitized_url_for_log,
+        ImageKey, ImageVariant, MAX_RESPONSE_BYTES, MEMORY_CAPACITY_BYTES,
+        REQUIRED_IMAGE_CAPACITY_BYTES, REQUIRED_IMAGE_IDLE_TTL, cache_path, decode_image,
+        release_backdrop, required_image_cache, sanitized_url_for_log,
     };
     use image::ImageEncoder as _;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn cache_path_is_stable_and_sharded() {
@@ -1016,9 +1085,89 @@ mod tests {
 
     #[test]
     fn decoded_cache_has_a_small_base_and_temporary_growth_window() {
-        assert_eq!(MEMORY_CAPACITY_BYTES, 8 * 1024 * 1024);
-        assert_eq!(REQUIRED_IMAGE_CAPACITY_BYTES, 8 * 1024 * 1024);
+        assert_eq!(MEMORY_CAPACITY_BYTES, 6 * 1024 * 1024);
+        assert_eq!(REQUIRED_IMAGE_CAPACITY_BYTES, 6 * 1024 * 1024);
+        const { assert!(MEMORY_CAPACITY_BYTES + REQUIRED_IMAGE_CAPACITY_BYTES <= 12 * 1024 * 1024) }
         assert!(!REQUIRED_IMAGE_IDLE_TTL.is_zero());
+    }
+
+    #[test]
+    fn fetch_and_decode_concurrency_stay_bounded() {
+        const {
+            assert!(super::MAX_FETCH_WORKERS <= super::MAX_CONCURRENT_DOWNLOADS);
+            assert!(super::MAX_CONCURRENT_DECODES <= 2);
+            assert!(super::DOWNLOAD_STATE_CAPACITY <= 4_096);
+            assert!(super::MAX_DECODE_ALLOC_BYTES <= 256 * 1024 * 1024);
+        }
+    }
+
+    #[test]
+    fn clear_memory_caches_drops_decoded_images_and_failed_download_state() {
+        let poster_key = ImageKey::poster("https://example.com/cache-clear-poster.jpg");
+        let buffer = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(4, 4);
+        required_image_cache().insert(poster_key.clone(), buffer.clone());
+        super::image_cache().insert(poster_key.clone(), buffer);
+
+        let failed_key = ImageKey::backdrop("https://example.com/cache-clear-backdrop.jpg");
+        super::download_state().insert(
+            failed_key.clone(),
+            super::DownloadState::Failed {
+                attempts: 2,
+                retry_at: Instant::now() + Duration::from_secs(10),
+            },
+        );
+        // In-flight markers must survive so the active fetch is not duplicated.
+        super::download_state().insert(poster_key.clone(), super::DownloadState::InProgress);
+
+        super::clear_memory_caches();
+
+        assert!(required_image_cache().get(&poster_key).is_none());
+        assert!(super::image_cache().get(&poster_key).is_none());
+        assert!(
+            !matches!(
+                super::download_state().get(&failed_key),
+                Some(super::DownloadState::Failed { .. })
+            ),
+            "failed download backoff should be dropped"
+        );
+        assert!(
+            matches!(
+                super::download_state().get(&poster_key),
+                Some(super::DownloadState::InProgress)
+            ),
+            "in-progress fetch marker must be preserved"
+        );
+        super::download_state().invalidate(&poster_key);
+        super::download_state().run_pending_tasks();
+    }
+
+    #[test]
+    fn clear_memory_caches_shrinks_an_emptied_fetch_queue() {
+        let queue = super::fetch_queue();
+        {
+            let mut guard = queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for index in 0..64 {
+                guard.jobs.push_back(super::FetchJob {
+                    key: ImageKey::poster(format!("https://example.com/queue-{index}.jpg")),
+                    previous_attempts: 0,
+                });
+            }
+            assert!(guard.jobs.capacity() >= 64);
+            guard.jobs.clear();
+        }
+
+        super::clear_memory_caches();
+
+        let guard = queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert!(guard.jobs.is_empty());
+        assert!(
+            guard.jobs.capacity() < 64,
+            "clear_memory_caches must release the fetch queue's backing buffer"
+        );
     }
 
     #[test]

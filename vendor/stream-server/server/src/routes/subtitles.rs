@@ -1,3 +1,4 @@
+use crate::net_guard;
 use crate::state::AppState;
 use axum::{
     Json,
@@ -8,6 +9,9 @@ use axum::{
 use enginefs::backend::{SubtitleTrack, TorrentHandle};
 use serde_json::json;
 use tokio::io::AsyncReadExt;
+use url::Url;
+
+const MAX_SUBTITLE_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(serde::Deserialize)]
 pub struct OpensubHashQuery {
@@ -153,7 +157,6 @@ pub async fn get_subtitles_vtt(
                         // For now, return as is since ffmpeg does a decent job.
                         return Response::builder()
                             .header("content-type", "text/vtt")
-                            .header("access-control-allow-origin", "*")
                             .body(axum::body::Body::from(content))
                             .unwrap();
                     }
@@ -177,7 +180,6 @@ pub async fn get_subtitles_vtt(
 
                 return Response::builder()
                     .header("content-type", "text/vtt")
-                    .header("access-control-allow-origin", "*")
                     .body(axum::body::Body::from(vtt_content))
                     .unwrap();
             }
@@ -217,32 +219,61 @@ async fn proxy_subtitles_response(ext: &str, query: ProxySubtitlesQuery) -> Resp
         }
     };
 
-    // Fetch the subtitle from the external URL
-    let client = reqwest::Client::new();
-    let resp = match client.get(&from_url).send().await {
-        Ok(r) => r,
-        Err(e) => {
+    let parsed = match Url::parse(&from_url) {
+        Ok(url) => url,
+        Err(_) => {
             return Response::builder()
-                .status(502)
-                .body(axum::body::Body::from(format!(
-                    "Failed to fetch subtitles: {}",
-                    e
-                )))
+                .status(400)
+                .body(axum::body::Body::from("Invalid 'from' URL"))
                 .unwrap();
         }
     };
 
-    let content = match resp.text().await {
-        Ok(c) => c,
-        Err(e) => {
-            return Response::builder()
-                .status(502)
-                .body(axum::body::Body::from(format!(
-                    "Failed to read subtitles: {}",
-                    e
-                )))
-                .unwrap();
+    let headers = reqwest::header::HeaderMap::new();
+    let (resp, _) =
+        match net_guard::send_validated_request(reqwest::Method::GET, parsed, &headers).await {
+            Ok(pair) => pair,
+            Err(err) => {
+                return Response::builder()
+                    .status(err.status_code())
+                    .body(axum::body::Body::from(format!(
+                        "Failed to fetch subtitles: {}",
+                        err.message()
+                    )))
+                    .unwrap();
+            }
+        };
+
+    if resp
+        .content_length()
+        .is_some_and(|len| len > MAX_SUBTITLE_BYTES as u64)
+    {
+        return Response::builder()
+            .status(StatusCode::PAYLOAD_TOO_LARGE)
+            .body(axum::body::Body::from("Subtitle exceeds size limit"))
+            .unwrap();
+    }
+
+    let content = {
+        use futures_util::StreamExt;
+        let mut stream = resp.bytes_stream();
+        let mut buf = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let Ok(chunk) = chunk else {
+                return Response::builder()
+                    .status(502)
+                    .body(axum::body::Body::from("Failed to read subtitles"))
+                    .unwrap();
+            };
+            if buf.len().saturating_add(chunk.len()) > MAX_SUBTITLE_BYTES {
+                return Response::builder()
+                    .status(StatusCode::PAYLOAD_TOO_LARGE)
+                    .body(axum::body::Body::from("Subtitle exceeds size limit"))
+                    .unwrap();
+            }
+            buf.extend_from_slice(&chunk);
         }
+        String::from_utf8_lossy(&buf).into_owned()
     };
 
     let offset = query.offset.unwrap_or(0);
@@ -253,7 +284,6 @@ async fn proxy_subtitles_response(ext: &str, query: ProxySubtitlesQuery) -> Resp
             let shifted = apply_subtitle_offset(&vtt_content, offset);
             Response::builder()
                 .header("content-type", "text/vtt")
-                .header("access-control-allow-origin", "*")
                 .body(axum::body::Body::from(shifted))
                 .unwrap()
         }
@@ -261,7 +291,6 @@ async fn proxy_subtitles_response(ext: &str, query: ProxySubtitlesQuery) -> Resp
             let shifted = apply_subtitle_offset(&content, offset);
             Response::builder()
                 .header("content-type", "application/x-subrip")
-                .header("access-control-allow-origin", "*")
                 .body(axum::body::Body::from(shifted))
                 .unwrap()
         }

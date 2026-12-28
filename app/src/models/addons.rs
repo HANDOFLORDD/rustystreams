@@ -640,7 +640,7 @@ pub fn setup(
         match arboard::Clipboard::new()
             .and_then(|mut clipboard| clipboard.set_text(transport_url.to_string()))
         {
-            Ok(()) => tracing::info!(%transport_url, "addon link copied to clipboard"),
+            Ok(()) => tracing::info!("addon link copied to clipboard"),
             Err(error) => tracing::error!(%error, "failed to copy addon link"),
         }
     });

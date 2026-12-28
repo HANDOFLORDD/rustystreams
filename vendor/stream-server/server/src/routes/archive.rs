@@ -1,4 +1,5 @@
-use crate::archives::ArchiveSession;
+use crate::archives::{ArchiveSession, TempArchiveFile};
+use crate::net_guard;
 use crate::routes::compat;
 use crate::state::AppState;
 use axum::{
@@ -12,9 +13,14 @@ use axum::{
 use enginefs::backend::TorrentHandle;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
+use url::Url;
 use uuid::Uuid;
+
+const MAX_ARCHIVE_DOWNLOAD_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
+const MAX_ARCHIVE_SESSIONS: usize = 16;
 
 #[derive(Serialize)]
 struct CreateResponse {
@@ -54,56 +60,114 @@ pub fn router() -> Router<AppState> {
         .route("/stream/{key}/{*file}", get(stream_content_path))
 }
 
-async fn resolve_path(url: &str) -> Result<PathBuf, StatusCode> {
-    if url.starts_with("http://") || url.starts_with("https://") {
-        tracing::info!("Downloading archive from URL: {}", url);
-        let response = reqwest::get(url).await.map_err(|e| {
-            tracing::error!("Failed to fetch URL {}: {}", url, e);
-            StatusCode::BAD_REQUEST
-        })?;
+async fn resolve_path(url: &str) -> Result<(PathBuf, Arc<TempArchiveFile>), StatusCode> {
+    let parsed = Url::parse(url).map_err(|_| StatusCode::BAD_REQUEST)?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        // Never allow arbitrary local filesystem reads through HTTP archive creation.
+        return Err(StatusCode::FORBIDDEN);
+    }
 
-        if !response.status().is_success() {
-            tracing::error!("URL {} returned status {}", url, response.status());
-            return Err(StatusCode::NOT_FOUND);
-        }
+    tracing::info!("Downloading validated archive URL");
+    let headers = reqwest::header::HeaderMap::new();
+    let archive_suffix = archive_temp_suffix(parsed.path());
+    let (response, final_url) =
+        net_guard::send_validated_request(reqwest::Method::GET, parsed, &headers)
+            .await
+            .map_err(|err| {
+                tracing::warn!(error = %err.message(), "Blocked or failed archive URL fetch");
+                err.status_code()
+            })?;
 
-        let mut content = response.bytes_stream();
-        let temp_file = tempfile::NamedTempFile::new().map_err(|e| {
+    if !response.status().is_success() {
+        tracing::error!("Archive upstream returned status {}", response.status());
+        return Err(StatusCode::NOT_FOUND);
+    }
+
+    if response
+        .content_length()
+        .is_some_and(|len| len > MAX_ARCHIVE_DOWNLOAD_BYTES)
+    {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    let suffix = archive_temp_suffix(final_url.path()).or(archive_suffix).unwrap_or(".zip");
+    let mut content = response.bytes_stream();
+    let temp_file = tempfile::Builder::new()
+        .prefix("stream-archive-")
+        .suffix(suffix)
+        .tempfile()
+        .map_err(|e| {
             tracing::error!("Failed to create temp file: {}", e);
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
 
-        let (file, path) = temp_file.keep().map_err(|e| {
-            tracing::error!("Failed to persist temp file: {}", e);
+    // Keep the NamedTempFile guard alive until every byte is written safely;
+    // any error or limit violation automatically deletes the file on drop.
+    let mut std_file = temp_file.as_file().try_clone().map_err(|e| {
+        tracing::error!("Failed to clone temp file handle: {}", e);
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    std::io::Seek::seek(&mut std_file, std::io::SeekFrom::Start(0))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut async_file = tokio::fs::File::from_std(std_file);
+
+    use futures_util::StreamExt;
+    use tokio::io::AsyncWriteExt;
+    let mut written: u64 = 0;
+    while let Some(chunk) = content.next().await {
+        let chunk = chunk.map_err(|e| {
+            tracing::error!("Download stream error: {}", e);
+            StatusCode::BAD_GATEWAY
+        })?;
+        written = written.saturating_add(chunk.len() as u64);
+        if written > MAX_ARCHIVE_DOWNLOAD_BYTES {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+        async_file.write_all(&chunk).await.map_err(|e| {
+            tracing::error!("Failed to write to temp file: {}", e);
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
-
-        let mut async_file = tokio::fs::File::from_std(file);
-
-        use futures_util::StreamExt;
-        while let Some(chunk) = content.next().await {
-            let chunk = chunk.map_err(|e| {
-                tracing::error!("Download stream error: {}", e);
-                StatusCode::BAD_GATEWAY
-            })?;
-            use tokio::io::AsyncWriteExt;
-            async_file.write_all(&chunk).await.map_err(|e| {
-                tracing::error!("Failed to write to temp file: {}", e);
-                StatusCode::INTERNAL_SERVER_ERROR
-            })?;
-        }
-
-        tracing::info!("Downloaded {} to {:?}", url, path);
-        Ok(path)
-    } else {
-        let path = PathBuf::from(url);
-        if !path.exists() {
-            // It might be a valid local path for some setups, but we generally expect existence
-            // For torrent relative paths, this function is used by 'create' which assumes local or http.
-            return Err(StatusCode::NOT_FOUND);
-        }
-        Ok(path)
     }
+    async_file
+        .flush()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    drop(async_file);
+
+    let (_file, path) = temp_file.keep().map_err(|e| {
+        tracing::error!("Failed to persist temp file: {}", e);
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+
+    tracing::info!(bytes = written, path = ?path, "Downloaded archive safely");
+    let guard = Arc::new(TempArchiveFile::new(path.clone()));
+    Ok((path, guard))
+}
+
+fn archive_temp_suffix(url_path: &str) -> Option<&'static str> {
+    let lower = url_path.to_ascii_lowercase();
+    [".tar.gz", ".zip", ".rar", ".7z", ".tar", ".tgz"]
+        .into_iter()
+        .find(|&suffix| lower.ends_with(suffix))
+}
+
+fn is_safe_archive_member_path(path: &str) -> bool {
+    if path.is_empty()
+        || path.contains('\0')
+        || path.starts_with('/')
+        || path.starts_with('\\')
+    {
+        return false;
+    }
+    let p = std::path::Path::new(path);
+    !p.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
+        )
+    })
 }
 
 fn parse_create_request(
@@ -297,8 +361,8 @@ async fn create_session_internal(
         return (StatusCode::BAD_REQUEST, "No archive URL provided").into_response();
     };
 
-    let path = match resolve_path(url).await {
-        Ok(path) => path,
+    let (path, temp_file) = match resolve_path(url).await {
+        Ok(result) => result,
         Err(status) => return (status, "Failed to resolve archive URL").into_response(),
     };
 
@@ -307,10 +371,22 @@ async fn create_session_internal(
         Err(status) => return (status, "Failed to select archive file").into_response(),
     };
 
+    // Bound total retained archive sessions (evicting oldest drops its TempArchiveFile).
+    if state.archive_cache.len() >= MAX_ARCHIVE_SESSIONS
+        && let Some(oldest_key) = state
+            .archive_cache
+            .iter()
+            .min_by_key(|entry| entry.value().created)
+            .map(|entry| entry.key().clone())
+    {
+        state.archive_cache.remove(&oldest_key);
+    }
+
     state.archive_cache.insert(
         key.clone(),
         ArchiveSession {
             path,
+            temp_file: Some(temp_file),
             selected_file: selected_file.clone(),
             created: std::time::Instant::now(),
         },
@@ -386,6 +462,9 @@ async fn stream_file(
     file_path_in_archive: &str,
     headers: &header::HeaderMap,
 ) -> Result<Response, StatusCode> {
+    if !is_safe_archive_member_path(file_path_in_archive) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     // 1. Determine Input Source
     let archive_reader: Box<dyn crate::archives::ArchiveReader> = if key.starts_with("torrent:") {
         // Format: torrent:<info_hash>/path/to/archive
@@ -632,4 +711,44 @@ fn parse_range(header: &str, size: u64) -> Option<(u64, u64)> {
     }
 
     Some((start, std::cmp::min(end, size - 1)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn resolve_path_rejects_local_filesystem_and_ssrf_urls() {
+        assert_eq!(
+            resolve_path("C:\\Windows\\win.ini").await.unwrap_err(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            resolve_path("/etc/passwd").await.unwrap_err(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            resolve_path("file:///etc/passwd").await.unwrap_err(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            resolve_path("http://127.0.0.1:11470/settings").await.unwrap_err(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            resolve_path("http://169.254.169.254/latest/meta-data/")
+                .await
+                .unwrap_err(),
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[test]
+    fn member_path_rejects_traversal() {
+        assert!(is_safe_archive_member_path("folder/movie.mkv"));
+        assert!(!is_safe_archive_member_path("../secret.txt"));
+        assert!(!is_safe_archive_member_path("/etc/passwd"));
+        assert!(!is_safe_archive_member_path("C:\\Windows\\system.ini"));
+        assert!(!is_safe_archive_member_path("bad\0name"));
+    }
 }

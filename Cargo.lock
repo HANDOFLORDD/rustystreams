@@ -8916,7 +8916,7 @@ dependencies = [
 
 [[package]]
 name = "rustystreams"
-version = "1.0.11"
+version = "1.0.12"
 dependencies = [
  "anyhow",
  "arboard",
@@ -8956,6 +8956,7 @@ dependencies = [
  "serde_json",
  "server",
  "server-connector",
+ "sha2 0.11.0",
  "slint",
  "slint-build",
  "souvlaki",

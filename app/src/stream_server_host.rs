@@ -30,7 +30,7 @@ const DEFAULT_STOP_TIMEOUT: Duration = Duration::from_millis(1500);
 /// How long the embedded server may stay idle after playback stops before it
 /// parks itself and returns libtorrent's memory to the OS. Overridable for
 /// verification via `RUSTYSTREAMS_SERVER_IDLE_SECONDS` (0 disables auto-park).
-const DEFAULT_IDLE_SHUTDOWN_SECONDS: u64 = 180;
+const DEFAULT_IDLE_SHUTDOWN_SECONDS: u64 = 45;
 
 /// Whether any embedded stream-server instance currently has a live handle.
 /// Used by the Board to suppress its "streaming server offline" banner while

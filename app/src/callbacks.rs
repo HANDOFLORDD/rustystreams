@@ -108,7 +108,7 @@ pub fn setup_ui_callbacks(
                 return;
             };
 
-            // Open the Player UI and pre-warm D3D11 + libmpv IMMEDIATELY on click
+            // Open the Player UI and pre-warm libmpv IMMEDIATELY on click
             // so the user gets instant visual feedback while Debrid/URL resolution
             // runs in parallel off the UI thread.
             if let Some(ui) = ui_weak.upgrade() {
@@ -448,7 +448,7 @@ pub fn setup_ui_callbacks(
     ui.on_open_external_url(|url| {
         let url = url.to_string();
         if let Err(error) = crate::network_tools::open_safe_http_url(&url) {
-            tracing::warn!(%error, %url, "blocked or failed to open external url");
+            tracing::warn!(%error, "blocked or failed to open external url");
         }
     });
 

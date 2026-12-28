@@ -21,10 +21,34 @@ pub struct ArchiveEntry {
     pub is_dir: bool,
 }
 
+/// Owns a temporary downloaded archive file and deletes it when the last
+/// `ArchiveSession` reference is dropped.
+#[derive(Debug)]
+pub struct TempArchiveFile {
+    path: std::path::PathBuf,
+}
+
+impl TempArchiveFile {
+    pub fn new(path: std::path::PathBuf) -> Self {
+        Self { path }
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+impl Drop for TempArchiveFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub struct ArchiveSession {
     pub path: std::path::PathBuf,
+    pub temp_file: Option<std::sync::Arc<TempArchiveFile>>,
     pub selected_file: Option<String>,
     pub created: std::time::Instant,
 }
