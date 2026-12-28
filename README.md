@@ -43,17 +43,17 @@ Cold UI boots in **`38 ms`** and plays **4K 10-bit HEVC HDR10** fullscreen at **
 <details>
 <summary>View plain-text benchmark numbers</summary>
 
-| Metric | Official Stremio Desktop | Previous OpenGL Build | RustyStreams v1.0.12 (DirectComposition) |
-| --- | --- | --- | --- |
-| **4K HDR10 RAM (Task Mgr Private WS)** | `434–639 MB` (7+ processes) | `155–745 MB` | **`99.1 MB`** (`98.6 MB` + `0.5 MB` crash helper · 4.4×–6.5× less) |
-| **Idle Browsing RAM (Private WS)** | `600–814 MB` | `3–15 MB` | **`2.6 MB`** (`55.9 MB` idle VRAM · 30 threads) |
-| **4K HDR10 Dedicated VRAM** | `~1,000–1,300 MB` | `1,539–1,747 MB` | **`945 MB`** (−594 to −802 MB vs OpenGL · full 10-bit HDR10) |
-| **4K HDR10 CPU Usage (16 threads)** | `~2–5%` | `0.44%` | **`0.26%`** (GPU: `3D 2.7%` · `VideoDecode 6.4%`) |
-| **Cold UI Startup (`shell_ready_ms`)** | `1,500–3,000 ms` | `~200 ms` | **`38 ms`** (`155 ms` on-demand `libmpv` start) |
-| **Idle HUD Redraw Cost** | Active WebView2 | Per-frame GL blit | **`0.00 FPS`** (DWM flips D3D11 video plane alone) |
-| **GPU Driver Stack** | Chromium + D3D11 | `nvoglv64` + `nvcuda64` | **Zero GL · Zero CUDA** (D3D12 + D3D11 + DirectComposition) |
-| **Video & Audio Engine** | Basic mpv + OS mixer | GL FBO + basic audio | **10-bit HDR10 + WASAPI** (FSR 1.0 · CAS 1.2 · 28-bit SoX DSP) |
-| **Privacy & Hardening** | Login + sync + telemetry | Zero login | **Zero Login · Zero Telemetry** (SSRF guard · Lua sandbox · Attested) |
+| Metric | Official Stremio Desktop | RustyStreams v1.0.12 (DirectComposition) |
+| --- | --- | --- |
+| **4K HDR10 RAM (Task Mgr Private WS)** | `434–639 MB` (7+ processes) | **`99.1 MB`** (`98.6 MB` + `0.5 MB` crash helper · 4.4×–6.5× less) |
+| **Idle Browsing RAM (Private WS)** | `600–814 MB` | **`2.6 MB`** (`55.9 MB` idle VRAM · 30 threads) |
+| **4K HDR10 Dedicated VRAM** | `~1,000–1,300 MB` | **`945 MB`** (Lower VRAM at full 10-bit HDR10) |
+| **4K HDR10 CPU Usage (16 threads)** | `~2–5%` | **`0.26%`** (GPU: `3D 2.7%` · `VideoDecode 6.4%`) |
+| **Cold UI Startup (`shell_ready_ms`)** | `1,500–3,000 ms` | **`38 ms`** (`155 ms` on-demand `libmpv` · ~40× faster) |
+| **Idle HUD Redraw Cost** | Active WebView2 | **`0.00 FPS`** (DWM flips D3D11 video plane alone) |
+| **GPU Driver Stack** | Chromium + D3D11 | **Zero GL · Zero CUDA** (Single-HWND D3D12 + D3D11 DirectComposition) |
+| **Video & Audio Engine** | Default mpv + OS mixer | **10-bit HDR10 + WASAPI** (FSR 1.0 · CAS 1.2 · 28-bit SoX DSP) |
+| **Privacy & Hardening** | Login + sync + telemetry | **Zero Login · Zero Telemetry** (SSRF guard · Lua sandbox · Attested) |
 
 *(Measured live on Windows 11 x64, `2560×1440` fullscreen, NVIDIA RTX 3070, playing a real `3840×2160` 10-bit HEVC HDR10 + AC3 stream with `hwdec=d3d11va`, `CinemaReference` 36/36 options applied, Windows Task Manager `Working Set - Private`, and `GPU Process Memory\Dedicated Usage`.)*
 
