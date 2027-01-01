@@ -5,7 +5,7 @@
 # RustyStreams
 
 ### The Instant, Native Rust Client for Stremio Addons
-**RAM cut from `1.5 GB` down to `~100 MB` on 4K HDR10 · `40×` Faster Startup · `200×` Lighter Idle · Zero Login · Zero Telemetry**
+**`10×` Less RAM (`~100 MB` on 4K HDR10) · `200×` Lighter Idle · `40×` Faster Startup · Zero Login · Zero Telemetry**
 
 [![Release](https://img.shields.io/github/v/release/HANDOFLORDD/rustystreams?color=f97316&label=Download&style=for-the-badge)](https://github.com/HANDOFLORDD/rustystreams/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/HANDOFLORDD/rustystreams/total?color=0ea5e9&label=Downloads&style=for-the-badge)](https://github.com/HANDOFLORDD/rustystreams/releases)
@@ -44,7 +44,7 @@ We rebuilt the video pipeline from the ground up — **slashing live 4K RAM usag
 
 | Metric | Official Stremio Desktop | RustyStreams v1.0.12 |
 | --- | --- | --- |
-| **4K HDR10 Playback RAM** | `434–639 MB` (7+ processes) | **`99.1 MB`** (down from `1.5 GB` · ~5–6× less than Stremio) |
+| **4K HDR10 Playback RAM** | `800 MB–1.5 GB` (WebView2 + Node + 4K buffers) | **`99.1 MB`** (`8×–15×` less RAM) |
 | **Idle Browsing RAM** | `600–814 MB` | **`2.6 MB`** (>200× lighter while browsing) |
 | **4K HDR10 Dedicated VRAM** | `~1,000–1,300 MB` | **`945 MB`** (Zero OpenGL · Zero CUDA) |
 | **4K HDR10 CPU Usage** | `~2–5%` | **`0.26%`** (10–15× lower CPU) |

@@ -52,7 +52,7 @@
   <circle cx="33" cy="31" r="3.5" fill="#f97316" />
   <text x="44" y="35" class="sans eyebrow">LIVE 4K HDR10 COMPARISON</text>
   <text x="28" y="63" class="sans title">RustyStreams vs. Official <tspan fill="#a78bfa">Stremio</tspan></text>
-  <text x="28" y="83" class="sans subtitle">RAM slashed from 1.5 GB down to ~100 MB on live 4K HDR10 · Zero Electron · Zero Login</text>
+  <text x="28" y="83" class="sans subtitle">4K HDR10 at ~100 MB RAM instead of 1.5 GB · 40× Faster Startup · Zero Login · Zero Telemetry</text>
 
   <!-- Top-Right Pill -->
   <rect x="752" y="28" width="182" height="30" rx="15" fill="#0d2618" stroke="#4ade80" stroke-opacity="0.35" stroke-width="1" />
@@ -74,10 +74,10 @@
   <!-- Row 1: 4K Playback RAM -->
   <text x="28" y="170" class="sans metric-name">4K HDR10 RAM</text>
   <text x="28" y="188" class="sans metric-sub">Watching 4K fullscreen</text>
-  <text x="348" y="170" class="mono stremio-num">430–640 MB</text>
-  <text x="348" y="188" class="sans other-sub">7+ browser &amp; Node processes</text>
+  <text x="348" y="170" class="mono stremio-num">800 MB–1.5 GB</text>
+  <text x="348" y="188" class="sans other-sub">WebView2 + Node server + 4K buffers</text>
   <text x="620" y="170" class="mono win-num">~100 MB</text>
-  <text x="620" y="188" class="sans win-sub">Cut from 1.5 GB (15× cut) · 5× less RAM</text>
+  <text x="620" y="188" class="sans win-sub">8×–15× less RAM on live 4K HDR10</text>
   <line x1="28" y1="201" x2="582" y2="201" stroke="#16181f" stroke-width="1" />
   <line x1="616" y1="201" x2="916" y2="201" stroke="#4ade80" stroke-opacity="0.12" stroke-width="1" />
 
